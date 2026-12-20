@@ -3413,6 +3413,10 @@ inline bool splice_clip_tiles(
             if (!g.is_mask && tnode->kind != kClipNodeRaster) {
                 continue;
             }
+            if (g.is_mask && !(tnode->flags & kClipNodeFlagHasMaskOs)) {
+                if (out_stats) ++out_stats->dropped_not_in_tree;
+                continue;
+            }
         } else {
             if (!g.is_mask) {
                 bool any_non_empty = false;
@@ -3574,6 +3578,35 @@ inline bool splice_clip_tiles(
                             bd.tiles[di].tile_index = di;
                         }
                     }
+                }
+                // F2: Replay pre-resize direct overrides onto the resized grid before post-resize live tiles,
+                // and remove them from direct_overrides so the direct loop never clobbers rewritten_extas[real_eid].
+                if (auto dit = direct_overrides.find(real_eid); dit != direct_overrides.end()) {
+                    if (b_tx > 0u && b_ty > 0u) {
+                        const int64_t shift_x = has_final_origin ? ((static_cast<int64_t>(b_ox) - static_cast<int64_t>(final_ox)) / static_cast<int64_t>(tw)) : 0;
+                        const int64_t shift_y = has_final_origin ? ((static_cast<int64_t>(b_oy) - static_cast<int64_t>(final_oy)) / static_cast<int64_t>(th)) : 0;
+                        for (const auto& ov : dit->second) {
+                            const int64_t sx = static_cast<int64_t>(ov.tile_index % b_tx) + shift_x;
+                            const int64_t sy = static_cast<int64_t>(ov.tile_index / b_tx) + shift_y;
+                            if (sx < 0 || sy < 0 || sx >= static_cast<int64_t>(tx) || sy >= static_cast<int64_t>(ty)) continue;
+                            if (!ov.is_empty && !ov.raw_pixels.empty() && ov.raw_pixels.size() != def_raw) {
+                                if (out_stats) ++out_stats->raw_len_rejected;
+                                continue;
+                            }
+                            const uint32_t di = static_cast<uint32_t>(sy * static_cast<int64_t>(tx) + sx);
+                            auto& dt = bd.tiles[di];
+                            dt.tile_index = di; dt.width = tw; dt.height = th; dt.raw_len = def_raw;
+                            if (ov.is_empty || ov.raw_pixels.empty()) {
+                                dt.has_data = 0u; dt.compressed_blob.clear();
+                            } else {
+                                dt.has_data = 1u;
+                                if (!encode_tile_zlib_blob(ov.raw_pixels.data(), ov.raw_pixels.size(), dt.compressed_blob, err)) {
+                                    DeleteFileW(tmp_sq.c_str()); return false;
+                                }
+                            }
+                        }
+                    }
+                    direct_overrides.erase(dit);
                 }
                 for (const auto& le : g.tiles) {
                     uint32_t di = 0u;
@@ -3892,7 +3925,7 @@ inline bool splice_clip_tiles(
 
     // Apply direct_overrides with strict raw_len validation and build rewritten_extas
     for (const auto& okv : direct_overrides) {
-        if (okv.second.empty()) continue;
+        if (okv.second.empty() || replaced_chain_extas.find(okv.first) != replaced_chain_extas.end()) continue;
         auto cit = chunk_by_ext_id.find(okv.first);
         if (cit == chunk_by_ext_id.end()) continue;
         const auto& c = chunks[cit->second];
@@ -4330,8 +4363,16 @@ inline bool splice_clip_tiles(
                     uint32_t             new_bpp   = 0u;
                     bool                 is_1bit   = false;
                     bool                 bpp_chg   = false;
+                    bool                 is_mask_o = false;
                     std::vector<uint8_t> new_attr;
                 };
+                std::unordered_set<std::string> mask_ext_ids;
+                for (const auto& kv : base_layers_by_id) {
+                    if (!kv.second.mask_ext_id.empty()) mask_ext_ids.insert(kv.second.mask_ext_id);
+                }
+                for (const auto& sm : synth_masks) {
+                    if (!sm.ext_id.empty()) mask_ext_ids.insert(sm.ext_id);
+                }
                 std::vector<AttrFix> attr_fixes;
                 const bool has_off_lid = has_c(off_cols, "LayerId");
                 std::string aq = std::string("SELECT rowid, ") +
@@ -4393,6 +4434,7 @@ inline bool splice_clip_tiles(
                             ? ((mono_pln > 0u && raw_len % mono_pln == 0u) ? (raw_len / mono_pln) : 1u)
                             : ((px_cnt > 0u && raw_len % px_cnt == 0u) ? (raw_len / px_cnt) : 5u);
                         fx.bpp_chg   = bpp_bad;
+                        fx.is_mask_o = (mask_ext_ids.find(eid) != mask_ext_ids.end());
                         fx.new_attr  = build_clip_offscreen_attribute(eff_w, eff_h, eff_tx, eff_ty, blk_sizes, &orig_attr, raw_len, tw, th, fx.is_1bit ? 1u : 0u);
                         attr_fixes.push_back(std::move(fx));
                         if (out_stats) {
@@ -4419,7 +4461,7 @@ inline bool splice_clip_tiles(
                     if (sql_ok && lay_pk && has_c(layer_cols, "LayerColorTypeIndex")) {
                         const bool has_wc = has_c(layer_cols, "LayerColorTypeWhiteChecked");
                         for (const auto& fx : attr_fixes) {
-                            if (!fx.bpp_chg || fx.layer_id <= 0) continue;
+                            if (!fx.bpp_chg || fx.is_mask_o || fx.layer_id <= 0) continue;
                             const int ctype = fx.is_1bit ? 2 : ((fx.new_bpp == 1u || fx.new_bpp == 2u) ? 1 : 0);
                             const int wchk  = (fx.new_bpp == 1u) ? 0 : 1;
                             std::string lq = std::string("UPDATE Layer SET LayerColorTypeIndex = ") + std::to_string(ctype) +
@@ -5408,6 +5450,52 @@ inline bool splice_clip_tiles(
                     } else {
                         sq.exec(db, "ROLLBACK TO SAVEPOINT tree; RELEASE SAVEPOINT tree;", nullptr, nullptr, nullptr);
                         if (out_stats) ++out_stats->relink_rollbacks;
+                        // F13: Link synthesized layers under root_folder_id so rollback never orphans newly synthesized artwork!
+                        if (use_main_id && root_folder_id > 0 &&
+                            has_c(layer_cols, "LayerFirstChildIndex") && has_c(layer_cols, "LayerNextIndex")) {
+                            for (const auto& sl : synth_layers) {
+                                auto fit = final_uuid_to_id.find(sl.uuid_hex);
+                                if (fit == final_uuid_to_id.end() || fit->second <= 0) continue;
+                                const int64_t layer_id = fit->second;
+                                int64_t first_child = 0;
+                                {
+                                    void* fst = nullptr;
+                                    if (sq.prepare_v2(db, "SELECT COALESCE(LayerFirstChildIndex, 0) FROM Layer WHERE MainId = ?1;", -1, &fst, nullptr) == WinSqlite3Api::kOk && fst) {
+                                        sq.bind_int64(fst, 1, root_folder_id);
+                                        if (sq.step(fst) == WinSqlite3Api::kRow) first_child = sq.column_int64(fst, 0);
+                                        sq.finalize(fst);
+                                    }
+                                }
+                                if (first_child <= 0) {
+                                    std::string uq = "UPDATE Layer SET LayerFirstChildIndex = " + std::to_string(layer_id) +
+                                                     " WHERE MainId = " + std::to_string(root_folder_id) + ";";
+                                    sq.exec(db, uq.c_str(), nullptr, nullptr, nullptr);
+                                } else {
+                                    int64_t cur = first_child, tail = first_child;
+                                    bool already_linked = false;
+                                    void* nst = nullptr;
+                                    if (sq.prepare_v2(db, "SELECT COALESCE(LayerNextIndex, 0) FROM Layer WHERE MainId = ?1;", -1, &nst, nullptr) == WinSqlite3Api::kOk && nst) {
+                                        for (int guard = 0; guard < 10000 && cur > 0; ++guard) {
+                                            if (cur == layer_id) { already_linked = true; break; }
+                                            tail = cur;
+                                            sq.reset(nst);
+                                            if (sq.clear_bindings) sq.clear_bindings(nst);
+                                            sq.bind_int64(nst, 1, cur);
+                                            if (sq.step(nst) != WinSqlite3Api::kRow) break;
+                                            const int64_t nxt = sq.column_int64(nst, 0);
+                                            if (nxt <= 0 || nxt == cur) break;
+                                            cur = nxt;
+                                        }
+                                        sq.finalize(nst);
+                                    }
+                                    if (!already_linked && tail > 0 && tail != layer_id) {
+                                        std::string uq = "UPDATE Layer SET LayerNextIndex = " + std::to_string(layer_id) +
+                                                         " WHERE MainId = " + std::to_string(tail) + ";";
+                                        sq.exec(db, uq.c_str(), nullptr, nullptr, nullptr);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

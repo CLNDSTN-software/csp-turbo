@@ -156,7 +156,9 @@ public:
     static const wchar_t* crash_trace_path() noexcept {
         return (s_crash_trace_override[0] != L'\0') ? s_crash_trace_override : paths::crash_trace_path();
     }
-    static const wchar_t* pending_update_path() noexcept { return paths::pending_update_path(); }
+    static const wchar_t* pending_update_path() noexcept {
+        return (s_pending_update_override[0] != L'\0') ? s_pending_update_override : paths::pending_update_path();
+    }
     static const wchar_t* boot_guard_path() noexcept {
         return (s_boot_guard_override[0] != L'\0') ? s_boot_guard_override : paths::boot_guard_path();
     }
@@ -194,6 +196,7 @@ public:
     static inline wchar_t                  s_crash_trace_override[MAX_PATH]{};
     static inline wchar_t                  s_boot_guard_override[MAX_PATH]{};
     static inline wchar_t                  s_version_trace_override[MAX_PATH]{};
+    static inline wchar_t                  s_pending_update_override[MAX_PATH]{};
     static inline std::atomic<bool>        s_minidump_enabled{true};
     static inline std::atomic<bool>        s_boot_guard_armed{false};
     static inline uint32_t                 s_core_pe_ts       = 0u;
@@ -207,7 +210,8 @@ public:
     static void set_crash_trace_path_override(
         const wchar_t* trace_path,
         const wchar_t* boot_guard = nullptr,
-        const wchar_t* version_trace = nullptr
+        const wchar_t* version_trace = nullptr,
+        const wchar_t* pending_update = nullptr
     ) noexcept {
         if (trace_path && trace_path[0]) {
             wcsncpy_s(s_crash_trace_override, trace_path, _TRUNCATE);
@@ -223,6 +227,11 @@ public:
             wcsncpy_s(s_version_trace_override, version_trace, _TRUNCATE);
         } else {
             s_version_trace_override[0] = L'\0';
+        }
+        if (pending_update && pending_update[0]) {
+            wcsncpy_s(s_pending_update_override, pending_update, _TRUNCATE);
+        } else {
+            s_pending_update_override[0] = L'\0';
         }
     }
 
@@ -753,6 +762,13 @@ public:
             }
         }
 
+        // F23: Arm boot_pending immediately after checking previous crash state (before migration/handlers)
+        // so any fast-fail during remaining startup initialization leaves the dead-man's-switch armed!
+        if (!is_hot_reload && s_mcfg.crash_loop_guard) {
+            write_boot_guard_file("boot_pending", GetCurrentProcessId(), cur_core_ts, cur_core_sz, s_turbo_ver);
+            s_boot_guard_armed.store(true, std::memory_order_release);
+        }
+
         const bool host_supported = sym_map_ok || (s_matched_profile != nullptr);
         if (verify_host_sha256 && !host_supported) {
             write_pending_update_json(s_host);
@@ -772,6 +788,9 @@ public:
             if (log_init_fn) log_init_fn(msg);
 
             if (!s_mcfg.allow_unknown_version) {
+                if (s_boot_guard_armed.exchange(false, std::memory_order_acq_rel)) {
+                    DeleteFileW(boot_guard_path());
+                }
                 return false;
             }
             append_trace_line(version_trace_path(),
@@ -782,10 +801,6 @@ public:
 
         if (s_mcfg.enable_crash_tracer && !s_core_id_override) {
             install_crash_handlers();
-        }
-        if (!is_hot_reload && s_mcfg.crash_loop_guard) {
-            write_boot_guard_file("boot_pending", GetCurrentProcessId(), cur_core_ts, cur_core_sz, s_turbo_ver);
-            s_boot_guard_armed.store(true, std::memory_order_release);
         }
         return true;
     }

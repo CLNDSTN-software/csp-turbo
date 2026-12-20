@@ -1145,10 +1145,12 @@ public:
         const PreviewBlobInput*              preview             = nullptr,
         const char*                          override_session_id = nullptr,
         int64_t                              override_epoch_sec  = 0,
-        const std::vector<uint8_t>*          tree_blob           = nullptr
+        const std::vector<uint8_t>*          tree_blob           = nullptr,
+        bool*                                out_tree_stored     = nullptr
     ) {
         if (out_bytes_written) *out_bytes_written = 0;
         if (out_dedup_hits)    *out_dedup_hits    = 0;
+        if (out_tree_stored)   *out_tree_stored   = false;
         const bool has_tree = (tree_blob != nullptr && tree_blob->size() >= 22u);
         if (tiles.empty() && !is_structural && !has_tree) return 0;
 
@@ -1376,10 +1378,15 @@ public:
                 sq.finalize(ust);
             }
             ok = (sq.exec(db_, "COMMIT;", nullptr, nullptr, nullptr) == WinSqlite3Api::kOk);
+            if (!ok) {
+                sq.exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+                commit_id = 0;
+            }
         } else {
             sq.exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
             commit_id = 0;
         }
+        if (out_tree_stored) *out_tree_stored = (ok && commit_id > 0 && store_tree_ref);
         return commit_id;
     }
 
@@ -1740,9 +1747,12 @@ public:
         bool                    allow_commit_preview_embed  = true,
         bool                    best_effort                 = false,
         size_t*                 out_skipped_corrupt_tiles   = nullptr,
-        ClipSpliceStats*        out_splice_stats            = nullptr
+        ClipSpliceStats*        out_splice_stats            = nullptr,
+        bool*                   out_degraded                = nullptr
     ) {
         if (out_skipped_corrupt_tiles) *out_skipped_corrupt_tiles = 0u;
+        if (out_degraded) *out_degraded = false;
+        bool degraded = false;
         std::wstring base_cp_path;
         struct LiveWorldAccum {
             bool     has_any_origin = false;
@@ -1898,6 +1908,7 @@ public:
                             const int bn    = sq.column_bytes(st, 7);
                             if (!b || bn <= 0) {
                                 if (best_effort) {
+                                    degraded = true;
                                     if (out_skipped_corrupt_tiles) ++(*out_skipped_corrupt_tiles);
                                     continue;
                                 }
@@ -1909,6 +1920,7 @@ public:
                                 ov.raw_pixels.resize(ov.raw_len);
                                 if (!lz4_decompress_block(b, static_cast<uint32_t>(bn), ov.raw_pixels.data(), ov.raw_len)) {
                                     if (best_effort) {
+                                        degraded = true;
                                         if (out_skipped_corrupt_tiles) ++(*out_skipped_corrupt_tiles);
                                         continue;
                                     }
@@ -2015,20 +2027,21 @@ public:
             std::string fb_err;
             // First try pure base-checkpoint self-repair (handles dup MainId / zero FK / behind ElemScheme)
             if (splice_clip_tiles(base_cp_path, out_clip_path, {}, fb_err, nullptr, 0, 0, out_splice_stats, nullptr)) {
-                err.clear();
+                degraded = true;
                 ok = true;
             } else {
                 const std::wstring tmp_fb = out_clip_path + L".tmp";
                 if (CopyFileW(base_cp_path.c_str(), tmp_fb.c_str(), FALSE) != 0 &&
                     verify_clip_file(tmp_fb, fb_err, true, false) &&
                     MoveFileExW(tmp_fb.c_str(), out_clip_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
-                    err.clear();
+                    degraded = true;
                     ok = true;
                 } else {
                     DeleteFileW(tmp_fb.c_str());
                 }
             }
         }
+        if (out_degraded) *out_degraded = degraded;
         if (ok && have_preview && out_used_preview) {
             *out_used_preview = std::move(chosen_preview);
         }

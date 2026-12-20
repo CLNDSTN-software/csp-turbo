@@ -162,7 +162,8 @@ inline int maybe_run_crash_child_from_cmdline() {
     const std::wstring trace_path = child_dir + L"\\crash_trace.log";
     const std::wstring guard_path = child_dir + L"\\boot_guard.flag";
     const std::wstring vtrace_path = child_dir + L"\\version_trace.log";
-    VersionAndTraceManager::set_crash_trace_path_override(trace_path.c_str(), guard_path.c_str(), vtrace_path.c_str());
+    const std::wstring pend_path = child_dir + L"\\pending_update.json";
+    VersionAndTraceManager::set_crash_trace_path_override(trace_path.c_str(), guard_path.c_str(), vtrace_path.c_str(), pend_path.c_str());
     VersionAndTraceManager::set_minidump_enabled(false);
     CrashShieldRegistry::get().configure(true, 1u);
     FatalCrashLatch::reset_for_tests();
@@ -834,6 +835,7 @@ inline int run_crash_hardening_tests(const char* argv0) {
         const std::wstring gpath = cdir + L"\\boot_guard.flag";
         const std::wstring tpath = cdir + L"\\crash_trace.log";
         const std::wstring vpath = cdir + L"\\version_trace.log";
+        const std::wstring ppath = cdir + L"\\pending_update.json";
         DWORD ec = 0u;
         const bool died_non_zero = spawn_and_wait_crash_child(self_exe, L"C7", cdir, ec);
         char label[128]{};
@@ -842,7 +844,7 @@ inline int run_crash_hardening_tests(const char* argv0) {
         chk(GetFileAttributesW(gpath.c_str()) != INVALID_FILE_ATTRIBUTES,
             "C7 boot_guard.flag survives kernel __fastfail with zero exception handlers");
 
-        VersionAndTraceManager::set_crash_trace_path_override(tpath.c_str(), gpath.c_str(), vpath.c_str());
+        VersionAndTraceManager::set_crash_trace_path_override(tpath.c_str(), gpath.c_str(), vpath.c_str(), ppath.c_str());
         FatalCrashLatch::reset_for_tests();
 
         // Same crashing build stays safely disabled across repeated launches

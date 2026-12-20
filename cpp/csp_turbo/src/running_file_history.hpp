@@ -1765,7 +1765,6 @@ private:
         int32_t                       op_kind       = 2;
         bool                          is_structural = false;
         std::vector<JournalTileInput> tiles;
-        std::vector<uint8_t>          tree_blob;
     };
 
     // Out-of-line runtime state keyed by `const RunningFileHistoryEngine*` so
@@ -2036,6 +2035,11 @@ private:
         std::vector<uint8_t>                latest_tree_blob;   // guarded by state_mtx_
         std::array<uint8_t, 16>             latest_tree_hash{}; // guarded by state_mtx_
         bool                                has_latest_tree = false; // guarded by state_mtx_
+        struct PendingTreePayload {
+            std::vector<uint8_t>    blob;
+            std::array<uint8_t, 16> hash{};
+        };
+        std::unordered_map<std::string, PendingTreePayload> pending_tree_by_doc; // guarded by state_mtx_ (out-of-line: keeps Gen-0 BgTask ABI!)
         std::unordered_map<std::string, std::array<uint8_t, 16>> last_committed_tree_hash_by_doc; // guarded by state_mtx_
         std::unordered_map<std::string, std::unordered_map<std::string, LayerBaseGrid>> doc_layer_base_grid; // guarded by state_mtx_
         uint32_t                            last_walk_folder_skips = 0u;
@@ -2546,6 +2550,9 @@ private:
             const bool has_mm_lid = has_col("Mipmap", "LayerId");
             const bool has_mi_lid = has_col("MipmapInfo", "LayerId");
             const bool has_of_lid = has_col("Offscreen", "LayerId");
+            const bool has_attr_c = has_col("Offscreen", "Attribute");
+            const bool has_rox_c  = has_col("Layer", "LayerRenderOffscrOffsetX") && has_col("Layer", "LayerRenderOffscrOffsetY");
+            const bool has_mox_c  = has_col("Layer", "LayerMaskOffscrOffsetX") && has_col("Layer", "LayerMaskOffscrOffsetY");
             const auto lid_cond = [&](const char* alias, bool has_lid) -> std::string {
                 if (!has_lid || !lay_id) return std::string();
                 return std::string(" AND (") + alias + ".LayerId IS NULL OR " + alias + ".LayerId = 0 OR " + alias + ".LayerId = l." + lay_id + ")";
@@ -2557,6 +2564,10 @@ private:
                 std::string sql =
                     std::string("SELECT l.LayerUuid, CAST(or1.BlockData AS TEXT), ") +
                     (msk_col ? "CAST(om1.BlockData AS TEXT), " : "NULL, ") +
+                    (has_attr_c ? "or1.Attribute, " : "NULL, ") +
+                    ((msk_col && has_attr_c) ? "om1.Attribute, " : "NULL, ") +
+                    (has_rox_c ? "COALESCE(l.LayerRenderOffscrOffsetX,0), COALESCE(l.LayerRenderOffscrOffsetY,0), " : "0, 0, ") +
+                    (has_mox_c ? "COALESCE(l.LayerMaskOffscrOffsetX,0), COALESCE(l.LayerMaskOffscrOffsetY,0), " : "0, 0, ") +
                     "l.rowid "
                     "FROM Layer l "
                     "LEFT JOIN Mipmap mr ON mr." + mip_id + " = l.LayerRenderMipmap" + lid_cond("mr", has_mm_lid) + " "
@@ -2576,7 +2587,7 @@ private:
                     static constexpr char kHex[] = "0123456789ABCDEF";
                     std::unordered_set<int64_t> seen_lrowids;
                     while (sq.step(st) == WinSqlite3Api::kRow) {
-                        if (!seen_lrowids.insert(sq.column_int64(st, 3)).second) continue;
+                        if (!seen_lrowids.insert(sq.column_int64(st, 9)).second) continue;
                         ClipLayerExternalMap row{};
                         const int t0 = sq.column_type ? sq.column_type(st, 0) : WinSqlite3Api::kTypeBlob;
                         if (t0 == WinSqlite3Api::kTypeBlob) {
@@ -2607,6 +2618,26 @@ private:
                         if (m_ext && std::strlen(reinterpret_cast<const char*>(m_ext)) == 40u) {
                             row.mask_ext_id = reinterpret_cast<const char*>(m_ext);
                         }
+                        if (const auto* ra = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 3))) {
+                            const int rn = sq.column_bytes(st, 3);
+                            ClipOffscreenAttrInfo ai{};
+                            if (rn >= 160 && parse_clip_offscreen_attribute(ra, static_cast<size_t>(rn), ai) && ai.valid) {
+                                row.render_tx = ai.tiles_x;
+                                row.render_ty = ai.tiles_y;
+                            }
+                        }
+                        if (const auto* ma = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 4))) {
+                            const int mn = sq.column_bytes(st, 4);
+                            ClipOffscreenAttrInfo ai{};
+                            if (mn >= 160 && parse_clip_offscreen_attribute(ma, static_cast<size_t>(mn), ai) && ai.valid) {
+                                row.mask_tx = ai.tiles_x;
+                                row.mask_ty = ai.tiles_y;
+                            }
+                        }
+                        row.render_off_ox = sq.column_int(st, 5);
+                        row.render_off_oy = sq.column_int(st, 6);
+                        row.mask_off_ox   = sq.column_int(st, 7);
+                        row.mask_off_oy   = sq.column_int(st, 8);
                         if (!row.layer_uuid_hex.empty() && (!row.render_ext_id.empty() || !row.mask_ext_id.empty())) {
                             out.layers.push_back(std::move(row));
                         }
@@ -3020,13 +3051,15 @@ private:
         size_t                         tree_cap = 0u,
         size_t*                        out_tree_count = nullptr,
         AuxState*                      ax = nullptr,
-        uint32_t*                      out_folder_skips = nullptr
+        uint32_t*                      out_folder_skips = nullptr,
+        bool*                          out_truncated = nullptr
     ) noexcept {
         out_count = 0u;
         topo_hash = 0ULL;
         layer_count = 0u;
         if (out_tree_count) *out_tree_count = 0u;
         if (out_folder_skips) *out_folder_skips = 0u;
+        if (out_truncated) *out_truncated = false;
         if (!root || reinterpret_cast<uintptr_t>(root) < 0x10000ULL || !stack_buf || stack_cap == 0u) return false;
         const size_t off_uuid   = g_csp_structs.pwlayer_uuid_lo;
         const size_t off_cbeg   = g_csp_structs.pwlayer_children_beg;
@@ -3034,6 +3067,7 @@ private:
         const size_t off_folder = g_csp_structs.pwlayer_folder_flags;
         size_t tree_cnt = 0u;
         uint32_t f_skips = 0u;
+        bool truncated = false;
         __try {
             size_t sp = 0u;
             stack_buf[sp++] = AuxState::WalkFramePod{ root, 0, -1 };
@@ -3041,7 +3075,11 @@ private:
                 const AuxState::WalkFramePod fr = stack_buf[--sp];
                 const uint8_t* node = fr.node;
                 const int32_t depth = fr.depth;
-                if (!node || reinterpret_cast<uintptr_t>(node) < 0x10000ULL || depth > 24 || layer_count > 4096u) {
+                if (!node || reinterpret_cast<uintptr_t>(node) < 0x10000ULL) {
+                    continue;
+                }
+                if (depth > 24 || layer_count > 4096u) {
+                    truncated = true;
                     continue;
                 }
                 if (depth > 0 && is_pw_layer_light_table(node)) {
@@ -3056,6 +3094,7 @@ private:
                 if (cb && ce > cb && reinterpret_cast<uintptr_t>(cb) >= 0x10000ULL) {
                     const ptrdiff_t raw_cnt = ce - cb;
                     if (raw_cnt > 0 && raw_cnt <= 4096) cnt = raw_cnt;
+                    else if (raw_cnt > 4096) truncated = true;
                 }
                 const bool is_folder_node = (depth == 0) || ((folder_flags & 1u) != 0u);
                 const CspLayerKind ckind = classify_pw_layer_kind(node);
@@ -3069,10 +3108,14 @@ private:
 
                 int32_t cur_pod_idx = fr.parent_pod_idx;
                 AuxState::RawLayerTreeNodePod* pod_ptr = nullptr;
-                if (out_tree_buf && tree_cnt < tree_cap && (depth == 0 || u0 != 0ULL || u1 != 0ULL)) {
-                    cur_pod_idx = static_cast<int32_t>(tree_cnt++);
-                    pod_ptr = &out_tree_buf[cur_pod_idx];
-                    read_layer_tree_pod_unchecked(node, uuid16, depth, fr.parent_pod_idx, is_folder_node, ckind, folder_flags, ax, *pod_ptr);
+                if (out_tree_buf && (depth == 0 || u0 != 0ULL || u1 != 0ULL)) {
+                    if (tree_cnt < tree_cap) {
+                        cur_pod_idx = static_cast<int32_t>(tree_cnt++);
+                        pod_ptr = &out_tree_buf[cur_pod_idx];
+                        read_layer_tree_pod_unchecked(node, uuid16, depth, fr.parent_pod_idx, is_folder_node, ckind, folder_flags, ax, *pod_ptr);
+                    } else {
+                        truncated = true;
+                    }
                 }
 
                 if (depth > 0 && (u0 != 0ULL || u1 != 0ULL)) {
@@ -3147,16 +3190,22 @@ private:
                     // Push children in reverse so LIFO stack visits in exact pre-order (bottom-to-top)!
                     for (ptrdiff_t i = cnt - 1; i >= 0; --i) {
                         const auto* ch = reinterpret_cast<const uint8_t*>(cb[i].ptr);
-                        if (ch && reinterpret_cast<uintptr_t>(ch) >= 0x10000ULL && sp < stack_cap) {
-                            stack_buf[sp++] = AuxState::WalkFramePod{ ch, depth + 1, cur_pod_idx };
+                        if (ch && reinterpret_cast<uintptr_t>(ch) >= 0x10000ULL) {
+                            if (sp < stack_cap) {
+                                stack_buf[sp++] = AuxState::WalkFramePod{ ch, depth + 1, cur_pod_idx };
+                            } else {
+                                truncated = true;
+                            }
                         }
                     }
                 }
             }
             if (out_tree_count) *out_tree_count = tree_cnt;
             if (out_folder_skips) *out_folder_skips = f_skips;
+            if (out_truncated) *out_truncated = truncated;
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (out_truncated) *out_truncated = true;
             return false;
         }
     }
@@ -3175,27 +3224,32 @@ private:
         size_t                         tree_cap = 0u,
         size_t*                        out_tree_count = nullptr,
         AuxState*                      ax = nullptr,
-        uint32_t*                      out_folder_skips = nullptr
+        uint32_t*                      out_folder_skips = nullptr,
+        bool*                          out_truncated = nullptr
     ) noexcept {
         out_count = 0u;
         topo_hash = 0ULL;
         layer_count = 0u;
         if (out_tree_count) *out_tree_count = 0u;
         if (out_folder_skips) *out_folder_skips = 0u;
+        if (out_truncated) *out_truncated = false;
         if (!root || !stack_buf || stack_cap == 0u) return;
         size_t tree_cnt = 0u;
         uint32_t f_skips = 0u;
+        bool truncated = false;
         size_t sp = 0u;
         stack_buf[sp++] = AuxState::WalkFramePod{ root, 0, -1 };
         while (sp > 0u) {
             const AuxState::WalkFramePod fr = stack_buf[--sp];
-            if (!fr.node || fr.depth > 24 || layer_count > 4096u) continue;
+            if (!fr.node) continue;
+            if (fr.depth > 24 || layer_count > 4096u) { truncated = true; continue; }
             RawLayerEntry raw{};
-            if (!read_layer_info_pod_seh(fr.node, raw)) continue;
+            if (!read_layer_info_pod_seh(fr.node, raw)) { truncated = true; continue; }
             bool is_folder_node = (fr.depth == 0);
             CspLayerKind ckind = CspLayerKind::Raster;
             AuxState::RawLayerTreeNodePod tmp_pod{};
             if (!read_layer_tree_pod_seh(fr.node, raw.uuid16, fr.depth, fr.parent_pod_idx, is_folder_node, ckind, ax, tmp_pod)) {
+                truncated = true;
                 continue;
             }
             ++layer_count;
@@ -3207,10 +3261,14 @@ private:
 
             int32_t cur_pod_idx = fr.parent_pod_idx;
             AuxState::RawLayerTreeNodePod* pod_ptr = nullptr;
-            if (out_tree_buf && tree_cnt < tree_cap && (fr.depth == 0 || u0 != 0ULL || u1 != 0ULL)) {
-                cur_pod_idx = static_cast<int32_t>(tree_cnt++);
-                out_tree_buf[cur_pod_idx] = tmp_pod;
-                pod_ptr = &out_tree_buf[cur_pod_idx];
+            if (out_tree_buf && (fr.depth == 0 || u0 != 0ULL || u1 != 0ULL)) {
+                if (tree_cnt < tree_cap) {
+                    cur_pod_idx = static_cast<int32_t>(tree_cnt++);
+                    out_tree_buf[cur_pod_idx] = tmp_pod;
+                    pod_ptr = &out_tree_buf[cur_pod_idx];
+                } else {
+                    truncated = true;
+                }
             }
 
             if (fr.depth > 0 && (u0 != 0ULL || u1 != 0ULL)) {
@@ -3262,16 +3320,23 @@ private:
             }
             const BoostSharedPtr* beg = nullptr;
             ptrdiff_t cnt = 0;
-            if (!get_layer_children_pod_seh(fr.node, beg, cnt)) continue;
+            if (!get_layer_children_pod_seh(fr.node, beg, cnt)) { truncated = true; continue; }
             for (ptrdiff_t i = cnt - 1; i >= 0; --i) {
                 const uint8_t* ch = nullptr;
-                if (read_child_ptr_seh(beg, i, ch) && ch && sp < stack_cap) {
-                    stack_buf[sp++] = AuxState::WalkFramePod{ ch, fr.depth + 1, cur_pod_idx };
+                if (!read_child_ptr_seh(beg, i, ch)) {
+                    truncated = true;
+                } else if (ch) {
+                    if (sp < stack_cap) {
+                        stack_buf[sp++] = AuxState::WalkFramePod{ ch, fr.depth + 1, cur_pod_idx };
+                    } else {
+                        truncated = true;
+                    }
                 }
             }
         }
         if (out_tree_count) *out_tree_count = tree_cnt;
         if (out_folder_skips) *out_folder_skips = f_skips;
+        if (out_truncated) *out_truncated = truncated;
     }
 
     void walk_layers_collect(const uint8_t* node, int depth, std::vector<OffscreenSpan>& spans, uint64_t& topo_hash, uint32_t& layer_count) {
@@ -3410,20 +3475,22 @@ private:
         uint64_t topo_hash = 0ULL;
         uint32_t layer_count = 0u;
         uint32_t folder_skips = 0u;
+        bool walk_truncated = false;
         if (!walk_layers_collect_pod_fast_seh(
                 root,
                 ax->scratch_walk_stack.data(), ax->scratch_walk_stack.size(),
                 ax->scratch_pod_spans.data(), kMaxPodSpans,
                 n_spans, topo_hash, layer_count,
                 ax->scratch_tree_pods.data(), kMaxTreeNodes, &n_tree,
-                ax.get(), &folder_skips)) {
+                ax.get(), &folder_skips, &walk_truncated)) {
+            walk_truncated = false;
             walk_layers_collect_pod_safe(
                 root,
                 ax->scratch_walk_stack.data(), ax->scratch_walk_stack.size(),
                 ax->scratch_pod_spans.data(), kMaxPodSpans,
                 n_spans, topo_hash, layer_count,
                 ax->scratch_tree_pods.data(), kMaxTreeNodes, &n_tree,
-                ax.get(), &folder_skips);
+                ax.get(), &folder_skips, &walk_truncated);
         }
         ax->scratch_pod_spans.resize(n_spans);
         ax->scratch_tree_pods.resize(n_tree);
@@ -3438,9 +3505,10 @@ private:
             });
 
         // Zero-alloc direct CTLT v1 binary serialization into reusable scratch_tree_blob
+        // F6: NEVER publish a tree snapshot from a truncated/partial walk so reconciliation cannot delete unvisited layers!
         std::array<uint8_t, 16> new_tree_hash{};
         bool have_tree_blob = false;
-        if (n_tree > 0u) {
+        if (!walk_truncated && n_tree > 0u) {
             auto& out = ax->scratch_tree_blob;
             out.clear();
             const size_t est_cap = 64u + n_tree * 224u;
@@ -3553,7 +3621,10 @@ private:
             }
             last_topo_hash_   = topo_hash;
             last_layer_count_ = layer_count;
-            if (tree_changed) {
+            if (walk_truncated) {
+                ax->has_latest_tree = false;
+                ax->latest_tree_blob.clear();
+            } else if (tree_changed) {
                 ax->latest_tree_blob.swap(ax->scratch_tree_blob);
                 ax->latest_tree_hash = new_tree_hash;
                 ax->has_latest_tree  = true;
@@ -4010,8 +4081,6 @@ private:
 
         auto maybe_emit_tree_only_commit = [&]() -> bool {
             if (doc_id.empty() || cp_id <= 0) return false;
-            std::vector<uint8_t> tree_to_send;
-            std::array<uint8_t, 16> thash{};
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 if (!ax->has_latest_tree || ax->latest_tree_blob.size() < 22u) return false;
@@ -4019,9 +4088,11 @@ private:
                 if (it != ax->last_committed_tree_hash_by_doc.end() && it->second == ax->latest_tree_hash) {
                     return false;
                 }
-                tree_to_send = ax->latest_tree_blob;
-                thash        = ax->latest_tree_hash;
-                ax->last_committed_tree_hash_by_doc[doc_id] = thash;
+                auto pit = ax->pending_tree_by_doc.find(doc_id);
+                if (pit != ax->pending_tree_by_doc.end() && pit->second.hash == ax->latest_tree_hash) {
+                    return false;
+                }
+                ax->pending_tree_by_doc[doc_id] = AuxState::PendingTreePayload{ ax->latest_tree_blob, ax->latest_tree_hash };
             }
             ax->diag_tree_commits.fetch_add(1, std::memory_order_relaxed);
             BgTask task{};
@@ -4030,8 +4101,12 @@ private:
             task.checkpoint_id = cp_id;
             task.op_kind       = 14; // pure metadata / layer-tree commit
             task.is_structural = true;
-            task.tree_blob     = std::move(tree_to_send);
-            enqueue_bg_task(std::move(task));
+            if (!enqueue_bg_task(std::move(task))) {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                ax->pending_tree_by_doc.erase(doc_id);
+                ax->last_committed_tree_hash_by_doc.erase(doc_id);
+                return false;
+            }
             return true;
         };
         if (unique_tes.empty()) {
@@ -4427,13 +4502,15 @@ private:
             if (ax->has_latest_tree && ax->latest_tree_blob.size() >= 22u) {
                 auto it = ax->last_committed_tree_hash_by_doc.find(doc_id);
                 if (it == ax->last_committed_tree_hash_by_doc.end() || it->second != ax->latest_tree_hash) {
-                    task.tree_blob = ax->latest_tree_blob;
-                    ax->last_committed_tree_hash_by_doc[doc_id] = ax->latest_tree_hash;
+                    ax->pending_tree_by_doc[doc_id] = AuxState::PendingTreePayload{ ax->latest_tree_blob, ax->latest_tree_hash };
                     ax->diag_tree_commits.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
-        enqueue_bg_task(std::move(task));
+        if (!enqueue_bg_task(std::move(task))) {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            ax->last_committed_tree_hash_by_doc.erase(doc_id);
+        }
     }
 
     void flush_deferred_preview_on_ui_thread() {
@@ -4589,7 +4666,7 @@ private:
 
     // Background worker thread (THREAD_MODE_BACKGROUND_BEGIN: very low CPU + disk I/O + memory priority):
     // 100% invisible to Clip Studio Paint drawing, canvas rendering, and swap I/O!
-    void enqueue_bg_task(BgTask&& t) {
+    bool enqueue_bg_task(BgTask&& t) {
         const bool is_cp_or_map =
             (t.kind == BgTask::Kind::SnapshotCheckpoint ||
              t.kind == BgTask::Kind::CompactCheckpoint  ||
@@ -4608,6 +4685,7 @@ private:
             }
             if (wake_event_) SetEvent(wake_event_);
         }
+        return pushed;
     }
 
     void enqueue_layer_map_bootstrap() {
@@ -5083,19 +5161,42 @@ private:
                     ax->diag_compact_rebased.fetch_add(1, std::memory_order_relaxed);
                 }
             }
+            AuxState::PendingTreePayload pending_tree{};
+            bool has_pending_tree = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                auto pit = ax->pending_tree_by_doc.find(task.doc_id);
+                if (pit != ax->pending_tree_by_doc.end() && pit->second.blob.size() >= 22u) {
+                    pending_tree = std::move(pit->second);
+                    ax->pending_tree_by_doc.erase(pit);
+                    has_pending_tree = true;
+                }
+            }
             uint64_t bytes_written = 0, dedup_hits = 0;
+            bool tree_stored = false;
             const int64_t cid = store_.append_tile_commit(
                 task.doc_id, effective_cp_id, task.op_kind, task.is_structural, task.tiles,
                 &bytes_written, &dedup_hits,
                 has_encoded_preview ? &encoded_preview : nullptr,
                 nullptr, 0,
-                task.tree_blob.empty() ? nullptr : &task.tree_blob
+                has_pending_tree ? &pending_tree.blob : nullptr,
+                &tree_stored
             );
             if (cid > 0) {
                 ax->last_commit_id.store(cid, std::memory_order_release);
                 {
                     std::lock_guard<std::mutex> lk(state_mtx_);
                     ax->last_commit_id_by_doc[task.doc_id] = cid;
+                    if (has_pending_tree) {
+                        if (tree_stored) {
+                            ax->last_committed_tree_hash_by_doc[task.doc_id] = pending_tree.hash;
+                        } else {
+                            if (ax->pending_tree_by_doc.find(task.doc_id) == ax->pending_tree_by_doc.end()) {
+                                ax->pending_tree_by_doc[task.doc_id] = std::move(pending_tree);
+                            }
+                            ax->last_committed_tree_hash_by_doc.erase(task.doc_id);
+                        }
+                    }
                 }
                 ax->commits_since_cp.fetch_add(1, std::memory_order_relaxed);
                 ax->store_mutation_seq.fetch_add(1, std::memory_order_release);
@@ -5105,6 +5206,12 @@ private:
                     stats_->history_tiles_deduped.fetch_add(dedup_hits, std::memory_order_relaxed);
                     stats_->history_bytes_written.fetch_add(bytes_written, std::memory_order_relaxed);
                 }
+            } else if (has_pending_tree) {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                if (ax->pending_tree_by_doc.find(task.doc_id) == ax->pending_tree_by_doc.end()) {
+                    ax->pending_tree_by_doc[task.doc_id] = std::move(pending_tree);
+                }
+                ax->last_committed_tree_hash_by_doc.erase(task.doc_id);
             }
         } else if (task.kind == BgTask::Kind::AttachCommitPreview) {
             if (task.reason.size() > 3u && task.reason.compare(0, 3, "pv:") == 0 && !task.doc_id.empty()) {
@@ -5302,9 +5409,11 @@ private:
         dlg.btn2    = L"Browse History";
         dlg.btn3    = L"Dismiss";
         const int ans = show_csp_modal_dialog(GetActiveWindow(), query_csp_theme(exe_base_), dlg);
+        bool allow_ack_dead_sessions = true;
         if (ans == 1) {
             std::vector<std::wstring> recovered_paths;
             size_t failed_count = 0u;
+            size_t degraded_count = 0u;
             std::string first_err;
             for (const auto& it : items) {
                 const int64_t now = history_util::utc_now_epoch_sec();
@@ -5312,17 +5421,30 @@ private:
                 const std::wstring out_clip = make_unique_recovered_clip_path(store_.recovered_dir(), base, L"recovered", now);
                 std::string err;
                 ClipSpliceStats sp_stats{};
+                size_t skipped_corrupt = 0u;
+                bool degraded = false;
                 bool ok = false;
                 if (!it.atomic_backup_path.empty()) {
                     ok = (CopyFileW(it.atomic_backup_path.c_str(), out_clip.c_str(), FALSE) != 0);
                     if (ok) DeleteFileW(it.atomic_backup_path.c_str());
                     else err = "Failed copying pre-save atomic backup";
                 } else {
-                    ok = store_.reconstruct_snapshot_to_clip(it.doc_id, it.latest_commit_id, it.latest_checkpoint_id, out_clip, err, nullptr, nullptr, true, true, nullptr, &sp_stats);
+                    ok = store_.reconstruct_snapshot_to_clip(it.doc_id, it.latest_commit_id, it.latest_checkpoint_id, out_clip, err, nullptr, nullptr, true, true, &skipped_corrupt, &sp_stats, &degraded);
                 }
                 if (ok) {
                     recovered_paths.push_back(out_clip);
                     if (stats_) stats_->history_recoveries.fetch_add(1, std::memory_order_relaxed);
+                    if (degraded) {
+                        ++degraded_count;
+                        bug_report::record_event(
+                            bug_report::EvtSrc::Diag,
+                            "Crash recovery degraded (partial): doc=%s cid=%lld cp=%lld skipped_corrupt=%zu err=%s",
+                            it.doc_id.c_str(),
+                            static_cast<long long>(it.latest_commit_id),
+                            static_cast<long long>(it.latest_checkpoint_id),
+                            skipped_corrupt,
+                            err.empty() ? "base_checkpoint_fallback" : err.c_str());
+                    }
                 } else {
                     ++failed_count;
                     if (first_err.empty()) first_err = err.empty() ? "Unknown recovery error" : err;
@@ -5339,13 +5461,22 @@ private:
             for (const auto& rp : recovered_paths) {
                 open_clip_directly_in_csp(rp);
             }
-            if (failed_count > 0u) {
+            if (failed_count > 0u || degraded_count > 0u) {
+                allow_ack_dead_sessions = false;
                 CspModalDialogDesc fdlg{};
-                fdlg.title   = L"CSP-Turbo Crash Recovery";
-                fdlg.heading = L"Some Files Could Not Be Recovered";
-                fdlg.body    = std::to_wstring(failed_count) + L" file(s) failed automatic recovery.\n\nDetails: " + utf8_to_wide(first_err);
-                fdlg.icon    = CspDialogIcon::Error;
-                fdlg.btn1    = L"OK";
+                fdlg.title = L"CSP-Turbo Crash Recovery";
+                if (failed_count > 0u) {
+                    fdlg.heading = L"Some Files Could Not Be Recovered";
+                    fdlg.body    = std::to_wstring(failed_count) + L" file(s) failed automatic recovery" +
+                                   (degraded_count > 0u ? (L" and " + std::to_wstring(degraded_count) + L" recovered only partially") : L"") +
+                                   L". Backups were kept in Time-Travel History.\n\nDetails: " + utf8_to_wide(first_err);
+                    fdlg.icon    = CspDialogIcon::Error;
+                } else {
+                    fdlg.heading = L"Partial Crash Recovery Completed";
+                    fdlg.body    = std::to_wstring(degraded_count) + L" file(s) fell back to an earlier checkpoint or skipped unreadable tiles. Original backups were kept in Time-Travel History.";
+                    fdlg.icon    = CspDialogIcon::Warning;
+                }
+                fdlg.btn1 = L"OK";
                 show_csp_modal_dialog(GetActiveWindow(), query_csp_theme(exe_base_), fdlg);
             }
         } else if (ans == 2) {
@@ -5360,7 +5491,9 @@ private:
                 if (!it.atomic_backup_path.empty()) DeleteFileW(it.atomic_backup_path.c_str());
             }
         }
-        store_.acknowledge_all_dead_crash_sessions();
+        if (allow_ack_dead_sessions) {
+            store_.acknowledge_all_dead_crash_sessions();
+        }
     }
 
     // ------------------------------------------------------------------------

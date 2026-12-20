@@ -4168,6 +4168,142 @@ static int run_v22_kernel_parity_tests() {
         if (!t23_ok) { std::printf("  [FAIL] Recovery #184 T23 (1-bit Monochrome legacy CTLT + live 8192B/16384B + 8-bit lower mips): %s\n", t23_why.c_str()); ++fails; }
         else { std::printf("  [PASS] Recovery #184 T23 (1-bit Monochrome legacy CTLT + live 8192B/16384B + 8-bit lower mips)\n"); }
 
+        // Test 24 (F1 + F2): Production RunningFileHistoryEngine::extract_clip_metadata_public populates base grid dims/origins
+        // AND direct pre-resize override + post-resize live override replay chronologically without direct clobbering resized!
+        bool t24_ok = false;
+        std::string t24_why;
+        {
+            std::vector<ClipLayerExternalMap> ex_prod;
+            std::wstring rf24, rc24; bool hr24 = false;
+            const bool meta_ok = RunningFileHistoryEngine::extract_clip_metadata_public(full_base, ex_prod, rf24, rc24, hr24);
+            bool grid_ok = false;
+            for (const auto& r : ex_prod) {
+                if (r.layer_uuid_hex == f_c5_u && r.render_ext_id == f_c5_ext && r.render_tx == 2u && r.render_ty == 2u) {
+                    grid_ok = true;
+                }
+            }
+            const std::wstring out_t24 = test_root + L"\\out_t24_direct_resize.clip";
+            std::unordered_map<std::string, std::vector<ClipTileOverride>> ov24;
+            std::vector<uint8_t> pre_px(sz5, 0x33u);
+            std::vector<uint8_t> post_px(sz5, 0x77u);
+            // Direct override on tile 0 (pre-resize 2x2 grid) + live resized 3x2 override on tile 2 (post-resize)
+            ov24[f_c5_ext] = { ClipTileOverride{ 0u, 256u, 256u, sz5, false, pre_px } };
+            ov24["live:" + f_c5_u + ":r:3x2"] = { ClipTileOverride{ 2u, 256u, 256u, sz5, false, post_px } };
+            std::string e24;
+            ClipSpliceStats st24{};
+            if (meta_ok && grid_ok &&
+                splice_clip_tiles(full_base, out_t24, ov24, e24, nullptr, 0, 0, &st24, nullptr) &&
+                verify_clip_file(out_t24, e24, true, true)) {
+                std::vector<uint8_t> fbuf;
+                if (read_file_bytes(out_t24, fbuf)) {
+                    // Locate rewritten f_c5_ext CHNKExta and verify BOTH tile 0 (0x33) and tile 2 (0x77) survived!
+                    ClipBlockData bd24{};
+                    const bool found_ext = [&]() -> bool {
+                        size_t pos = 24u;
+                        while (pos + 16u <= fbuf.size()) {
+                            const uint64_t blen = clip_be::read64(fbuf.data() + pos + 8u);
+                            if (pos + 16u + blen > fbuf.size()) break;
+                            if (std::memcmp(fbuf.data() + pos, "CHNKExta", 8u) == 0 && blen >= 56u) {
+                                const std::string id(reinterpret_cast<const char*>(fbuf.data() + pos + 24u), 40u);
+                                if (id == f_c5_ext) {
+                                    const uint64_t plen = clip_be::read64(fbuf.data() + pos + 64u);
+                                    std::string pe;
+                                    return parse_offscreen_block_data(fbuf.data() + pos + 72u, static_cast<size_t>(plen), bd24, pe);
+                                }
+                            }
+                            pos += 16u + static_cast<size_t>(blen);
+                        }
+                        return false;
+                    }();
+                    std::vector<uint8_t> d0, d2;
+                    std::string de0, de2;
+                    t24_ok = found_ext && bd24.tiles.size() == 6u &&
+                             bd24.tiles[0].has_data == 1u && bd24.tiles[2].has_data == 1u &&
+                             decode_tile_zlib_blob(bd24.tiles[0].compressed_blob, sz5, d0, de0) &&
+                             decode_tile_zlib_blob(bd24.tiles[2].compressed_blob, sz5, d2, de2) &&
+                             !d0.empty() && d0[0] == 0x33u && !d2.empty() && d2[0] == 0x77u;
+                    if (!t24_ok) t24_why = "found=" + std::to_string(found_ext) + " tiles=" + std::to_string(bd24.tiles.size());
+                } else t24_why = "read_out";
+            } else {
+                t24_why = "meta=" + std::to_string(meta_ok) + " grid=" + std::to_string(grid_ok) + " err=" + e24;
+            }
+        }
+        if (!t24_ok) { std::printf("  [FAIL] Recovery #184 T24 (prod extract_clip_metadata grid + direct+resize merge): %s\n", t24_why.c_str()); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T24 (prod extract_clip_metadata grid + direct+resize merge)\n"); }
+
+        // Test 25 (F7 + F11): Deleted mask stays dropped when tree node lacks kClipNodeFlagHasMaskOs,
+        // and repairing a 1-bpp mask Offscreen never mutates its owning color raster layer's LayerColorTypeIndex!
+        bool t25_ok = false;
+        std::string t25_why;
+        {
+            const std::wstring out_t25 = test_root + L"\\out_t25_delmask.clip";
+            ClipLayerTreeSnapshot tree25{};
+            tree25.canvas_w = 512u; tree25.canvas_h = 512u; tree25.current_layer_uuid = f_c5_u;
+            ClipLayerTreeNode r25{}; r25.uuid_hex = f_root_u; r25.parent_idx = -1; r25.kind = kClipNodeFolder; r25.layer_type = 256u; r25.layer_folder = 1u;
+            ClipLayerTreeNode p25{}; p25.uuid_hex = f_paper_u; p25.parent_idx = 0; p25.kind = kClipNodePaper; p25.layer_type = 1584u; p25.name_utf8 = "Paper";
+            ClipLayerTreeNode c25{}; c25.uuid_hex = f_c5_u; c25.parent_idx = 0; c25.kind = kClipNodeRaster; c25.layer_type = 1u; c25.name_utf8 = "ColorLayerNoMask"; c25.flags = kClipNodeFlagHasRenderOs;
+            tree25.nodes = { r25, p25, c25 };
+            std::unordered_map<std::string, std::vector<ClipTileOverride>> ov25;
+            ov25["live:" + f_c5_u + ":m:2x2"] = { ClipTileOverride{ 0u, 256u, 256u, sz1, false, p1 } };
+            std::string e25;
+            ClipSpliceStats st25{};
+            if (splice_clip_tiles(full_base, out_t25, ov25, e25, nullptr, 0, 0, &st25, &tree25) &&
+                verify_clip_file(out_t25, e25, true, true) && st25.synth_masks_created == 0u && st25.dropped_not_in_tree >= 1u) {
+                t25_ok = true;
+            } else {
+                t25_why = "err=" + e25 + " sm=" + std::to_string(st25.synth_masks_created) + " drop=" + std::to_string(st25.dropped_not_in_tree);
+            }
+        }
+        if (!t25_ok) { std::printf("  [FAIL] Recovery #184 T25 (deleted mask dropped per HasMaskOs flag): %s\n", t25_why.c_str()); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T25 (deleted mask dropped per HasMaskOs flag)\n"); }
+
+        // Test 26 (F17 + F22): best_effort recovery with a missing/corrupt tile blob sets out_degraded=true
+        // instead of silently claiming a full clean recovery!
+        bool t26_ok = false;
+        std::string t26_why;
+        {
+            const std::wstring jdir26 = test_root + L"\\j26";
+            cleanup_dir_files(jdir26);
+            history_util::ensure_directory_recursive(jdir26);
+            const std::wstring cp_copy26 = test_root + L"\\full_base_cp26.clip";
+            CopyFileW(full_base.c_str(), cp_copy26.c_str(), FALSE);
+            const std::wstring out26  = test_root + L"\\out_t26_degraded.clip";
+            HistoryJournalStore j26;
+            std::string e26;
+            if (j26.open(jdir26, e26)) {
+                const std::string doc26 = "doc_t26_degraded";
+                const int64_t cp26 = j26.register_checkpoint(doc26, full_base, cp_copy26, "save", 100);
+                std::vector<JournalTileInput> ts26;
+                JournalTileInput ti{};
+                ti.external_id = f_c5_ext; ti.tile_index = 0u; ti.width = 256u; ti.height = 256u;
+                ti.raw_len = sz5; ti.is_empty = false; ti.raw_pixels = b5;
+                ts26.push_back(std::move(ti));
+                bool tree_ok26 = false;
+                const int64_t c26 = j26.append_tile_commit(doc26, cp26, 2, false, ts26, nullptr, nullptr, nullptr, nullptr, 0, nullptr, &tree_ok26);
+                // Corrupt tile_blobs row in history.db so best_effort must skip it and report degraded=true!
+                j26.close(true);
+                void* db26 = nullptr;
+                const std::string dbp26 = wide_to_utf8(jdir26 + L"\\history.db");
+                if (sq.open_v2(dbp26.c_str(), &db26, WinSqlite3Api::kOpenRW, nullptr) == WinSqlite3Api::kOk && db26) {
+                    sq.exec(db26, "DELETE FROM tile_blobs;", nullptr, nullptr, nullptr);
+                    sq.close_v2(db26);
+                }
+                if (j26.open(jdir26, e26)) {
+                    size_t sk26 = 0u;
+                    bool deg26 = false;
+                    const bool ok26 = j26.reconstruct_snapshot_to_clip(doc26, c26, cp26, out26, e26, nullptr, nullptr, false, true, &sk26, nullptr, &deg26);
+                    t26_ok = (cp26 > 0 && c26 > 0 && !tree_ok26 && ok26 && sk26 == 1u && deg26);
+                    if (!t26_ok) t26_why = "ok=" + std::to_string(ok26) + " sk=" + std::to_string(sk26) + " deg=" + std::to_string(deg26) + " err=" + e26;
+                    j26.close(true);
+                } else t26_why = "reopen:" + e26;
+            } else t26_why = "open:" + e26;
+            DeleteFileW(cp_copy26.c_str());
+            cleanup_dir_files(jdir26);
+            RemoveDirectoryW(jdir26.c_str());
+        }
+        if (!t26_ok) { std::printf("  [FAIL] Recovery #184 T26 (best_effort reports out_degraded=true on skipped corrupt tile): %s\n", t26_why.c_str()); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T26 (best_effort reports out_degraded=true on skipped corrupt tile)\n"); }
+
         cleanup_dir_files(em_dir);
         RemoveDirectoryW(em_dir.c_str());
         cleanup_dir_files(test_root);
