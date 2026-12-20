@@ -877,6 +877,85 @@ static int run_v22_kernel_parity_tests() {
             std::printf("  [PASS] Engine 14 ParallelForPool (256 work-steal + nested inline)  (0 diffs)\n");
         }
         pfor.shutdown();
+
+        // I7 Regression: concurrent dispatch() + shutdown() stress across all 3 worker pools (zero deadlock!)
+        bool shut_ok = true;
+        for (int iter = 0; iter < 16 && shut_ok; ++iter) {
+            ParallelForPool rp;
+            rp.init(4);
+            std::atomic<bool> go{false};
+            std::atomic<int> sum{0};
+            std::thread disp([&]() {
+                while (!go.load(std::memory_order_acquire)) _mm_pause();
+                for (int r = 0; r < 12; ++r) {
+                    rp.dispatch(64, [](void* p, int32_t) {
+                        reinterpret_cast<std::atomic<int>*>(p)->fetch_add(1, std::memory_order_relaxed);
+                    }, &sum, 4);
+                }
+            });
+            std::thread shut([&]() {
+                while (!go.load(std::memory_order_acquire)) _mm_pause();
+                if (iter & 1) Sleep(0);
+                rp.shutdown();
+            });
+            go.store(true, std::memory_order_release);
+            disp.join();
+            shut.join();
+            if (sum.load() != 12 * 64) shut_ok = false;
+
+            FastCanvasPool cp;
+            cp.init(4);
+            std::atomic<bool> go2{false};
+            std::atomic<int> sum2{0};
+            std::thread disp2([&]() {
+                while (!go2.load(std::memory_order_acquire)) _mm_pause();
+                for (int r = 0; r < 12; ++r) {
+                    cp.dispatch(64, [](void* p, int32_t) {
+                        reinterpret_cast<std::atomic<int>*>(p)->fetch_add(1, std::memory_order_relaxed);
+                    }, &sum2, 4);
+                }
+            });
+            std::thread shut2([&]() {
+                while (!go2.load(std::memory_order_acquire)) _mm_pause();
+                if (iter & 1) Sleep(0);
+                cp.shutdown();
+            });
+            go2.store(true, std::memory_order_release);
+            disp2.join();
+            shut2.join();
+            if (sum2.load() != 12 * 64) shut_ok = false;
+
+            TurboWorkerPool tp;
+            tp.init(4);
+            std::atomic<bool> go3{false};
+            static std::atomic<int> s_strip_rows{0};
+            s_strip_rows.store(0, std::memory_order_relaxed);
+            PWBlockRender br{};
+            br.width = 256; br.height = 256; br.dst_mode = 1;
+            std::thread disp3([&]() {
+                while (!go3.load(std::memory_order_acquire)) _mm_pause();
+                for (int r = 0; r < 12; ++r) {
+                    tp.dispatch_strips(&br, [](PWBlockRender* sub) {
+                        s_strip_rows.fetch_add(sub->height, std::memory_order_relaxed);
+                    }, 1024);
+                }
+            });
+            std::thread shut3([&]() {
+                while (!go3.load(std::memory_order_acquire)) _mm_pause();
+                if (iter & 1) Sleep(0);
+                tp.shutdown();
+            });
+            go3.store(true, std::memory_order_release);
+            disp3.join();
+            shut3.join();
+            if (s_strip_rows.load() != 12 * 256) shut_ok = false;
+        }
+        if (!shut_ok) {
+            std::printf("  [FAIL] WorkerPool I7 concurrent dispatch+shutdown stress failed!\n");
+            ++fails;
+        } else {
+            std::printf("  [PASS] WorkerPool I7 concurrent dispatch+shutdown stress (all pools) (0 hangs)\n");
+        }
     }
 
     // 6. Engine 15 ShardedCompositeLRU (content keys, sparse/opaque/partial tiles, eviction, 8-thread stress)
@@ -6133,6 +6212,76 @@ static int run_wave_b_audit_tests() {
         } else {
             std::printf("  [PASS] v3.7.15 ExpandedAutoActions fast atomic INI   (auto_imported + enabled + Unicode + quotes in %llums)\n",
                         static_cast<unsigned long long>(elapsed_ms));
+        }
+
+        // U2/U3/U4 Regression: >128 actions round-trip, unreadable existing INI preserved (not wiped),
+        // failed temp write leaves original intact, and out-of-range double modulo never triggers #DE!
+        bool u_ok = true;
+        {
+            const std::wstring u_ini = paths::log_file(L"test_actions_u234.ini");
+            const std::wstring u_bak = u_ini + L".bak";
+            const std::wstring u_tmp = u_ini + L".tmp";
+            DeleteFileW(u_ini.c_str());
+            DeleteFileW(u_bak.c_str());
+            DeleteFileW(u_tmp.c_str());
+
+            // 1) 150-action round-trip (previously >128 silently returned empty and wiped library!)
+            std::vector<ExpandedAutoAction> big(150);
+            for (size_t i = 0; i < big.size(); ++i) {
+                big[i].name = L"Action_" + std::to_wstring(i);
+                big[i].enabled = (i & 1u) == 0u;
+            }
+            bool saved150 = ExpandedAutoActionsEngine::save_actions_to_ini(big, u_ini.c_str(), true);
+            bool miss150 = true;
+            auto load150 = ExpandedAutoActionsEngine::load_actions_from_ini(u_ini.c_str(), &miss150);
+            u_ok = u_ok && saved150 && !miss150 && load150.size() == 150u && load150[149].name == L"Action_149";
+
+            // 2) Failed temp write (simulate by creating directory at .tmp) must NOT truncate/overwrite existing u_ini!
+            CreateDirectoryW(u_tmp.c_str(), nullptr);
+            std::vector<ExpandedAutoAction> small1(1);
+            small1[0].name = L"OverwriteAttempt";
+            bool saved_fail = ExpandedAutoActionsEngine::save_actions_to_ini(small1, u_ini.c_str(), true);
+            RemoveDirectoryW(u_tmp.c_str());
+            auto after_fail = ExpandedAutoActionsEngine::load_actions_from_ini(u_ini.c_str());
+            u_ok = u_ok && !saved_fail && after_fail.size() == 150u;
+
+            // 3) Existing unreadable/corrupt INI must report file_missing=false (never treated as missing!)
+            {
+                HANDLE hf = CreateFileW(u_ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    const char* junk = "[meta]\r\ncount=99999\r\n";
+                    DWORD w = 0; WriteFile(hf, junk, static_cast<DWORD>(std::strlen(junk)), &w, nullptr);
+                    CloseHandle(hf);
+                }
+                bool miss_corrupt = true;
+                auto load_corrupt = ExpandedAutoActionsEngine::load_actions_from_ini(u_ini.c_str(), &miss_corrupt);
+                u_ok = u_ok && load_corrupt.empty() && !miss_corrupt;
+            }
+
+            // 3b) Oversized action collection (>kMaxSavedActions) rejected without silently truncating
+            std::vector<ExpandedAutoAction> too_many(static_cast<size_t>(ExpandedAutoActionsEngine::kMaxSavedActions) + 1u);
+            too_many[0].name = L"TooMany";
+            u_ok = u_ok && !ExpandedAutoActionsEngine::save_actions_to_ini(too_many, u_ini.c_str(), true);
+
+            // 4) Out-of-range double modulo (LLONG_MIN % -1) + unary negative divisor must work without #DE crash!
+            actions_dsl::EvalContext ectx{};
+            const std::wstring m1 = actions_dsl::eval_expr(L"1e30 % -1", ectx);
+            const std::wstring m2 = actions_dsl::eval_expr(L"-1e30 % -1", ectx);
+            const std::wstring m3 = actions_dsl::eval_expr(L"10 % 0", ectx);
+            const std::wstring m4 = actions_dsl::eval_expr(L"17 % 5", ectx);
+            const std::wstring m5 = actions_dsl::eval_expr(L"17 % -5", ectx);
+            const std::wstring m6 = actions_dsl::eval_expr(L"10 - 3", ectx);
+            u_ok = u_ok && (m1 == L"0" && m2 == L"0" && m3 == L"0" && m4 == L"2" && m5 == L"2" && m6 == L"7");
+
+            DeleteFileW(u_ini.c_str());
+            DeleteFileW(u_bak.c_str());
+            DeleteFileW(u_tmp.c_str());
+        }
+        if (!u_ok) {
+            std::printf("  [FAIL] ExpandedAutoActions U2/U3/U4 (150-act RT, non-truncating save, modulo #DE guard)!\n");
+            ++fails;
+        } else {
+            std::printf("  [PASS] ExpandedAutoActions U2/U3/U4 (150-act RT, atomic ReplaceFileW, modulo guard) (OK)\n");
         }
     }
 

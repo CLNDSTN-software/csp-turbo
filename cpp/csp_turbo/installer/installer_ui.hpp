@@ -999,6 +999,10 @@ private:
         if (st_.phase == UiPhase::Busy) return;
         if (worker_.joinable()) worker_.join();
 
+        // Compute layout BEFORE switching to UiPhase::Busy (compute_layout skips checkboxes while Busy!).
+        const LayoutMetrics m = compute_layout(st_);
+        const bool allow_remove_data = (!is_install && m.show_option_check && !m.option_is_disabled_clear && st_.remove_user_data);
+
         last_op_was_install_ = is_install;
         st_.phase = UiPhase::Busy;
         st_.progress_pct = 5;
@@ -1010,7 +1014,7 @@ private:
         InstallOptions opt;
         opt.target_dir = st_.info.install_dir;
         opt.clear_disabled = st_.clear_disabled;
-        opt.remove_user_data = st_.remove_user_data;
+        opt.remove_user_data = allow_remove_data;
         opt.register_uninstaller = true;
         bool need_uac = st_.info.needs_elevation;
         HWND hwnd = hwnd_;
@@ -1047,6 +1051,7 @@ private:
             std::wstring picked;
             if (pick_csp_folder_dialog(hwnd_, st_.info.install_dir, picked)) {
                 st_.info = inspect_csp_target(picked);
+                st_.remove_user_data = false;
                 if (st_.phase == UiPhase::Error) st_.phase = UiPhase::Ready;
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }

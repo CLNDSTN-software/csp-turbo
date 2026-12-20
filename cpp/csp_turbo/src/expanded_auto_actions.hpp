@@ -1183,7 +1183,12 @@ inline std::wstring eval_expr(const std::wstring& raw, const EvalContext& ctx) {
             else if (!in_q && c == L')') ++depth;
             else if (!in_q && c == L'(') { if (depth > 0) --depth; }
             else if (!in_q && depth == 0 && i > 0 && std::wcschr(ops, c) != nullptr) {
-                if (c == L'-' && (i == 0 || !std::iswspace(s[i - 1]))) continue;
+                if (c == L'-') {
+                    if (!std::iswspace(s[i - 1])) continue;
+                    size_t p = i;
+                    while (p > 0 && std::iswspace(s[p - 1])) --p;
+                    if (p == 0 || std::wcschr(L"+-*/%(", s[p - 1]) != nullptr) continue; // unary minus
+                }
                 return i;
             }
         }
@@ -1202,8 +1207,12 @@ inline std::wstring eval_expr(const std::wstring& raw, const EvalContext& ctx) {
             if (op == L'-') return format_num(a - b);
             if (op == L'*') return format_num(a * b);
             if (op == L'/' && std::fabs(b) > 1e-12) return format_num(a / b);
-            if (op == L'%' && static_cast<long long>(b) != 0) {
-                return std::to_wstring(static_cast<long long>(a) % static_cast<long long>(b));
+            if (op == L'%') {
+                if (!(std::fabs(a) < 9e18 && std::fabs(b) < 9e18)) return L"0";
+                const long long ai = static_cast<long long>(a);
+                const long long bi = static_cast<long long>(b);
+                if (bi == 0 || bi == -1) return L"0";
+                return std::to_wstring(ai % bi);
             }
         }
         if (op == L'+') return L + R;
@@ -3467,7 +3476,7 @@ public:
 
     // Auto-import existing Auto-Tool Switch INI rules once (never re-imports after user renames or deletes!)
     void auto_import_existing_tool_rules(const std::vector<ToolAssignmentRule>& rules) {
-        if (rules.empty()) return;
+        if (rules.empty() || library_read_only_.load(std::memory_order_acquire)) return;
         if (GetPrivateProfileIntW(L"meta", L"auto_imported", 0, actions_ini_path()) != 0) return;
         std::vector<ExpandedAutoAction> copy;
         {
@@ -3565,10 +3574,25 @@ public:
     }
 
     void load_or_seed_defaults() {
-        std::vector<ExpandedAutoAction> loaded = load_actions_from_ini(actions_ini_path());
+        bool file_missing = false;
+        const wchar_t* ini_path = actions_ini_path();
+        std::vector<ExpandedAutoAction> loaded = load_actions_from_ini(ini_path, &file_missing);
         if (loaded.empty()) {
-            loaded = make_beginner_starter_templates();
-            save_actions_to_ini(loaded, actions_ini_path());
+            if (file_missing) {
+                library_read_only_.store(false, std::memory_order_release);
+                loaded = make_beginner_starter_templates();
+                save_actions_to_ini(loaded, ini_path);
+            } else {
+                // File exists on disk but failed to read/parse (locked, corrupt, or oversized):
+                // lock auto-writes for this session, preserve original untouched, and copy to .unreadable.bak.
+                library_read_only_.store(true, std::memory_order_release);
+                if (ini_path && ini_path[0]) {
+                    const std::wstring bak = std::wstring(ini_path) + L".unreadable.bak";
+                    CopyFileW(ini_path, bak.c_str(), TRUE);
+                }
+            }
+        } else {
+            library_read_only_.store(false, std::memory_order_release);
         }
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -10392,14 +10416,26 @@ private:
     }
 
 public:
-    static bool read_ini_text_file(const wchar_t* path, std::wstring& out) {
+    static constexpr int kMaxSavedActions = 512;
+
+    static bool read_ini_text_file(const wchar_t* path, std::wstring& out, bool* out_file_missing = nullptr) {
         out.clear();
-        if (!path || !path[0]) return false;
+        if (out_file_missing) *out_file_missing = false;
+        if (!path || !path[0]) {
+            if (out_file_missing) *out_file_missing = true;
+            return false;
+        }
         HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (hf == INVALID_HANDLE_VALUE) return false;
+        if (hf == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            if (out_file_missing && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)) {
+                *out_file_missing = true;
+            }
+            return false;
+        }
         LARGE_INTEGER fsz{};
-        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart <= 0 || fsz.QuadPart > 8LL * 1024 * 1024) {
+        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart <= 0 || fsz.QuadPart > 32LL * 1024 * 1024) {
             CloseHandle(hf);
             return false;
         }
@@ -10479,10 +10515,10 @@ public:
         return (kit != sit->second.end() && std::wcstol(kit->second.c_str(), nullptr, 10) != 0);
     }
 
-    static std::vector<ExpandedAutoAction> load_actions_from_ini(const wchar_t* path) {
+    static std::vector<ExpandedAutoAction> load_actions_from_ini(const wchar_t* path, bool* out_file_missing = nullptr) {
         std::vector<ExpandedAutoAction> out;
         std::wstring txt;
-        if (!read_ini_text_file(path, txt)) return out;
+        if (!read_ini_text_file(path, txt, out_file_missing)) return out;
         const auto ini = parse_ini_text(txt);
         auto get_str = [&](const std::wstring& sec, const std::wstring& key) -> std::wstring {
             auto sit = ini.find(sec);
@@ -10499,7 +10535,7 @@ public:
         };
 
         const int n = get_int(L"meta", L"count", 0);
-        if (n <= 0 || n > 128) return out;
+        if (n <= 0 || n > kMaxSavedActions) return out;
         out.reserve(static_cast<size_t>(n));
         for (int i = 0; i < n; ++i) {
             const std::wstring sec = L"action_" + std::to_wstring(i);
@@ -10532,13 +10568,18 @@ public:
     }
 
     // Fast single-write atomic UTF-16LE INI writer (< 1 ms vs ~800 ms for 120+ WritePrivateProfileStringW calls!).
-    static void save_actions_to_ini(const std::vector<ExpandedAutoAction>& acts, const wchar_t* path,
+    static bool save_actions_to_ini(const std::vector<ExpandedAutoAction>& acts, const wchar_t* path,
                                     bool mark_auto_imported = false) {
-        if (!path || !path[0]) return;
+        if (!path || !path[0]) return false;
+        if (acts.size() > static_cast<size_t>(kMaxSavedActions)) return false; // Never silently truncate actions!
+        for (const auto& a : acts) {
+            if (a.blocks.size() > 256u) return false; // Never silently truncate blocks!
+        }
         const bool keep_auto_imported = mark_auto_imported || read_ini_auto_imported_flag(path);
+        const size_t save_cnt = acts.size();
 
         std::wstring buf;
-        buf.reserve(4096 + acts.size() * 512);
+        buf.reserve(4096 + save_cnt * 512);
         buf.push_back(static_cast<wchar_t>(0xFEFFu)); // UTF-16LE BOM
 
         auto append_kv = [&](const wchar_t* k, const std::wstring& raw_val) {
@@ -10569,11 +10610,11 @@ public:
         };
 
         buf.append(L"[meta]\r\n");
-        append_kv_int(L"count", static_cast<int64_t>(acts.size()));
+        append_kv_int(L"count", static_cast<int64_t>(save_cnt));
         if (keep_auto_imported) {
             append_kv_int(L"auto_imported", 1);
         }
-        for (size_t i = 0; i < acts.size(); ++i) {
+        for (size_t i = 0; i < save_cnt; ++i) {
             const auto& a = acts[i];
             buf.append(L"\r\n[action_");
             buf.append(std::to_wstring(i));
@@ -10585,8 +10626,9 @@ public:
             append_kv_int(L"skip_err",    a.skip_on_error ? 1 : 0);
             append_kv_int(L"trigger",     static_cast<int64_t>(a.trigger));
             append_kv(L"hotkey", a.hotkey);
-            append_kv_int(L"blocks",      static_cast<int64_t>(a.blocks.size()));
-            for (size_t j = 0; j < a.blocks.size(); ++j) {
+            const size_t b_cnt = std::min<size_t>(a.blocks.size(), 256u);
+            append_kv_int(L"blocks",      static_cast<int64_t>(b_cnt));
+            for (size_t j = 0; j < b_cnt; ++j) {
                 const auto& b = a.blocks[j];
                 wchar_t k[32]{};
                 std::swprintf(k, 32, L"b%u_kind",   static_cast<unsigned>(j)); append_kv_int(k, static_cast<int64_t>(b.kind));
@@ -10603,27 +10645,51 @@ public:
             }
         }
 
-        const DWORD byte_len = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
+        const size_t total_bytes = buf.size() * sizeof(wchar_t);
+        if (total_bytes > 32ULL * 1024 * 1024) return false;
+        const DWORD byte_len = static_cast<DWORD>(total_bytes);
         const std::wstring tmp_path = std::wstring(path) + L".tmp";
+        const std::wstring bak_path = std::wstring(path) + L".bak";
         auto write_all = [&](const wchar_t* target) -> bool {
             HANDLE hf = CreateFileW(target, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                                     FILE_ATTRIBUTE_NORMAL, nullptr);
             if (hf == INVALID_HANDLE_VALUE) return false;
             DWORD written = 0;
-            const BOOL ok = WriteFile(hf, buf.data(), byte_len, &written, nullptr);
+            BOOL ok = WriteFile(hf, buf.data(), byte_len, &written, nullptr);
+            if (ok && written == byte_len) ok = FlushFileBuffers(hf);
             CloseHandle(hf);
             return ok && written == byte_len;
         };
-        if (write_all(tmp_path.c_str())) {
-            if (!MoveFileExW(tmp_path.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+        if (!write_all(tmp_path.c_str())) {
+            DeleteFileW(tmp_path.c_str());
+            return false; // Never truncate live library with CREATE_ALWAYS on failed temp write!
+        }
+        const DWORD dst_attr = GetFileAttributesW(path);
+        if (dst_attr != INVALID_FILE_ATTRIBUTES) {
+            if (!ReplaceFileW(path, tmp_path.c_str(), bak_path.c_str(),
+                              REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) {
+                const DWORD rerr = GetLastError();
+                if (rerr == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 &&
+                    GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES &&
+                    GetFileAttributesW(bak_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    // Recover original file from backup if ReplaceFileW moved it aside before failing.
+                    MoveFileExW(bak_path.c_str(), path, MOVEFILE_REPLACE_EXISTING);
+                }
                 DeleteFileW(tmp_path.c_str());
-                write_all(path);
+                return false;
+            }
+        } else if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+            if (!MoveFileExW(tmp_path.c_str(), path, 0)) {
+                DeleteFileW(tmp_path.c_str());
+                return false;
             }
         } else {
-            write_all(path);
+            DeleteFileW(tmp_path.c_str());
+            return false;
         }
         // Flush Win32 private-profile cache so any external GetPrivateProfile* caller reads fresh data!
         WritePrivateProfileStringW(nullptr, nullptr, nullptr, path);
+        return true;
     }
 
 private:
@@ -14128,6 +14194,7 @@ private:
     std::atomic<bool>     internal_switching_{ false };
     std::atomic<bool>     internal_selecting_layer_{ false };
     std::atomic<bool>     recording_active_{ false };
+    std::atomic<bool>     library_read_only_{ false };
     std::atomic<bool>     tool_history_seeded_{ false };
     mutable std::atomic<bool> internal_setting_tool_prop_{ false };
     mutable std::atomic<bool> internal_setting_state_{ false };
@@ -15278,10 +15345,24 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
             }
             return 0;
         }
-        case WM_DESTROY:
+        case WM_DESTROY: {
             KillTimer(hwnd, kTimerScriptHl);
             close_trigger_dropdown(st);
             if (st->engine) st->engine->studio_hwnd_.store(nullptr, std::memory_order_release);
+            // Restore the 3 subclassed EDIT controls BEFORE deleting `st` so child WM_DESTROY never dereferences freed state!
+            {
+                HWND eds[3] = { st->ed_lhs, st->ed_op, st->ed_rhs };
+                for (int i = 0; i < 3; ++i) {
+                    if (eds[i] && IsWindow(eds[i])) {
+                        if (st->orig_ed_proc[i]) {
+                            SetWindowLongPtrW(eds[i], GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(st->orig_ed_proc[i]));
+                        }
+                        RemovePropW(eds[i], L"CSPTurboHintSt");
+                        RemovePropW(eds[i], L"CSPTurboHintIdx");
+                    }
+                    st->orig_ed_proc[i] = nullptr;
+                }
+            }
             destroy_studio_bb(st);
             if (st->font_ui)    DeleteObject(st->font_ui);
             if (st->font_bold)  DeleteObject(st->font_bold);
@@ -15294,6 +15375,7 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
             delete st;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             return 0;
+        }
         case WM_MOUSEMOVE: {
             const StudioLayout L = calc_layout();
             const int mx = GET_X_LPARAM(lp);
