@@ -1809,6 +1809,8 @@ public:
             !fn_acc_lock_ || !fn_acc_move_ || !fn_acc_rgb_) {
             return false;
         }
+        alignas(16) uint8_t acc[kTileAccBufBytes]{};
+        bool acc_live = false;
         __try {
             const int32_t ow = fn_get_w_(offscreen);
             const int32_t oh = fn_get_h_(offscreen);
@@ -1818,10 +1820,11 @@ public:
             int32_t cx1 = (x0 + w < ow) ? (x0 + w) : ow;
             int32_t cy1 = (y0 + h < oh) ? (y0 + h) : oh;
             if (cx1 <= cx0 || cy1 <= cy0) return false;
-            alignas(16) uint8_t acc[kTileAccBufBytes]{};
             fn_acc_ctor_(acc, offscreen);
+            acc_live = true;
             const int32_t lrc[4]{ cx0, cy0, cx1, cy1 };
             if (fn_acc_lock_(acc, 0, lrc) == 0) {
+                acc_live = false;
                 fn_acc_dtor_(acc);
                 return false;
             }
@@ -1850,18 +1853,51 @@ public:
                     out_bgra[idx++] = px_val;
                 }
             }
+            acc_live = false;
             fn_acc_dtor_(acc);
             return ok && idx == 16;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (acc_live) {
+                destroy_acc_seh(acc);
+                probe_seh_dtor_cleanups_.fetch_add(1ULL, std::memory_order_relaxed);
+            }
             return false;
         }
+    }
+
+    uint64_t probe_seh_dtor_cleanups() const noexcept {
+        return probe_seh_dtor_cleanups_.load(std::memory_order_relaxed);
+    }
+
+    void debug_bind_probe_accessors_for_test(
+        int32_t(__fastcall* fw)(void*), int32_t(__fastcall* fh)(void*), int32_t(__fastcall* fbpc)(void*),
+        void(__fastcall* fctor)(void*, void*), void(__fastcall* fdtor)(void*),
+        int32_t(__fastcall* flock)(void*, int32_t, const int32_t*),
+        int32_t(__fastcall* fmove)(void*, int32_t, int32_t),
+        uint8_t*(__fastcall* frgb)(void*)
+    ) noexcept {
+        fn_get_w_    = fw;
+        fn_get_h_    = fh;
+        fn_get_bpc_  = fbpc;
+        fn_acc_ctor_ = fctor;
+        fn_acc_dtor_ = fdtor;
+        fn_acc_lock_ = flock;
+        fn_acc_move_ = fmove;
+        fn_acc_rgb_  = frgb;
     }
 
     static constexpr size_t kTileAccBufBytes = 0x180u;
     static_assert(kTileAccBufBytes >= 0x180u, "CSP TileAcc requires >= 0x180 bytes on stack");
 
 private:
+    void destroy_acc_seh(void* acc) const noexcept {
+        __try {
+            if (fn_acc_dtor_) fn_acc_dtor_(acc);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
     mutable std::atomic<uint64_t> complex_clip_bypasses_{0};
+    mutable std::atomic<uint64_t> probe_seh_dtor_cleanups_{0};
     using OffIntFn  = int32_t(__fastcall*)(void* offscreen);
     using AccCtorFn = void(__fastcall*)(void* acc, void* offscreen);
     using AccDtorFn = void(__fastcall*)(void* acc);

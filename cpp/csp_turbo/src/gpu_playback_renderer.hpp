@@ -1519,6 +1519,9 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> diag_settle_scope_abort_deferred{0};
     std::atomic<uint64_t> diag_settle_sync_early{0};
     std::atomic<uint64_t> diag_settle_e71_forced_full{0};
+    std::atomic<uint64_t> diag_brush_burst_cancel{0};
+    std::atomic<uint64_t> diag_settle_stale_nosample{0};
+    std::atomic<uint64_t> diag_settle_to_clip_reject{0};
 };
 
 // ============================================================================
@@ -2075,7 +2078,8 @@ public:
             y0 = std::clamp<int32_t>(y0, 0, li.tiles_y); y1 = std::clamp<int32_t>(y1, y0, li.tiles_y);
             for (int32_t y = y0; y < y1; ++y) {
                 for (int32_t x = x0; x < x1; ++x) {
-                    tbl->bump(li.te_beg + static_cast<size_t>(y * li.tiles_x + x) * 0x48u);
+                    tbl->bump(li.te_beg + static_cast<size_t>(y * li.tiles_x + x) * 0x48u,
+                              /*record_write_seq=*/(k == t.lod.k));
                     ++n;
                 }
             }
@@ -6218,8 +6222,8 @@ public:
                         (tsc.empty() || is_e82_full_settle_paint(tsnap.eff_cli_rc, tsc))) {
                         timeout_redraw_saw_paint_ = true;
                     }
-                    scene_reader_.release_snapshot(tsnap);
                 }
+                scene_reader_.release_snapshot(tsnap);
             }
             return PaintVerdict::FallbackStock;
         }
@@ -7056,7 +7060,8 @@ public:
         const RECT&         blit_rc,
         D3D11FlipPresenter& presenter,
         bool                stale_pre_gesture_pixels = false,
-        uint32_t            paint_rend_us = 1u
+        uint32_t            paint_rend_us = 1u,
+        bool                has_gpu_settle_sample = true
     ) noexcept {
         if (presenter.attach_owner() != D3D11FlipPresenter::AttachOwner::PlaybackLease) {
             io_expect_settle_blit = false;
@@ -7064,7 +7069,7 @@ public:
         }
         const D3D11FlipRect sc = active_settle_scope(presenter);
         if (in_timeout_redraw_) {
-            if (is_e82_covering_settle_blit(blit_hwnd, presenter.active_hwnd(), offscreen, nullptr, has_blit_rc, blit_rc, sc)) {
+            if (is_e82_covering_settle_blit(blit_hwnd, presenter.active_hwnd(), offscreen, expected_settle_off_, has_blit_rc, blit_rc, sc)) {
                 timeout_redraw_saw_blit_ = true;
             }
             return;
@@ -7077,6 +7082,7 @@ public:
                     // Reject detach over confirmed stale pre-gesture window_off pixels! Keep DComp mounted
                     // and queue a post-WM_PAINT full-scope PWWindow::InvalidateRect so CSP renders fresh pixels.
                     io_expect_settle_blit = false;
+                    stale_reject_latched_ = true;
                     stats.diag_settle_stale_wpre.fetch_add(1ULL, std::memory_order_relaxed);
                     if (paint_rend_us == 0u) {
                         stats.diag_settle_blit_rend0.fetch_add(1ULL, std::memory_order_relaxed);
@@ -7090,6 +7096,20 @@ public:
                     }
                     return;
                 }
+                if (stale_reject_latched_ && !has_gpu_settle_sample && elapsed < 1200ULL) {
+                    // Do not fail open after a confirmed stale reject if the next blit had no valid GPU sample.
+                    io_expect_settle_blit = false;
+                    stats.diag_settle_stale_nosample.fetch_add(1ULL, std::memory_order_relaxed);
+                    if ((now_ms - last_settle_reinv_ms_) >= 50ULL) {
+                        last_settle_reinv_ms_ = now_ms;
+                        HWND h = presenter.active_hwnd();
+                        if (h && IsWindow(h) && !sc.empty()) {
+                            invalidate_canvas_window(h, sc);
+                        }
+                    }
+                    return;
+                }
+                stale_reject_latched_ = false;
                 io_expect_settle_blit = false;
                 if (mip_l0_stale_rejects() > session_start_mip_l0s_) {
                     stats.diag_settle_mip_stale.fetch_add(1ULL, std::memory_order_relaxed);
@@ -9167,6 +9187,7 @@ private:
     bool                  in_timeout_redraw_            = false;
     bool                  timeout_redraw_saw_paint_     = false;
     bool                  timeout_redraw_saw_blit_      = false;
+    bool                  stale_reject_latched_         = false;
     uint8_t               timeout_retries_              = 0u;
     D3D11FlipRect         settle_target_scope_{};
     D3D11FlipRect         pending_post_detach_inv_{};
@@ -9190,6 +9211,7 @@ private:
         }
         settle_latch_.reset();
         pending_settle_from_ceiling_ = false;
+        stale_reject_latched_        = false;
         settle_target_scope_         = D3D11FlipRect{};
         pending_post_detach_inv_     = D3D11FlipRect{};
         timeout_retries_             = 0u;

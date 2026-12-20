@@ -2521,6 +2521,7 @@ public:
         bool                    resamples_prepped = false;
         bool                    staged_had_more   = false;
         bool                    has_stale         = false; // I-UI-ORDER: a Stale CspLazy tile -> never preplan_match
+        size_t                  staged_src_n      = 0u;
         uint32_t                n_strips          = 1u;
         ViewWindow              full_win{};
         ViewWindow              sub_win{};
@@ -2529,6 +2530,7 @@ public:
         uint32_t                plan_us           = 0u;
         uint32_t                stage_us          = 0u;
         std::vector<StagedTile> staged;
+        std::vector<StreamWant> failed_wants;
         std::vector<uint32_t>   color_buf;
         std::vector<uint8_t>    mask_buf;
 
@@ -2539,15 +2541,18 @@ public:
             resamples_prepped = false;
             staged_had_more   = false;
             has_stale         = false;
+            staged_src_n      = 0u;
             n_strips          = 1u;
             f_before          = 0ULL;
             plan_us           = 0u;
             stage_us          = 0u;
             staged.clear();
+            failed_wants.clear();
         }
         void release_buffers() noexcept {
             reset_job();
             staged.shrink_to_fit();
+            failed_wants.shrink_to_fit();
             color_buf.clear(); color_buf.shrink_to_fit();
             mask_buf.clear();  mask_buf.shrink_to_fit();
         }
@@ -2634,8 +2639,10 @@ public:
             const int64_t ts0 = now_qpc();
             static constexpr size_t kMaxPreStage = 64u;
             const size_t n = std::min<size_t>(kMaxPreStage, plan_.wants.size());
+            pre.staged_src_n = n;
             pre.staged_had_more = (plan_.wants.size() > n);
             pre.staged.clear();
+            pre.failed_wants.clear();
             uint32_t c_cnt = 0u, m_cnt = 0u;
             std::vector<uint8_t> ok_flags;
             try {
@@ -2675,12 +2682,14 @@ public:
                     ok_flags[i] = src.read_color_tile(*sd, st.want.lod, st.want.tile, dst, 256u, st.cmeta) ? 1u : 0u;
                 }
             });
-            // Compact only succeeded staged tiles
+            // Compact only succeeded staged tiles; preserve failed wants so UI path retries & counts them.
             size_t out_n = 0u;
             for (size_t i = 0u; i < n; ++i) {
                 if (ok_flags[i]) {
                     if (out_n != i) pre.staged[out_n] = pre.staged[i];
                     ++out_n;
+                } else {
+                    try { pre.failed_wants.push_back(pre.staged[i].want); } catch (...) {}
                 }
             }
             pre.staged.resize(out_n);
@@ -2878,7 +2887,7 @@ public:
         // 1. Finish preplanned strip 0 (or full viewport when n_strips == 1)
         bool use_prepped_resamples = pre.resamples_prepped;
         bool strip0_pool_exhausted = false;
-        if (!pre.staged.empty() || pre.staged_had_more) {
+        if (!pre.staged.empty() || !pre.failed_wants.empty() || pre.staged_had_more) {
             const int64_t tu0 = now_qpc();
             uint32_t up_now = 0u;
             for (const auto& st : pre.staged) {
@@ -2893,9 +2902,18 @@ public:
                 if (ok) ++up_now;
                 else { ++deferred_cnt; strip0_pool_exhausted = true; }
             }
-            if (pre.staged_had_more && plan_.wants.size() > pre.staged.size() && !strip0_pool_exhausted) {
+            const bool has_tail_wants = pre.staged_had_more && plan_.wants.size() > pre.staged_src_n;
+            if ((!pre.failed_wants.empty() || has_tail_wants) && !strip0_pool_exhausted) {
                 try {
-                    std::vector<StreamWant> rem_wants(plan_.wants.begin() + static_cast<ptrdiff_t>(pre.staged.size()), plan_.wants.end());
+                    std::vector<StreamWant> rem_wants;
+                    const size_t tail_n = has_tail_wants ? (plan_.wants.size() - pre.staged_src_n) : 0u;
+                    rem_wants.reserve(pre.failed_wants.size() + tail_n);
+                    rem_wants.insert(rem_wants.end(), pre.failed_wants.begin(), pre.failed_wants.end());
+                    if (has_tail_wants) {
+                        rem_wants.insert(rem_wants.end(),
+                                         plan_.wants.begin() + static_cast<ptrdiff_t>(pre.staged_src_n),
+                                         plan_.wants.end());
+                    }
                     uint32_t rem_up = 0u, rem_def = 0u, rem_rf = 0u;
                     stream_wants_parallel(rem_wants, surfaces, src, remaining_upload_ms(), parallel_for_fn, rem_up, rem_def, &strip0_pool_exhausted, &rem_rf);
                     up_now += rem_up;

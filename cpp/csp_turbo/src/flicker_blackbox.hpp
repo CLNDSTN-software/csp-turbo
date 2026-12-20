@@ -12,11 +12,13 @@ struct BbSample16 {
     uint32_t bgra[16]{};
     double   m6[6]{};
     int32_t  sc[4]{};
+    int64_t  scr    = 0LL;
     uint64_t ts_ms  = 0ULL;
     uint64_t cgen   = 0ULL;
     uint64_t tseq   = 0ULL;
     bool     valid  = false;
     bool     has_m6 = false;
+    bool     has_scr = false;
 };
 
 struct BbDiff {
@@ -73,6 +75,15 @@ inline bool bb_m6_equal(const BbSample16& a, const BbSample16& b) noexcept {
     for (int i = 0; i < 6; ++i) {
         if (std::fabs(a.m6[i] - b.m6[i]) > 1e-3) return false;
     }
+    return true;
+}
+
+inline bool bb_same_view_for_frame0(const BbSample16& s0, const BbSample16& w_pre) noexcept {
+    if (!bb_m6_equal(s0, w_pre)) return false;
+    if (s0.has_scr && w_pre.has_scr && s0.scr != w_pre.scr) return false;
+    if (s0.cgen != w_pre.cgen || s0.tseq != w_pre.tseq) return false;
+    if (s0.sc[0] != w_pre.sc[0] || s0.sc[1] != w_pre.sc[1] ||
+        s0.sc[2] != w_pre.sc[2] || s0.sc[3] != w_pre.sc[3]) return false;
     return true;
 }
 
@@ -146,12 +157,14 @@ struct BbRecord {
 };
 
 struct BbSnapshot {
-    uint64_t settles       = 0ULL;
-    uint64_t clean_settles = 0ULL;
-    uint64_t gpu_cpu       = 0ULL;
-    uint64_t frame0        = 0ULL;
-    uint64_t post500       = 0ULL;
-    uint64_t m6_drift      = 0ULL;
+    uint64_t settles           = 0ULL;
+    uint64_t clean_settles     = 0ULL;
+    uint64_t unsampled_settles = 0ULL;
+    uint64_t f0_view_changed   = 0ULL;
+    uint64_t gpu_cpu           = 0ULL;
+    uint64_t frame0            = 0ULL;
+    uint64_t post500           = 0ULL;
+    uint64_t m6_drift          = 0ULL;
     uint8_t  max_bad       = 0u;
     uint8_t  max_ch        = 0u;
     uint32_t ring_total    = 0u;
@@ -248,7 +261,9 @@ public:
 
         const bool f0_ok     = s0_.valid && w_pre_arm_.valid;
         const bool settle_ok = s_last.valid && w_post.valid;
-        rec.m6_eq_f0     = (f0_ok && bb_m6_equal(s0_, w_pre_arm_)) ? 1u : 0u;
+        const bool f0_same   = f0_ok && bb_same_view_for_frame0(s0_, w_pre_arm_);
+        if (f0_ok && !f0_same) ++f0_view_changed_;
+        rec.m6_eq_f0     = f0_same ? 1u : 0u;
         rec.m6_eq_settle = (settle_ok && bb_m6_equal(s_last, w_post)) ? 1u : 0u;
         rec.d_f0         = f0_ok ? compute_sample16_diff(s0_, w_pre_arm_) : BbDiff{};
         rec.d_settle     = settle_ok ? compute_sample16_diff(s_last, w_post) : BbDiff{};
@@ -269,9 +284,10 @@ public:
 
         ++settles_;
         bump_max(rec.d_settle);
-        bump_max(rec.d_f0);
+        if (f0_same) bump_max(rec.d_f0);
         if (rec.verdict == BbVerdict::Ok) {
-            ++clean_settles_;
+            if (settle_ok) ++clean_settles_;
+            else           ++unsampled_settles_;
         } else {
             count_verdict(rec.verdict);
             push_anom(rec);
@@ -317,7 +333,11 @@ public:
 
         if (rec.verdict == BbVerdict::Ok && unchanged && rec.d_post.bad_pts >= 2u) {
             rec.verdict = BbVerdict::PostSettleRefine;
-            if (clean_settles_ > 0ULL) --clean_settles_;
+            if ((rec.flags & 2u) != 0u) {
+                if (clean_settles_ > 0ULL) --clean_settles_;
+            } else {
+                if (unsampled_settles_ > 0ULL) --unsampled_settles_;
+            }
             count_verdict(rec.verdict);
             push_anom(rec);
         }
@@ -339,9 +359,11 @@ public:
     BbSnapshot snapshot() const noexcept {
         BbSnapshot s{};
         AcquireSRWLockShared(const_cast<SRWLOCK*>(&lock_));
-        s.settles       = settles_;
-        s.clean_settles = clean_settles_;
-        s.gpu_cpu       = gpu_cpu_;
+        s.settles           = settles_;
+        s.clean_settles     = clean_settles_;
+        s.unsampled_settles = unsampled_settles_;
+        s.f0_view_changed   = f0_view_changed_;
+        s.gpu_cpu           = gpu_cpu_;
         s.frame0        = frame0_;
         s.post500       = post500_;
         s.m6_drift      = m6_drift_;
@@ -402,6 +424,8 @@ private:
     uint32_t   anom_count_          = 0u;
     uint64_t   settles_             = 0ULL;
     uint64_t   clean_settles_       = 0ULL;
+    uint64_t   unsampled_settles_   = 0ULL;
+    uint64_t   f0_view_changed_     = 0ULL;
     uint64_t   gpu_cpu_             = 0ULL;
     uint64_t   frame0_              = 0ULL;
     uint64_t   post500_             = 0ULL;

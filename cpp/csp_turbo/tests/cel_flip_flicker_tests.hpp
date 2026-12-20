@@ -1676,8 +1676,226 @@ inline int run_cel_flip_flicker_tests() {
             "F46 smooth viewport animation keeps timers");
     }
 
+    // F47: cached read_mirror_sample_16 + stale_reject_latched_ blocks fail-open detach on unsampled blit (Round 7 F2)
+    {
+        HWND msg_h = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, -32000, -32000, 320, 320,
+                                     nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        chk(msg_h != nullptr && IsWindow(msg_h), "F47 created invisible popup window");
+        if (msg_h) {
+            HeadlessCompBackend mb;
+            CompositionHost host(&mb);
+            D3D11FlipPresenter pres;
+            pres.set_composition_host(&host);
+            if (pres.ensure_device()) {
+                const D3D11FlipRect scope{ 10, 20, 310, 300 };
+                chk(pres.debug_attach_and_present_for_test(msg_h, scope, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F47 mounted PlaybackLease");
+                // Cached readback returns the same 16 samples across multiple reads without failing open
+                uint32_t seed_px[16]{};
+                for (int i = 0; i < 16; ++i) seed_px[i] = 0xFF112200u + static_cast<uint32_t>(i);
+                pres.debug_seed_mirror_sample_for_test(seed_px);
+                uint32_t r1[16]{}, r2[16]{};
+                chk(pres.read_mirror_sample_16(r1, false) && pres.read_mirror_sample_16(r2, false) &&
+                    std::memcmp(r1, seed_px, sizeof(seed_px)) == 0 && std::memcmp(r2, seed_px, sizeof(seed_px)) == 0,
+                    "F47 presenter read_mirror_sample_16 retains last valid GPU sample across repeated reads");
+
+                GpuPlaybackController ctrl;
+                ctrl.set_window_invalidate_fn(&test_window_invalidate_cb);
+                ctrl.debug_seed_playing_session_for_test(0xD0C7ULL, scope);
+                ctrl.on_play_stop(pres, msg_h);
+                const RECT full_blit{ scope.x0, scope.y0, scope.x1, scope.y1 };
+                // Blit 1: confirmed stale pre-gesture pixels -> rejects & latches stale_reject_latched_
+                bool exp1 = true;
+                ctrl.on_screen_blit_done(exp1, msg_h, nullptr, true, full_blit, pres, /*stale=*/true, /*rend_us=*/0u, /*has_gpu=*/true);
+                chk(!exp1 && !ctrl.has_pending_settle_detach(), "F47 first stale blit rejects detach");
+                // Blit 2: unavailable GPU sample -> MUST NOT fail open while stale_reject_latched_ is armed!
+                bool exp2 = true;
+                ctrl.on_screen_blit_done(exp2, msg_h, nullptr, true, full_blit, pres, /*stale=*/false, /*rend_us=*/0u, /*has_gpu=*/false);
+                chk(!exp2 && !ctrl.has_pending_settle_detach() &&
+                    ctrl.stats.diag_settle_stale_nosample.load(std::memory_order_relaxed) == 1ULL,
+                    "F47 second blit with missing GPU sample does not fail open after stale reject");
+                // Blit 3: valid fresh GPU sample -> clears latch and arms detach
+                bool exp3 = true;
+                ctrl.on_screen_blit_done(exp3, msg_h, nullptr, true, full_blit, pres, /*stale=*/false, /*rend_us=*/2500u, /*has_gpu=*/true);
+                chk(!exp3 && ctrl.has_pending_settle_detach(), "F47 fresh sampled blit clears latch and arms detach");
+                pres.shutdown(false);
+            } else {
+                std::printf("  [SKIP] F47 cached sample + latch test: no D3D11 device\n");
+            }
+            host.unmount_all(false);
+            DestroyWindow(msg_h);
+        }
+    }
+
+    // F48: bump_touched_epochs records write_seq ONLY at t.lod.k, never certifying unwritten coarse mips (Round 7 F6)
+    {
+        auto* tbl = new GpuTileEpochTable();
+        tbl->add_extra_user();
+        auto* fake_l0 = new uint8_t[4 * 0x48]{};
+        auto* fake_l1 = new uint8_t[1 * 0x48]{};
+        gp::SurfaceDesc sd{};
+        sd.num_levels = 2u;
+        sd.lazy_flags = gp::kLazyAlwaysEnsure;
+        sd.levels[0].valid = true; sd.levels[0].tiles_x = 2; sd.levels[0].tiles_y = 2; sd.levels[0].te_beg = fake_l0;
+        sd.levels[1].valid = true; sd.levels[1].tiles_x = 1; sd.levels[1].tiles_y = 1; sd.levels[1].te_beg = fake_l1;
+        gp::MaterializeResult::Touched t{};
+        t.lod = gp::Lod{ 0u };
+        t.tx0 = 0; t.ty0 = 0; t.tx1 = 1; t.ty1 = 1;
+        const uint32_t bumped = CspTileDataSource::bump_touched_epochs(sd, t, tbl);
+        const uint64_t l0_seq = tbl->read_write_seq(fake_l0);
+        const uint64_t l1_seq = tbl->read_write_seq(fake_l1);
+        chk(bumped == 2u && l0_seq > 0ULL && l1_seq == 0ULL && is_native_mip_write_seq_stale(l1_seq, l0_seq),
+            "F48 bump_touched_epochs bumps coarse epoch without certifying unwritten L1 write_seq as fresh");
+        tbl->remove_extra_user();
+        delete[] fake_l0;
+        delete[] fake_l1;
+        delete tbl;
+    }
+
+    // F49: FlickerBlackBox FRAME0 ignores cel/scroll changes and separates unsampled settles from clean (Round 7 F8)
+    {
+        FlickerBlackBox bb;
+        BbSample16 wpre{};
+        wpre.valid = true; wpre.has_m6 = true; wpre.has_scr = true;
+        wpre.m6[0] = 1.0; wpre.m6[4] = 1.0; wpre.scr = 100LL; wpre.cgen = 10ULL; wpre.tseq = 5ULL;
+        wpre.sc[0] = 0; wpre.sc[1] = 0; wpre.sc[2] = 512; wpre.sc[3] = 512;
+        for (int i = 0; i < 16; ++i) wpre.bgra[i] = 0xFF202020u;
+        bb.on_pan_start(wpre, 0, 0, 0, 0);
+
+        // Cel change (cgen 10 -> 11) with different pixels MUST NOT classify as FRAME0 anomaly!
+        BbSample16 s0_cel = wpre;
+        s0_cel.cgen = 11ULL;
+        for (int i = 0; i < 16; ++i) s0_cel.bgra[i] = 0xFFE0E0E0u;
+        bb.on_frame0_presented(s0_cel);
+        // Unsampled settle (s_last invalid) MUST count under unsampled_settles, NOT clean_settles!
+        BbSample16 slast_inv{};
+        BbSample16 wpost = s0_cel;
+        bb.on_settle_captured(slast_inv, wpost, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1000, 16, 1, 16, 0);
+        const BbSnapshot snap = bb.snapshot();
+        chk(snap.frame0 == 0ULL && snap.f0_view_changed == 1ULL &&
+            snap.clean_settles == 0ULL && snap.unsampled_settles == 1ULL && snap.anom_n == 0u,
+            "F49 cel/scroll view change is not a FRAME0 anomaly and unsampled settle is not counted clean");
+
+        // Scroll-only pan (scr 100 -> 200, identical m6/cgen/tseq) MUST also be f0_view_changed, not FRAME0!
+        bb.on_pan_start(wpre, 0, 0, 0, 0);
+        BbSample16 s0_scr = wpre;
+        s0_scr.scr = 200LL;
+        for (int i = 0; i < 16; ++i) s0_scr.bgra[i] = 0xFFE0E0E0u;
+        bb.on_frame0_presented(s0_scr);
+        BbSample16 slast_ok = s0_scr;
+        bb.on_settle_captured(slast_ok, s0_scr, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1000, 16, 1, 16, 0);
+        const BbSnapshot snap2 = bb.snapshot();
+        chk(snap2.frame0 == 0ULL && snap2.f0_view_changed == 2ULL &&
+            snap2.clean_settles == 1ULL && snap2.unsampled_settles == 1ULL,
+            "F49 scroll-only pan is f0_view_changed and valid matching settle increments clean_settles");
+    }
+
+    // F50: sample_16_seh SEH fault after TileAcc ctor/lock still runs TileAcc destructor (Round 7 F9)
+    {
+        static int s_f50_dtor_calls = 0;
+        s_f50_dtor_calls = 0;
+        auto fake_dim  = +[](void*) noexcept -> int32_t { return 256; };
+        auto fake_bpc  = +[](void*) noexcept -> int32_t { return 1; };
+        auto fake_ctor = +[](void* acc, void*) noexcept { std::memset(acc, 0, 0x180); };
+        auto fake_dtor = +[](void*) noexcept { ++s_f50_dtor_calls; };
+        auto fake_lock = +[](void*, int32_t, const int32_t*) noexcept -> int32_t { return 1; };
+        auto fake_move = +[](void*, int32_t, int32_t) noexcept -> int32_t {
+            volatile int* bad = nullptr;
+            return *bad; // Trigger AV inside __try after ctor + lock!
+        };
+        auto fake_rgb  = +[](void*) noexcept -> uint8_t* { return nullptr; };
+        ScreenBlitMtEngine mt;
+        mt.debug_bind_probe_accessors_for_test(fake_dim, fake_dim, fake_bpc, fake_ctor, fake_dtor, fake_lock, fake_move, fake_rgb);
+        uint32_t out_px[16]{};
+        int dummy_off = 0;
+        const bool ok = mt.sample_16_seh(&dummy_off, 0, 0, 256, 256, out_px);
+        chk(!ok && s_f50_dtor_calls == 1 && mt.probe_seh_dtor_cleanups() == 1ULL,
+            "F50 SEH fault inside sample_16_seh runs TileAcc destructor exactly once and increments cleanup counter");
+    }
+
+    // F51: preplanned tile failure compaction preserves failed wants & tail offset without duplicating (Round 7 F7)
+    {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* dctx = nullptr;
+        if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+            if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+                if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx))) {
+                    dev = nullptr; dctx = nullptr;
+                }
+            }
+        }
+        if (dev && dctx) {
+            struct PreplanFailSrc final : gp::TileDataSource {
+                bool fail_t0 = true;
+                uint32_t reads_t0 = 0u;
+                bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod, gp::TileXY tile, gp::TileIdentity& out) const noexcept override {
+                    out.tb_ptr = static_cast<uintptr_t>(sd.stable_key) + static_cast<uintptr_t>(tile.y * 8 + tile.x) * 72u;
+                    out.epoch  = 1ULL;
+                    return true;
+                }
+                bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* dst, uint32_t stride, gp::TileReadMeta& meta) noexcept override {
+                    if (tile.x == 0 && tile.y == 0) {
+                        ++reads_t0;
+                        if (fail_t0) return false;
+                    }
+                    if (!peek_color_identity(sd, lod, tile, meta.id)) return false;
+                    for (int y = 0; y < 256; ++y) {
+                        uint32_t* row = dst + static_cast<size_t>(y) * stride;
+                        for (int x = 0; x < 256; ++x) row[x] = 0xFF3399CCu;
+                    }
+                    meta.uniform = false; meta.all_opaque = true; meta.all_empty = false;
+                    return true;
+                }
+                bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+                bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+            } src;
+
+            gp::SurfaceTable tbl{};
+            gp::SurfaceDesc sd{};
+            sd.stable_key = 0xF5101ULL;
+            sd.num_levels = 1u;
+            sd.levels[0].valid = true; sd.levels[0].w = 512; sd.levels[0].h = 512;
+            sd.levels[0].tiles_x = 2; sd.levels[0].tiles_y = 2;
+            sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = 512; sd.bbox_y1 = 512;
+            sd.occ = gp::OccPyramid::from_fn(2, 2, [](int32_t, int32_t) { return true; });
+            const gp::SurfaceId sid = tbl.upsert(sd);
+
+            gp::FrameScene sc{};
+            sc.canvas_w = 512; sc.canvas_h = 512; sc.doc_id = 0xF5102ULL;
+            gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00FFFFFFu; paper.opacity = 256u; paper.layer_id = 1ULL;
+            gp::LayerState layer{}; layer.kind = gp::NodeKind::Raster; layer.color = sid; layer.opacity = 256u; layer.layer_id = 2ULL;
+            sc.layers = { paper, layer };
+
+            gp::EngineVramConfig vram{};
+            vram.caps   = gp::FrameWindowCaps{ 2048, 2048 };
+            vram.lut_mb = 0u;
+            const uint64_t budget = (104ULL << 20) + gp::frame_window_bytes(vram.caps);
+            gp::GpuPlaybackEngine eng;
+            chk(eng.init(dev, dctx, 204ULL, budget, vram), "F51 WARP eng init");
+            const gp::ViewWindow win{ gp::Lod{ 0u }, 512, 512, gp::TileXY{ 0, 0 }, gp::TileXY{ 2, 2 } };
+            const gp::CompileOptions opt{ true, false, false, false };
+            auto seq = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+            gp::GpuPlaybackEngine::PreplannedFrame pre{};
+            chk(eng.prepare_async_preplan(sc, tbl, win, src, opt, pre), "F51 prepare_async_preplan");
+            eng.run_async_preplan_cpu(pre, sc, tbl, src, seq);
+            chk(pre.cpu_done && pre.staged_src_n == 4u && pre.staged.size() == 3u && pre.failed_wants.size() == 1u,
+                "F51 run_async_preplan_cpu preserves staged_src_n=4, 3 succeeded, and 1 failed want");
+            const auto r1 = eng.finish_preplanned_render(pre, sc, tbl, src, 100u, true, seq);
+            chk(r1.ok && r1.stats.read_failures >= 1u && src.reads_t0 >= 2u,
+                "F51 finish_preplanned_render retries failed tile (0,0) and accounts persistent read_failures");
+            eng.release_all();
+            dctx->Release();
+            dev->Release();
+        } else {
+            std::printf("  [SKIP] F51 preplan failure compaction test: no D3D11 WARP device\n");
+        }
+    }
+
     if (fails == 0) {
-        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F46 ALL OK)\n");
+        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F51 ALL OK)\n");
     } else {
         std::printf("  [FAIL] Cel-Flip Flicker & Scrub-Delay Regression Suite: %d failure(s)\n", fails);
     }

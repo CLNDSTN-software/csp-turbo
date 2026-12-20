@@ -1672,20 +1672,37 @@ public:
                 ctx_->CopySubresourceRegion(bb_stage_, 0u, static_cast<UINT>(idx++), 0u, 0u, tex_mirror_, 0u, &box);
             }
         }
+        bb_last_valid_   = false;
         bb_stage_queued_ = true;
         return true;
     }
 
     bool read_mirror_sample_16(uint32_t out_bgra[16], bool wait_gpu = false) noexcept {
-        if (!out_bgra || !ctx_ || !bb_stage_ || !bb_stage_queued_) return false;
-        D3D11_MAPPED_SUBRESOURCE mr{};
-        const UINT flags = wait_gpu ? 0u : D3D11_MAP_FLAG_DO_NOT_WAIT;
-        const HRESULT hr = ctx_->Map(bb_stage_, 0u, D3D11_MAP_READ, flags, &mr);
-        if (FAILED(hr) || !mr.pData) return false;
-        std::memcpy(out_bgra, mr.pData, 16u * sizeof(uint32_t));
-        ctx_->Unmap(bb_stage_, 0u);
+        if (!out_bgra) return false;
+        if (ctx_ && bb_stage_ && bb_stage_queued_) {
+            D3D11_MAPPED_SUBRESOURCE mr{};
+            const UINT flags = wait_gpu ? 0u : D3D11_MAP_FLAG_DO_NOT_WAIT;
+            const HRESULT hr = ctx_->Map(bb_stage_, 0u, D3D11_MAP_READ, flags, &mr);
+            if (FAILED(hr) || !mr.pData) return false;
+            std::memcpy(bb_last_bgra_, mr.pData, 16u * sizeof(uint32_t));
+            ctx_->Unmap(bb_stage_, 0u);
+            bb_stage_queued_ = false;
+            bb_last_valid_   = true;
+            std::memcpy(out_bgra, bb_last_bgra_, 16u * sizeof(uint32_t));
+            return true;
+        }
+        if (!bb_stage_queued_ && bb_last_valid_) {
+            std::memcpy(out_bgra, bb_last_bgra_, 16u * sizeof(uint32_t));
+            return true;
+        }
+        return false;
+    }
+
+    void debug_seed_mirror_sample_for_test(const uint32_t bgra[16]) noexcept {
+        if (!bgra) return;
+        std::memcpy(bb_last_bgra_, bgra, 16u * sizeof(uint32_t));
         bb_stage_queued_ = false;
-        return true;
+        bb_last_valid_   = true;
     }
 
     bool take_s0_sample_16(uint32_t out_bgra[16]) noexcept {
@@ -1819,6 +1836,7 @@ public:
         pending_lease_reshape_ = false;
         s0_sample_valid_ = false;
         bb_stage_queued_ = false;
+        bb_last_valid_   = false;
         last_pl_key_valid_ = false;
         const bool     had_state    = last_pl_state_valid_;
         const uint64_t parked_cg    = last_pl_content_gen_;
@@ -1888,6 +1906,7 @@ public:
         pending_lease_reshape_ = false;
         s0_sample_valid_ = false;
         bb_stage_queued_ = false;
+        bb_last_valid_   = false;
         last_pl_key_valid_ = false;
         last_pl_state_valid_ = false;
         // Engine 83 PR 1 (P0-3): unmount ONLY CompositionLayer::Canvas. The shared IDCompositionDevice, every
@@ -2216,6 +2235,7 @@ public:
     void shutdown(bool repaint_hwnd = false) noexcept {
         detach(AttachOwner::None, repaint_hwnd);
         if (bb_stage_) { bb_stage_->Release(); bb_stage_ = nullptr; bb_stage_queued_ = false; }
+        bb_last_valid_ = false;
         // Engine 83 PR 1 (P0-3): drop the host's idle DComp device bound to dev_ (keeps it when another layer lives).
         composition_host().release_device_if_idle();
         release_gpu_vp_resources();
@@ -5112,6 +5132,8 @@ private:
     RECT                 pending_lease_place_{};
     ID3D11Texture2D*     bb_stage_              = nullptr;
     bool                 bb_stage_queued_       = false;
+    bool                 bb_last_valid_         = false;
+    uint32_t             bb_last_bgra_[16]{};
     bool                 s0_sample_valid_       = false;
     uint32_t             s0_sample_bgra_[16]{};
     std::atomic<uint64_t> diag_reshape_while_mounted_{0};
