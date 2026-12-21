@@ -4373,6 +4373,47 @@ inline bool splice_clip_tiles(
                 for (const auto& sm : synth_masks) {
                     if (!sm.ext_id.empty()) mask_ext_ids.insert(sm.ext_id);
                 }
+                // F11: Also collect ALL lower mask mip levels (L0..L6) by walking LayerLayerMaskMipmap chains!
+                const auto mm_cols_f11 = get_cols("Mipmap");
+                const auto mmi_cols_f11 = get_cols("MipmapInfo");
+                if (has_c(layer_cols, "LayerLayerMaskMipmap") && has_c(mm_cols_f11, "BaseMipmapInfo") &&
+                    has_c(mmi_cols_f11, "Offscreen") && has_c(mmi_cols_f11, "NextIndex")) {
+                    void* mst = nullptr;
+                    const char* mq =
+                        "SELECT l.MainId, m.BaseMipmapInfo FROM Layer l "
+                        "JOIN Mipmap m ON m.MainId = l.LayerLayerMaskMipmap "
+                        "WHERE l.LayerLayerMaskMipmap IS NOT NULL AND l.LayerLayerMaskMipmap > 0;";
+                    std::vector<std::pair<int64_t, int64_t>> mask_roots;
+                    if (sq.prepare_v2(db, mq, -1, &mst, nullptr) == WinSqlite3Api::kOk && mst) {
+                        while (sq.step(mst) == WinSqlite3Api::kRow) {
+                            mask_roots.emplace_back(sq.column_int64(mst, 0), sq.column_int64(mst, 1));
+                        }
+                        sq.finalize(mst);
+                    }
+                    void* wst = nullptr;
+                    const char* wq =
+                        "SELECT mi.NextIndex, CAST(o.BlockData AS TEXT) FROM MipmapInfo mi "
+                        "JOIN Offscreen o ON o.MainId = mi.Offscreen AND (o.LayerId = ?2 OR o.LayerId IS NULL) "
+                        "WHERE mi.MainId = ?1 AND (mi.LayerId = ?2 OR mi.LayerId IS NULL) LIMIT 1;";
+                    if (!mask_roots.empty() && sq.prepare_v2(db, wq, -1, &wst, nullptr) == WinSqlite3Api::kOk && wst) {
+                        for (const auto& mr : mask_roots) {
+                            int64_t cur_mi = mr.second;
+                            for (int lv = 0; lv < 16 && cur_mi > 0; ++lv) {
+                                sq.reset(wst);
+                                if (sq.clear_bindings) sq.clear_bindings(wst);
+                                sq.bind_int64(wst, 1, cur_mi);
+                                sq.bind_int64(wst, 2, mr.first);
+                                if (sq.step(wst) != WinSqlite3Api::kRow) break;
+                                const int64_t nxt = sq.column_int64(wst, 0);
+                                const auto* mp = sq.column_text(wst, 1);
+                                if (mp && mp[0]) mask_ext_ids.insert(reinterpret_cast<const char*>(mp));
+                                if (nxt <= 0 || nxt == cur_mi) break;
+                                cur_mi = nxt;
+                            }
+                        }
+                        sq.finalize(wst);
+                    }
+                }
                 std::vector<AttrFix> attr_fixes;
                 const bool has_off_lid = has_c(off_cols, "LayerId");
                 std::string aq = std::string("SELECT rowid, ") +
@@ -5445,53 +5486,66 @@ inline bool splice_clip_tiles(
                     }
 
                     if (sp_ok) {
-                        sq.exec(db, "RELEASE SAVEPOINT tree;", nullptr, nullptr, nullptr);
-                        if (out_stats) ++out_stats->tree_applied;
+                        if (sq.exec(db, "RELEASE SAVEPOINT tree;", nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) {
+                            sql_ok = false;
+                        } else if (out_stats) {
+                            ++out_stats->tree_applied;
+                        }
                     } else {
-                        sq.exec(db, "ROLLBACK TO SAVEPOINT tree; RELEASE SAVEPOINT tree;", nullptr, nullptr, nullptr);
+                        if (sq.exec(db, "ROLLBACK TO SAVEPOINT tree; RELEASE SAVEPOINT tree;", nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) {
+                            sql_ok = false;
+                        }
                         if (out_stats) ++out_stats->relink_rollbacks;
                         // F13: Link synthesized layers under root_folder_id so rollback never orphans newly synthesized artwork!
-                        if (use_main_id && root_folder_id > 0 &&
+                        if (sql_ok && use_main_id && root_folder_id > 0 &&
                             has_c(layer_cols, "LayerFirstChildIndex") && has_c(layer_cols, "LayerNextIndex")) {
                             for (const auto& sl : synth_layers) {
                                 auto fit = final_uuid_to_id.find(sl.uuid_hex);
                                 if (fit == final_uuid_to_id.end() || fit->second <= 0) continue;
                                 const int64_t layer_id = fit->second;
                                 int64_t first_child = 0;
+                                bool got_fc = false;
                                 {
                                     void* fst = nullptr;
                                     if (sq.prepare_v2(db, "SELECT COALESCE(LayerFirstChildIndex, 0) FROM Layer WHERE MainId = ?1;", -1, &fst, nullptr) == WinSqlite3Api::kOk && fst) {
                                         sq.bind_int64(fst, 1, root_folder_id);
-                                        if (sq.step(fst) == WinSqlite3Api::kRow) first_child = sq.column_int64(fst, 0);
+                                        if (sq.step(fst) == WinSqlite3Api::kRow) {
+                                            first_child = sq.column_int64(fst, 0);
+                                            got_fc = true;
+                                        }
                                         sq.finalize(fst);
                                     }
                                 }
+                                if (!got_fc) { sql_ok = false; break; }
                                 if (first_child <= 0) {
                                     std::string uq = "UPDATE Layer SET LayerFirstChildIndex = " + std::to_string(layer_id) +
                                                      " WHERE MainId = " + std::to_string(root_folder_id) + ";";
-                                    sq.exec(db, uq.c_str(), nullptr, nullptr, nullptr);
+                                    if (sq.exec(db, uq.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
                                 } else {
                                     int64_t cur = first_child, tail = first_child;
                                     bool already_linked = false;
+                                    bool walk_ok = false;
                                     void* nst = nullptr;
                                     if (sq.prepare_v2(db, "SELECT COALESCE(LayerNextIndex, 0) FROM Layer WHERE MainId = ?1;", -1, &nst, nullptr) == WinSqlite3Api::kOk && nst) {
                                         for (int guard = 0; guard < 10000 && cur > 0; ++guard) {
-                                            if (cur == layer_id) { already_linked = true; break; }
+                                            if (cur == layer_id) { already_linked = true; walk_ok = true; break; }
                                             tail = cur;
                                             sq.reset(nst);
                                             if (sq.clear_bindings) sq.clear_bindings(nst);
                                             sq.bind_int64(nst, 1, cur);
                                             if (sq.step(nst) != WinSqlite3Api::kRow) break;
                                             const int64_t nxt = sq.column_int64(nst, 0);
-                                            if (nxt <= 0 || nxt == cur) break;
+                                            if (nxt <= 0) { walk_ok = true; break; }
+                                            if (nxt == cur) break;
                                             cur = nxt;
                                         }
                                         sq.finalize(nst);
                                     }
+                                    if (!walk_ok) { sql_ok = false; break; }
                                     if (!already_linked && tail > 0 && tail != layer_id) {
                                         std::string uq = "UPDATE Layer SET LayerNextIndex = " + std::to_string(layer_id) +
                                                          " WHERE MainId = " + std::to_string(tail) + ";";
-                                        sq.exec(db, uq.c_str(), nullptr, nullptr, nullptr);
+                                        if (sq.exec(db, uq.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
                                     }
                                 }
                             }

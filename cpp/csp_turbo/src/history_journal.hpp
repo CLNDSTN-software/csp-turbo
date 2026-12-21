@@ -1892,7 +1892,8 @@ public:
                     sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
                     sq.bind_int64(st, 2, cp_id);
                     sq.bind_int64(st, 3, target_commit_id);
-                    while (sq.step(st) == WinSqlite3Api::kRow) {
+                    int step_rc = WinSqlite3Api::kRow;
+                    while ((step_rc = sq.step(st)) == WinSqlite3Api::kRow) {
                         const auto* eidp = sq.column_text(st, 0);
                         if (!eidp) continue;
                         std::string eid(reinterpret_cast<const char*>(eidp));
@@ -1906,14 +1907,14 @@ public:
                             const int codec = sq.column_int(st, 6);
                             const auto* b   = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 7));
                             const int bn    = sq.column_bytes(st, 7);
-                            if (!b || bn <= 0) {
+                            if (!b || bn <= 0 || ov.raw_len == 0u || ov.raw_len > (16u * 1024u * 1024u)) {
                                 if (best_effort) {
                                     degraded = true;
                                     if (out_skipped_corrupt_tiles) ++(*out_skipped_corrupt_tiles);
                                     continue;
                                 }
                                 sq.finalize(st);
-                                err = "Referenced tile blob missing in history.db";
+                                err = "Referenced tile blob missing or invalid raw_len in history.db";
                                 return false;
                             }
                             if (codec == 1) {
@@ -1929,6 +1930,16 @@ public:
                                     return false;
                                 }
                             } else {
+                                if (static_cast<uint32_t>(bn) != ov.raw_len) {
+                                    if (best_effort) {
+                                        degraded = true;
+                                        if (out_skipped_corrupt_tiles) ++(*out_skipped_corrupt_tiles);
+                                        continue;
+                                    }
+                                    sq.finalize(st);
+                                    err = "Uncompressed tile blob length mismatch in history.db";
+                                    return false;
+                                }
                                 ov.raw_pixels.assign(b, b + bn);
                             }
                         }
@@ -1983,6 +1994,21 @@ public:
                         }
                     }
                     sq.finalize(st);
+                    if (step_rc != WinSqlite3Api::kDone) {
+                        if (best_effort) {
+                            degraded = true;
+                        } else {
+                            err = "SQLite step failed during history tile replay";
+                            return false;
+                        }
+                    }
+                } else {
+                    if (best_effort) {
+                        degraded = true;
+                    } else {
+                        err = "SQLite prepare failed during history tile replay";
+                        return false;
+                    }
                 }
             }
         }

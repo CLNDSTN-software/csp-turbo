@@ -2039,7 +2039,9 @@ private:
             std::vector<uint8_t>    blob;
             std::array<uint8_t, 16> hash{};
         };
-        std::unordered_map<std::string, PendingTreePayload> pending_tree_by_doc; // guarded by state_mtx_ (out-of-line: keeps Gen-0 BgTask ABI!)
+        uint64_t next_tree_tok = 1ULL; // guarded by state_mtx_
+        std::unordered_map<uint64_t, PendingTreePayload> pending_trees_by_tok; // per-task tree payload (keeps Gen-0 BgTask ABI & exact commit order!)
+        std::unordered_map<std::string, std::array<uint8_t, 16>> last_queued_tree_hash_by_doc; // guarded by state_mtx_
         std::unordered_map<std::string, std::array<uint8_t, 16>> last_committed_tree_hash_by_doc; // guarded by state_mtx_
         std::unordered_map<std::string, std::unordered_map<std::string, LayerBaseGrid>> doc_layer_base_grid; // guarded by state_mtx_
         uint32_t                            last_walk_folder_skips = 0u;
@@ -2786,9 +2788,11 @@ private:
         __try {
             const auto* b = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_beg);
             const auto* e = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_end);
-            if (!b || e <= b || reinterpret_cast<uintptr_t>(b) < 0x10000ULL) return false;
+            if (!b && !e) return true; // Ordinary childless leaf layer
+            if (!b || !e || e < b || reinterpret_cast<uintptr_t>(b) < 0x10000ULL) return false;
             const ptrdiff_t n = e - b;
-            if (n <= 0 || n > 4096) return false;
+            if (n == 0) return true; // Ordinary empty vector on leaf/empty folder
+            if (n < 0 || n > 4096) return false;
             out_beg = b;
             out_cnt = n;
             return true;
@@ -4081,6 +4085,7 @@ private:
 
         auto maybe_emit_tree_only_commit = [&]() -> bool {
             if (doc_id.empty() || cp_id <= 0) return false;
+            uint64_t tree_tok = 0ULL;
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
                 if (!ax->has_latest_tree || ax->latest_tree_blob.size() < 22u) return false;
@@ -4088,11 +4093,13 @@ private:
                 if (it != ax->last_committed_tree_hash_by_doc.end() && it->second == ax->latest_tree_hash) {
                     return false;
                 }
-                auto pit = ax->pending_tree_by_doc.find(doc_id);
-                if (pit != ax->pending_tree_by_doc.end() && pit->second.hash == ax->latest_tree_hash) {
+                auto qit = ax->last_queued_tree_hash_by_doc.find(doc_id);
+                if (qit != ax->last_queued_tree_hash_by_doc.end() && qit->second == ax->latest_tree_hash) {
                     return false;
                 }
-                ax->pending_tree_by_doc[doc_id] = AuxState::PendingTreePayload{ ax->latest_tree_blob, ax->latest_tree_hash };
+                tree_tok = ax->next_tree_tok++;
+                ax->pending_trees_by_tok[tree_tok] = AuxState::PendingTreePayload{ ax->latest_tree_blob, ax->latest_tree_hash };
+                ax->last_queued_tree_hash_by_doc[doc_id] = ax->latest_tree_hash;
             }
             ax->diag_tree_commits.fetch_add(1, std::memory_order_relaxed);
             BgTask task{};
@@ -4101,9 +4108,11 @@ private:
             task.checkpoint_id = cp_id;
             task.op_kind       = 14; // pure metadata / layer-tree commit
             task.is_structural = true;
+            task.reason        = "|tr:" + std::to_string(tree_tok);
             if (!enqueue_bg_task(std::move(task))) {
                 std::lock_guard<std::mutex> lk(state_mtx_);
-                ax->pending_tree_by_doc.erase(doc_id);
+                ax->pending_trees_by_tok.erase(tree_tok);
+                ax->last_queued_tree_hash_by_doc.erase(doc_id);
                 ax->last_committed_tree_hash_by_doc.erase(doc_id);
                 return false;
             }
@@ -4497,18 +4506,31 @@ private:
         task.is_structural = structural_dirty_.load(std::memory_order_relaxed);
         task.reason        = std::move(preview_token);
         task.tiles         = std::move(snap_tiles);
+        uint64_t tree_tok = 0ULL;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             if (ax->has_latest_tree && ax->latest_tree_blob.size() >= 22u) {
                 auto it = ax->last_committed_tree_hash_by_doc.find(doc_id);
-                if (it == ax->last_committed_tree_hash_by_doc.end() || it->second != ax->latest_tree_hash) {
-                    ax->pending_tree_by_doc[doc_id] = AuxState::PendingTreePayload{ ax->latest_tree_blob, ax->latest_tree_hash };
+                auto qit = ax->last_queued_tree_hash_by_doc.find(doc_id);
+                const bool same_comm = (it != ax->last_committed_tree_hash_by_doc.end() && it->second == ax->latest_tree_hash);
+                const bool same_q    = (qit != ax->last_queued_tree_hash_by_doc.end() && qit->second == ax->latest_tree_hash);
+                if (!same_comm && !same_q) {
+                    tree_tok = ax->next_tree_tok++;
+                    ax->pending_trees_by_tok[tree_tok] = AuxState::PendingTreePayload{ ax->latest_tree_blob, ax->latest_tree_hash };
+                    ax->last_queued_tree_hash_by_doc[doc_id] = ax->latest_tree_hash;
                     ax->diag_tree_commits.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
+        if (tree_tok != 0ULL) {
+            task.reason += "|tr:" + std::to_string(tree_tok);
+        }
         if (!enqueue_bg_task(std::move(task))) {
             std::lock_guard<std::mutex> lk(state_mtx_);
+            if (tree_tok != 0ULL) {
+                ax->pending_trees_by_tok.erase(tree_tok);
+                ax->last_queued_tree_hash_by_doc.erase(doc_id);
+            }
             ax->last_committed_tree_hash_by_doc.erase(doc_id);
         }
     }
@@ -5164,12 +5186,18 @@ private:
             AuxState::PendingTreePayload pending_tree{};
             bool has_pending_tree = false;
             {
-                std::lock_guard<std::mutex> lk(state_mtx_);
-                auto pit = ax->pending_tree_by_doc.find(task.doc_id);
-                if (pit != ax->pending_tree_by_doc.end() && pit->second.blob.size() >= 22u) {
-                    pending_tree = std::move(pit->second);
-                    ax->pending_tree_by_doc.erase(pit);
-                    has_pending_tree = true;
+                const size_t tr_pos = task.reason.find("|tr:");
+                if (tr_pos != std::string::npos) {
+                    const uint64_t ttok = std::strtoull(task.reason.c_str() + tr_pos + 4u, nullptr, 10);
+                    if (ttok != 0ULL) {
+                        std::lock_guard<std::mutex> lk(state_mtx_);
+                        auto pit = ax->pending_trees_by_tok.find(ttok);
+                        if (pit != ax->pending_trees_by_tok.end() && pit->second.blob.size() >= 22u) {
+                            pending_tree = std::move(pit->second);
+                            ax->pending_trees_by_tok.erase(pit);
+                            has_pending_tree = true;
+                        }
+                    }
                 }
             }
             uint64_t bytes_written = 0, dedup_hits = 0;
@@ -5191,8 +5219,9 @@ private:
                         if (tree_stored) {
                             ax->last_committed_tree_hash_by_doc[task.doc_id] = pending_tree.hash;
                         } else {
-                            if (ax->pending_tree_by_doc.find(task.doc_id) == ax->pending_tree_by_doc.end()) {
-                                ax->pending_tree_by_doc[task.doc_id] = std::move(pending_tree);
+                            auto qit = ax->last_queued_tree_hash_by_doc.find(task.doc_id);
+                            if (qit != ax->last_queued_tree_hash_by_doc.end() && qit->second == pending_tree.hash) {
+                                ax->last_queued_tree_hash_by_doc.erase(qit);
                             }
                             ax->last_committed_tree_hash_by_doc.erase(task.doc_id);
                         }
@@ -5208,8 +5237,9 @@ private:
                 }
             } else if (has_pending_tree) {
                 std::lock_guard<std::mutex> lk(state_mtx_);
-                if (ax->pending_tree_by_doc.find(task.doc_id) == ax->pending_tree_by_doc.end()) {
-                    ax->pending_tree_by_doc[task.doc_id] = std::move(pending_tree);
+                auto qit = ax->last_queued_tree_hash_by_doc.find(task.doc_id);
+                if (qit != ax->last_queued_tree_hash_by_doc.end() && qit->second == pending_tree.hash) {
+                    ax->last_queued_tree_hash_by_doc.erase(qit);
                 }
                 ax->last_committed_tree_hash_by_doc.erase(task.doc_id);
             }
