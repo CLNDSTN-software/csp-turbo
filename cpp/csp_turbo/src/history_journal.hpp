@@ -583,8 +583,12 @@ inline std::array<uint8_t, 16> hash128_bytes(const uint8_t* data, size_t len) no
     uint64_t h2 = 0xBF58476D1CE4E5B9ULL ^ (static_cast<uint64_t>(len) * 0x94D049BB133111EBULL);
     size_t i = 0;
     for (; i + 8 <= len; i += 8) {
+#if defined(_M_X64) || defined(__x86_64__)
+        const uint64_t v = *reinterpret_cast<const uint64_t*>(data + i);
+#else
         uint64_t v = 0;
         std::memcpy(&v, data + i, 8);
+#endif
         h1 ^= v * 0xBF58476D1CE4E5B9ULL;
         h1 = (h1 << 27) | (h1 >> 37);
         h1 = h1 * 5u + 0x52DCE729ULL;
