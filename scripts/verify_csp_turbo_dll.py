@@ -280,6 +280,25 @@ def verify_source_guardrails(repo_root: Path) -> None:
             f"INI drift detected: {ini_root} != {ini_bin}. Mirror all INI changes to both files."
         )
 
+    # Guardrail 5b: every INI key sits in the section the code reads it from (elsewhere it is silently ignored).
+    read_from: dict[str, set[str]] = {}
+    ini_read_re = re.compile(r'GetPrivateProfile(?:Int|String)W\(\s*L"(\w+)",\s*L"(\w+)"')
+    for cf in (repo_root / "cpp" / "csp_turbo" / "src").rglob("*.hpp"):
+        for sec_name, key in ini_read_re.findall(cf.read_text(encoding="utf-8", errors="ignore")):
+            read_from.setdefault(key, set()).add(sec_name)
+    ini_sec, misplaced = "", []
+    for i, ln in enumerate(ini_root.read_text(encoding="utf-8").splitlines(), 1):
+        ln = ln.strip()
+        if ln.startswith("[") and ln.endswith("]"):
+            ini_sec = ln[1:-1]
+        elif "=" in ln and ln[0] not in ";#":
+            key = ln.split("=", 1)[0].strip()
+            if key in read_from and ini_sec not in read_from[key]:
+                misplaced.append(f"line {i}: {key} is under [{ini_sec}], read from {sorted(read_from[key])}")
+    assert not misplaced, (
+        f"INI keys in a section the code never reads them from ({ini_root.name}):\n  " + "\n  ".join(misplaced)
+    )
+
     # Guardrail 6: VERSION file exists and follows X.Y.Z semver (single source of truth).
     ver_file = repo_root / "VERSION"
     assert ver_file.exists(), f"Missing VERSION file at {ver_file}"
