@@ -5608,6 +5608,7 @@ static void __fastcall detour_tl_ctrl_on_model_changed(void* tl_controller) {
         ScopedPureUiOverlayOp ui_op;
         g_tl_view_memory.on_controller_model_changed(tl_controller);
     }
+    g_timeline_gpu.invalidate_sources();   // another document's tracks: never present the retained ones
 }
 
 // PWTrackListView::ScrollImpl (0x323FC30) - notify-only (P1-5). The original runs FIRST and unconditionally; the
@@ -5813,6 +5814,7 @@ static void __fastcall detour_timeline_emit_frame(void* player, double frame, in
     }
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
+    g_timeline_gpu.note_set_frame();
     if (g_cfg.enable_stats) g_stats.timeline_emit_frames.fetch_add(1, std::memory_order_relaxed);
     g_orig_timeline_emit_frame(player, frame, stop_first);
     // Phase 2C: Kick off background CPU tile-plan + tile-staging + resample prep immediately after
@@ -5834,6 +5836,7 @@ static void __fastcall detour_timeline_emit_frame(void* player, double frame, in
 
 static void __fastcall detour_timeline_set_frame(void* tl, double frame) {
     if (tl) {
+        g_timeline_gpu.note_set_frame();
         const double prev_frame = *reinterpret_cast<const double*>(reinterpret_cast<uint8_t*>(tl) + 0x20);
         *reinterpret_cast<double*>(reinterpret_cast<uint8_t*>(tl) + 0x20) = frame;
         const bool playing_now = (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0);
@@ -13903,6 +13906,7 @@ static void __fastcall detour_tl_set_track_open_impl(
         g_tl_folder_click.on_before_set_track_open(ctrl, sp_layer, sp_sub, new_open);
     }
     g_orig_tl_set_track_open(ctrl, sp_layer, sp_sub, new_open);
+    g_timeline_gpu.invalidate_sources();   // after CSP changed the tracks, so no draw in between is kept
 }
 
 static int32_t __fastcall detour_pw_activate_menubar_alt(uint16_t ch) {
@@ -13939,6 +13943,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
     static thread_local bool     tl_pumping_wmtimer  = false;
     static thread_local bool     tl_pumping_key      = false;
     if (msg) {
+        g_timeline_gpu.note_message_boundary();
         const UINT mm = msg->message;
         if (mm == WM_QUIT) {
             return g_orig_pretranslate_msg(msg);
@@ -15575,6 +15580,10 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
                 ext_frame_limiter_cached() ? 1 : 0, L(e.present_coord_defers), L(e.present_coord_starved),
                 static_cast<unsigned long long>(g_d3d11_presenter.identical_present_skips()), L(e.pan_reversals),
                 L(g_gpu_playback.stats.gp_scrub_refines), L(g_gpu_playback.stats.gp_scrub_preplan_skips));
+            tsink_printf(f, "gpu_reliability: tl(cel_strips=%llu gesture_edits=%llu foreign_draws=%llu fault_demotions=%llu) e81c(selftest_us=%u fail_step=%u) vram(pressure_releases=%llu unified=%u)\n",
+                L(e.cel_strips), L(e.gesture_body_edits), L(e.foreign_draws), L(e.fault_demotions),
+                g_gpu_bicubic.self_test_us.load(std::memory_order_relaxed), g_gpu_bicubic.init_fail_step.load(std::memory_order_relaxed),
+                L(vram_exempt::state().pressure_releases), vram_exempt::state().unified.load(std::memory_order_relaxed));
         }
         tsink_printf(f, "e66_icc_trc_cache: hits=%llu misses=%llu\n",
             static_cast<unsigned long long>(g_icc_trc_turbo.hits.load(std::memory_order_relaxed)),
