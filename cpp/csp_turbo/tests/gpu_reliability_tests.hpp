@@ -387,7 +387,10 @@ inline int run_gpu_reliability_tests() {
         pres.set_composition_host(&host);
         GpuPlaybackController ctrl;
         const D3D11FlipRect sc{ 0, 0, 100, 100 };
-        const auto fail_once = [&](uint64_t doc) { ctrl.debug_seed_playing_session_for_test(doc, sc); ctrl.note_lease_present_failed(pres); };
+        const auto fail_once = [&](uint64_t doc, bool gpu_side = false) {
+            ctrl.debug_seed_playing_session_for_test(doc, sc);
+            ctrl.note_lease_present_failed(pres, gpu_side);
+        };
         fail_once(0xD0C7ULL);
         uint64_t now = GetTickCount64();
         chk(ctrl.phase() == gp::SessionPhase::Idle && !ctrl.is_playing_or_armed() && !ctrl.has_interactive_lease() &&
@@ -412,6 +415,8 @@ inline int run_gpu_reliability_tests() {
         chk(ctrl.debug_fallback_latched_for_test(0xD0C7ULL, false, now + 3500ULL) && !ctrl.debug_fallback_latched_for_test(0xD0C7ULL, false, now + 6500ULL),
             "R7 the pause doubles while it keeps failing");
         fail_once(0xD0C8ULL);
+        chk(!ctrl.debug_fallback_latched_for_test(0xD0C8ULL, false, GetTickCount64()), "R7 failures of one document do not count for another");
+        fail_once(0xD0C8ULL, /*gpu_side=*/true);
         now = GetTickCount64();
         chk(ctrl.debug_fallback_latched_for_test(0xD0C8ULL, false, now) && !ctrl.debug_fallback_latched_for_test(0xD0C8ULL, false, now + 3500ULL),
             "R7 another document starts with the short pause");

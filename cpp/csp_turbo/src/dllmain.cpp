@@ -4142,7 +4142,7 @@ static bool is_on_canvas_ui_thread() noexcept {
 }
 
 static void request_clear_caches_on_ui_thread() noexcept {
-    if (is_on_canvas_ui_thread()) {
+    if (is_on_canvas_ui_thread() && tl_e82_in_paint_depth == 0) { // it also frees what a paint above us still uses
         g_pending_ui_clear_caches.store(false, std::memory_order_release);
         if (g_active_gen_cb.on_clear_caches) g_active_gen_cb.on_clear_caches();
     } else {
@@ -7526,7 +7526,7 @@ static void __fastcall detour_screen_blit(
                     // Fallback (e.g. non-1.0 scale): let GDI update rulers/timeline cleanly behind the visual.
                 } else {
                     g_gpu_playback.stats.lease_drop_present.fetch_add(1, std::memory_order_relaxed);
-                    g_gpu_playback.note_lease_present_failed(g_d3d11_presenter);
+                    g_gpu_playback.note_lease_present_failed(g_d3d11_presenter, g_d3d11_presenter.last_lease_failure_was_gpu());
                     lease_dropped_stale = is_primary_frame_hwnd;
                 }
             } else if (is_primary_frame_hwnd && offscreen && offscreen == tl_gpu_vp.window_off) {
@@ -7535,7 +7535,7 @@ static void __fastcall detour_screen_blit(
                 tl_gpu_vp.active = false;
                 tl_gpu_vp.is_playback_lease = false;
                 g_d3d11_presenter.begin_gpu_vp_overlay_capture();
-                g_gpu_playback.note_lease_present_failed(g_d3d11_presenter);
+                g_gpu_playback.note_lease_present_failed(g_d3d11_presenter, /*gpu_side=*/false);
                 lease_dropped_stale = true;
             }
         }
@@ -7677,7 +7677,8 @@ static void __fastcall detour_screen_blit(
         tl_gpu_vp.active = false;
         if (!presented && was_gpu_vp) {
             // CSP skipped its own paint for this frame and nothing reached the screen: have the CPU paint the whole view.
-            GpuHealth::get().note(GpuFault::PresentFailed, GetTickCount64());
+            // Still attached: the picture was not ready for a resized window, which is nobody's fault.
+            if (!g_d3d11_presenter.is_attached_to(blit_hwnd)) GpuHealth::get().note(GpuFault::PresentFailed, GetTickCount64());
             g_gpu_vp_need_cpu_settle.store(true, std::memory_order_release);
             e82_invalidate_main_window(blit_hwnd, nullptr);
         }
@@ -13527,6 +13528,9 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             req_mode = GpuPlaybackController::InteractiveMode::None;
             g_gpu_playback.stats.pan_brush_commit_defers.fetch_add(1, std::memory_order_relaxed);
         }
+        if (full_flip && g_gpu_vp_need_cpu_settle.load(std::memory_order_acquire)) {
+            req_mode = GpuPlaybackController::InteractiveMode::None; // a full-window GPU frame was lost: this paint is the CPU's
+        }
         const bool wheel_active_now =
             (last_wheel_ms != 0ULL && now_gp_ms >= last_wheel_ms && (now_gp_ms - last_wheel_ms) <= 250ULL);
         bool fresh_gesture_input = false;
@@ -14583,10 +14587,10 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
     if (msg && msg->hwnd) {
         // v3.8.6: Cross-gen / off-UI-thread Stock Mode & deferred cache/config sync on UI thread!
         if (is_on_canvas_ui_thread()) {
-            if (g_pending_ui_clear_caches.exchange(false, std::memory_order_acq_rel)) {
-                if (g_active_gen_cb.on_clear_caches) g_active_gen_cb.on_clear_caches();
-            }
-            if (tl_e82_in_paint_depth == 0) { // else the next message: this ends in gpu_mode_sync_ui() as well
+            if (tl_e82_in_paint_depth == 0) { // else the next message: all of this can free what the paint above us uses
+                if (g_pending_ui_clear_caches.exchange(false, std::memory_order_acq_rel)) {
+                    if (g_active_gen_cb.on_clear_caches) g_active_gen_cb.on_clear_caches();
+                }
                 if (g_pending_ui_gp_reconfig.exchange(false, std::memory_order_acq_rel)) gpu_mode_sync_ui();
                 const bool     live_now = g_live_enabled.load(std::memory_order_acquire);
                 const uint64_t tog_now  = g_stats.toggle_count.load(std::memory_order_acquire);

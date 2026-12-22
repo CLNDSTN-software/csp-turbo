@@ -862,6 +862,7 @@ private:
                 const HRESULT removed = d.dev->GetDeviceRemovedReason();
                 if (FAILED(removed)) hr = removed;
             }
+            pending_present_ = false; // the back buffer now holds this frame: the hand-over must not show it at the old place
             on_present_failed(hr, now);
             return false;
         }

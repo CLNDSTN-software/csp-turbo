@@ -1703,7 +1703,9 @@ public:
     }
 
     // UI thread, inside WM_PAINT: a busy or hung driver must not hold the canvas for the sake of a comparison sample.
-    bool read_mirror_sample_16_bounded(uint32_t out_bgra[16], uint32_t max_us = 2000u) noexcept {
+    // Queued and flushed one CPU paint ago, so it is normally there at once; without it an old picture is not recognised,
+    // hence not too short a wait either.
+    bool read_mirror_sample_16_bounded(uint32_t out_bgra[16], uint32_t max_us = 20000u) noexcept {
         LARGE_INTEGER f{}, t0{}, t1{};
         QueryPerformanceFrequency(&f);
         QueryPerformanceCounter(&t0);
@@ -2890,6 +2892,10 @@ public:
                 return true;
             }
         }
+
+        // From here on the picture comes from CSP's window buffer. For a GPU frame CSP did not paint it, so it is old:
+        // refuse, and the caller has the CPU paint. The swapchain stays; it shows the last good frame until then.
+        if (gpu_vp && gpu_vp->active) return false;
 
         const uint32_t slot = stage_slot_;
         stage_slot_ = (stage_slot_ + 1u) % kStagingCount;

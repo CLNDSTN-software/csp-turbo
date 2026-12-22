@@ -5553,9 +5553,10 @@ public:
     // skips the CPU again and the canvas stays frozen for the rest of the gesture.
     // A single failure on the window's side (just resized, minimized) costs this frame only; a second one in a row, or
     // one on the GPU's side, leaves the document to the CPU for a while.
-    void note_lease_present_failed(D3D11FlipPresenter& presenter) noexcept {
+    void note_lease_present_failed(D3D11FlipPresenter& presenter, bool gpu_side) noexcept {
         stats.gp_present_fails.fetch_add(1, std::memory_order_relaxed);
-        const bool pause = presenter.last_lease_failure_was_gpu() || (++present_fail_streak_ >= 2u);
+        note_streak_doc(session_.doc_id);
+        const bool pause = gpu_side || (++present_fail_streak_ >= 2u);
         const uint64_t doc = session_.doc_id;
         if (const HWND h = presenter.active_hwnd(); h && (!IsWindow(h) || IsIconic(h))) {
             // No paint will come that could take the overlay down behind the scenes, and nobody sees it go.
@@ -6131,7 +6132,8 @@ public:
             return guard;
         }
 
-        if (!ensure_engine_ready(presenter, cw, ch) || !rearm_vram_budget(presenter, cw, ch)) {
+        if (!presenter.ensure_device() || !run_gpu_selftest(presenter) ||
+            !ensure_engine_ready(presenter, cw, ch) || !rearm_vram_budget(presenter, cw, ch)) {
             return guard;
         }
 
@@ -7062,6 +7064,7 @@ public:
                                                (usable ? 0u : 16u), std::memory_order_relaxed);
                 // Several in a row: this scene cannot be completed right now, stop trying for a while. A single one only
                 // costs this paint, also during playback, where CSP skipped its own pre-render because of us.
+                note_streak_doc(doc_id);
                 const bool give_up = (++incomplete_streak_ >= kIncompleteGiveUp);
                 fallback_to_stock(doc_id, presenter, false, this_paint_covers_scope,
                                   snap.vp.window_off, out_expect_settle_blit);
@@ -9210,6 +9213,14 @@ private:
         return false;
     }
 
+    // "In a row" means in the same document.
+    void note_streak_doc(uint64_t doc_id) noexcept {
+        if (doc_id == streak_doc_) return;
+        streak_doc_          = doc_id;
+        present_fail_streak_ = 0u;
+        incomplete_streak_   = 0u;
+    }
+
     void latch_fallback(uint64_t doc_id, bool hitched = false) noexcept {
         if (doc_id != fallback_retry_doc_) {
             fallback_retry_doc_ = doc_id;
@@ -9498,6 +9509,7 @@ private:
     uint64_t              fallback_retry_doc_   = 0ULL;   // the document fallback_retry_ms_ grew for
     bool                  fallback_hitched_     = false;
     uint32_t              present_fail_streak_  = 0u;     // frames in a row that never reached the screen
+    uint64_t              streak_doc_           = 0ULL;
     uint64_t              fallback_latch_ms_    = 0ULL; // when session_fallback_doc_ was set
     uint64_t              play_refused_doc_     = 0ULL; // document whose current playback the play-start check refused
     static constexpr uint32_t kSelfTestTries   = 4u;
