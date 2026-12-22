@@ -13816,7 +13816,7 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size unexpected!"); // + double_tap_header_collapse_mode (896)
+            static_assert(sizeof(TurboConfigExt) == 916u, "TurboConfigExt size unexpected!"); // + double_tap_header_collapse_mode (896)
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -36918,7 +36918,7 @@ static int run_double_tap_header_collapse_tests() {
                       "exp_double_tap_header_collapse must be appended at the tail!");
         static_assert(offsetof(TurboConfigExt, double_tap_header_collapse_mode) == 896u,
                       "double_tap_header_collapse_mode must be appended at the tail!");
-        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size unexpected!");
+        static_assert(sizeof(TurboConfigExt) == 916u, "TurboConfigExt size unexpected!");
         TurboConfig def_cfg{};
         TurboConfigExt def_ext{};
         chk(def_ext.exp_double_tap_header_collapse == 1u, "T10 experimental setting defaults ON");
@@ -38400,7 +38400,7 @@ static int run_e82_pose3d_tests() {
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset");
-        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size"); // + double_tap_header_collapse_mode (896)
+        static_assert(sizeof(TurboConfigExt) == 916u, "TurboConfigExt size"); // + double_tap_header_collapse_mode (896)
         TurboConfigExt def{};
         chk(def.exp_gpu_playback_pose3d == 1 && def.gpu_playback_pose3d_vram_pct == 50 && def.gpu_playback_pose3d_max_poses == 2048 &&
             def.gpu_playback_pose3d_audit_every == 0, "S2 defaults: experimental ON, 50%, 2048 poses, audit 0");
