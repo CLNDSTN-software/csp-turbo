@@ -539,6 +539,7 @@ public:
     bool     has_dcomp_device() const noexcept { return has_dcomp_device_; }
     uint64_t device_gen() const noexcept { return device_gen_.load(std::memory_order_acquire); }
     bool     permanently_disabled() const noexcept { return permanently_disabled_; }
+    void     allow_retry() noexcept { permanently_disabled_ = false; backoff_ms_ = 0ULL; backoff_until_ms_ = 0ULL; }
     bool     in_backoff() const noexcept {
         return backoff_until_ms_ != 0ULL && backend_->now_ms() < backoff_until_ms_;
     }

@@ -785,6 +785,13 @@ public:
         }
     }
 
+    // The user picked GPU again after a switch to the CPU: give this PC's driver one more try.
+    void allow_device_retry() noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        permanently_disabled_.store(false, std::memory_order_release);
+        session_thrash_bypass_.store(false, std::memory_order_release);
+    }
+
     // Non-blocking background D3D11 device + HLSL shader warmup (idempotent).
     void prewarm_async() noexcept {
         if (initialized_atomic_.load(std::memory_order_acquire) ||

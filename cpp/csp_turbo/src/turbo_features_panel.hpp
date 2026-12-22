@@ -5,6 +5,7 @@
 #include "auto_tool_switch.hpp"
 #include "config_and_stats.hpp"
 #include "csp_theme.hpp"
+#include "gpu_health.hpp"
 #include "panel_space_pan.hpp"
 #include "running_file_history.hpp"
 #include "ui_turbo_engines.hpp"
@@ -311,6 +312,41 @@ public:
         out.checked = get_checkbox_value(static_cast<WidgetId>(widget_id));
         return out;
     }
+    // ---- GPU / CPU switch test hooks (non-virtual: 0 bytes of layout) ----
+    struct GpuSwitchTestInfo {
+        bool present = false, gpu_selected = false, cpu_selected = false, experimental_tag = false, hittable = false;
+        bool gpu_rows_visible = false;
+        std::wstring status;
+        RECT gpu{}, cpu{};
+        int  first_section_y = 0;
+    };
+    GpuSwitchTestInfo test_gpu_switch(int panel_w, const TurboConfig* live_cfg) {
+        GpuSwitchTestInfo out{};
+        live_cfg_ptr_ = live_cfg;
+        if (live_cfg) cfg_ = *live_cfg;
+        active_tab_ = 1;
+        layout_controls(panel_w);
+        bool g = false, c = false;
+        for (const auto& wg : widgets_) {
+            if (wg.id == kWBtnDrawGpu)  { g = true; out.gpu = wg.rc; out.gpu_selected = wg.accent; }
+            if (wg.id == kWBtnDrawCpu)  { c = true; out.cpu = wg.rc; out.cpu_selected = wg.accent; }
+            if (wg.id == kWLblDrawWith) out.experimental_tag = wg.caveat;
+            if (wg.id == kWLblGpuStatus) out.status = wg.text;
+            if (wg.id == kWChkExpGpuPlayback || wg.id == kWChkExpGpuTimeline || wg.id == kWChkExpGpuBicubic) out.gpu_rows_visible = true;
+            if (out.first_section_y == 0 && is_section_header(wg.id) && wg.kind == WKind::Button) out.first_section_y = wg.rc.top;
+        }
+        out.present = g && c;
+        if (out.present) {
+            const Widget* hg = hit_test((out.gpu.left + out.gpu.right) / 2, (out.gpu.top + out.gpu.bottom) / 2, panel_w, 2000);
+            out.hittable = hg && hg->id == kWBtnDrawGpu;
+            hg = hit_test((out.cpu.left + out.cpu.right) / 2, (out.cpu.top + out.cpu.bottom) / 2, panel_w, 2000);
+            out.hittable = out.hittable && hg && hg->id == kWBtnDrawCpu;
+        }
+        return out;
+    }
+    void test_set_gpu_rendering(bool gpu) { set_gpu_rendering(gpu); }
+    static constexpr uint32_t test_perf_sections_mask() noexcept { return section_mask_bit(kWSecPerfPaint) | section_mask_bit(kWSecPerfPlay); }
+
     // ---- Tab layout test hook (non-virtual: 0 bytes of layout) ----
     struct TabRectInfo {
         RECT r0{}, r1{}, r2{};
@@ -1815,6 +1851,12 @@ private:
         // v1.0.4 Experimental (General / Docks): double-tap collapse target (Full vs Semi-collapsed)
         // (control id appended strictly at end -- no TurboFeaturesPanel member added, zero ABI impact)
         kWDdHeaderDblTapTarget,
+        // v1.0.7 Experimental (Performance): GPU / CPU drawing switch
+        // (ids appended strictly at end -- no TurboFeaturesPanel member added, zero ABI impact)
+        kWLblDrawWith,
+        kWBtnDrawGpu,
+        kWBtnDrawCpu,
+        kWLblGpuStatus,
     };
 
     enum EditId : int {
@@ -1960,6 +2002,16 @@ private:
         bb_old_bmp_ = SelectObject(bb_dc_, bb_bmp_);
         bb_w_ = alloc_w;
         bb_h_ = alloc_h;
+    }
+
+    // The GPU / CPU switch. Picking GPU also clears an automatic switch to the CPU, so it is always a real retry.
+    void set_gpu_rendering(bool gpu) {
+        auto* e = live_ext_mut();
+        if (!e) return;
+        if (gpu == gpu_rendering_allowed(*e)) return;
+        if (gpu) GpuHealth::get().retry();
+        e->gpu_rendering = gpu ? 1 : 0;
+        commit_live(false);
     }
 
     void commit_live(bool rules_dirty = false) {
@@ -2737,6 +2789,33 @@ private:
         // ====================================================================
         else if (active_tab_ == 1) {
             int g0 = 0;
+            const bool gpu_on = gpu_rendering_allowed(live_ext());
+
+            // 0. GPU / CPU drawing switch: always visible, because it is what someone looks for when drawing breaks
+            {
+                const int sx = gx + 2, sw = gw - 4;
+                Widget lbl{ kWLblDrawWith, WKind::Label, { sx, y, sx + sw, y + 20 }, L"Draw the canvas with" };
+                lbl.caveat = true; // experimental
+                widgets_.push_back(std::move(lbl));
+                y += 23;
+                const int half = sw / 2;
+                add_btn(kWBtnDrawGpu, L"GPU", sx,        y, half,          gpu_on,  24);
+                add_btn(kWBtnDrawCpu, L"CPU", sx + half, y, sw - half,     !gpu_on, 24);
+                y += 29;
+                const wchar_t* why = (live_ext().gpu_rendering != 0) ? gpu_fault_user_text(GpuHealth::get().reason()) : L"";
+                if (why[0]) {
+                    const int ch = measure_sub_h(why, sw);
+                    Widget st{ kWLblGpuStatus, WKind::SubLabel, { sx, y, sx + sw, y + ch }, why };
+                    st.caveat = true;
+                    widgets_.push_back(std::move(st));
+                    y += ch + 8;
+                } else {
+                    add_help(gpu_on
+                                 ? L"GPU is faster. Switch to CPU if the canvas or Timeline flickers, goes blank or shows wrong colors."
+                                 : L"CPU draws everything. The GPU options are hidden and come back as you left them.",
+                             sx, y, sw, 0, 8);
+                }
+            }
 
             // 1. Canvas and viewport
             {
@@ -2765,11 +2844,11 @@ private:
                 const int on = (get_checkbox_value(kWChkCompCache) ? 1 : 0) +
                                (get_checkbox_value(kWChkFastBlendMerged) ? 1 : 0) +
                                (get_checkbox_value(kWChkExpBicubicAvx2) ? 1 : 0) +
-                               (get_checkbox_value(kWChkExpGpuBicubic) ? 1 : 0) +
+                               ((gpu_on && get_checkbox_value(kWChkExpGpuBicubic)) ? 1 : 0) +
                                (get_checkbox_value(kWChkExpBrushColorSuite) ? 1 : 0) +
                                (get_checkbox_value(kWChkFast3DMerged) ? 1 : 0) +
                                (get_checkbox_value(kWChkSlabPool) ? 1 : 0);
-                if (begin_section(kWSecPerfPaint, L"Painting and layers", false, kWNone, on, 7, g0)) {
+                if (begin_section(kWSecPerfPaint, L"Painting and layers", false, kWNone, on, gpu_on ? 7 : 6, g0)) {
                     add_chk_num(kWChkCompCache, L"Frame and tile cache", kEdtCompCacheMb, 54, L"MB", 24);
                     add_help(L"Keeps finished frames in memory so playback and scrubbing skip redrawing. Lower the limit if memory is tight.", ix, y, iw, 22, 6);
 
@@ -2779,8 +2858,10 @@ private:
                     add_chk(kWChkExpBicubicAvx2, L"Fast keyframe transforms", ix, y, iw, true /* experimental */); y += 20;
                     add_help(L"AVX2 bit-exact bicubic resampling for animated keyframes and layer transforms. Turn off if transformed edges look wrong.", ix, y, iw, 22, 6);
 
-                    add_chk(kWChkExpGpuBicubic, L"GPU keyframe transforms", ix, y, iw, true /* experimental */); y += 20;
-                    add_help(L"Caches layer tiles in VRAM and runs bit-exact D3D11 compute resampling for keyframed animation. Turn off if GPU memory is tight.", ix, y, iw, 22, 6);
+                    if (gpu_on) {
+                        add_chk(kWChkExpGpuBicubic, L"GPU keyframe transforms", ix, y, iw, true /* experimental */); y += 20;
+                        add_help(L"Caches layer tiles in VRAM and runs bit-exact D3D11 compute resampling for keyframed animation. Turn off if GPU memory is tight.", ix, y, iw, 22, 6);
+                    }
 
                     add_chk(kWChkExpBrushColorSuite, L"Fast brush strokes", ix, y, iw, true /* experimental */); y += 20;
                     add_help(L"Turn off if pen pressure, zoomed-out previews or color-managed previews look off.", ix, y, iw, 22, 6);
@@ -2798,15 +2879,16 @@ private:
 
             // 3. Animation playback
             {
-                const int on = (get_checkbox_value(kWChkExpGpuPlayback) ? 1 : 0) +
-                               (get_checkbox_value(kWChkExpGpuPlaybackPose3d) ? 1 : 0) +
-                               (get_checkbox_value(kWChkExpGpuPlaybackCanon3d) ? 1 : 0) +
+                const int on = ((gpu_on && get_checkbox_value(kWChkExpGpuPlayback)) ? 1 : 0) +
+                               ((gpu_on && get_checkbox_value(kWChkExpGpuPlaybackPose3d)) ? 1 : 0) +
+                               ((gpu_on && get_checkbox_value(kWChkExpGpuPlaybackCanon3d)) ? 1 : 0) +
                                (get_checkbox_value(kWChkPlayTimer) ? 1 : 0) +
                                (get_checkbox_value(kWChkPlayVsync) ? 1 : 0) +
                                (get_checkbox_value(kWChkExpTimelineUiSuite) ? 1 : 0) +
-                               (get_checkbox_value(kWChkExpGpuTimeline) ? 1 : 0) +
+                               ((gpu_on && get_checkbox_value(kWChkExpGpuTimeline)) ? 1 : 0) +
                                (get_checkbox_value(kWChkExpFpsRenderDetails) ? 1 : 0);
-                if (begin_section(kWSecPerfPlay, L"Animation playback", false, kWNone, on, 8, g0)) {
+                if (begin_section(kWSecPerfPlay, L"Animation playback", false, kWNone, on, gpu_on ? 8 : 4, g0)) {
+                    if (gpu_on) {
                     add_chk(kWChkExpGpuPlayback, L"GPU playback renderer", ix, y, iw, true /* experimental */); y += 20;
                     add_help(L"Composites animation frames on your GPU for instant playback without CPU pre-rendering. Turn off if a layer blends wrong or GPU memory is tight.", ix, y, iw, 22, 6);
 
@@ -2818,6 +2900,7 @@ private:
 
                     add_chk(kWChkExpGpuTimeline, L"GPU Timeline", ix, y, iw, true /* experimental */); y += 20;
                     add_help(L"Draws the Timeline on your GPU while you scrub, play, pan, zoom, or drag loop points. Turn off if the Timeline flickers or looks stale.", ix, y, iw, 22, 6);
+                    } // gpu_on
 
                     add_chk_num(kWChkPlayTimer, L"Precise playback timer", kEdtPlayTimerMs, 46, L"ms", 22);
                     add_help(L"Steadier frame pacing. 1 ms works best.", ix, y, iw, 22, 6);
@@ -4367,6 +4450,15 @@ private:
                     const bool small_lbl = (wg.id == kWPinHintLabel);
                     SelectObject(mdc, small_lbl ? sub_font_ : ui_font_);
                     SetTextColor(mdc, wg.muted ? s_theme_.muted : s_theme_.text);
+                    if (wg.caveat) {
+                        SIZE ts{};
+                        GetTextExtentPoint32W(mdc, wg.text.c_str(), static_cast<int>(wg.text.size()), &ts);
+                        if (r.left + ts.cx + 7 + exp_tag_w <= r.right) {
+                            draw_exp_tag(mdc, r.left + ts.cx + 7, (r.top + r.bottom) / 2, r.right);
+                            SelectObject(mdc, ui_font_);
+                            SetTextColor(mdc, wg.muted ? s_theme_.muted : s_theme_.text);
+                        }
+                    }
                     DrawTextW(mdc, wg.text.c_str(), -1, const_cast<RECT*>(&r),
                               (wg.right_align ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                     if (small_lbl) SelectObject(mdc, ui_font_);
@@ -5339,6 +5431,11 @@ private:
                             break;
                         case kWBtnRefreshCanvasNow:
                             if (s_on_refresh_canvas_) s_on_refresh_canvas_();
+                            break;
+                        case kWBtnDrawGpu:
+                        case kWBtnDrawCpu:
+                            self->set_gpu_rendering(wg->id == kWBtnDrawGpu);
+                            relayout_live(); // `wg` dangles after this
                             break;
                         case kWBtnTurboToggleHotkey: {
                             const int cur = s_hotkey_capture_target_.load(std::memory_order_acquire);

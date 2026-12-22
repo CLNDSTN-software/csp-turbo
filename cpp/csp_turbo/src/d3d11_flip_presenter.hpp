@@ -17,6 +17,7 @@
 
 #include "anim_preview_turbo.hpp"
 #include "composition_host.hpp"
+#include "gpu_health.hpp"
 #include "canvas_mt_turbo.hpp"
 #include "csp_symbol_table.hpp"
 #include "topdown_frame_tracer.hpp"
@@ -1742,6 +1743,19 @@ public:
 
     // Creates ONLY the D3D11 hardware device, context, and viewport shaders (NO DComp, NO swapchain, NO HWND).
     // Safe to call at idle or on first playback frame with 0.000 ms brush latency impact!
+    // The user picked GPU again after an automatic or manual switch to the CPU (UI thread).
+    void allow_device_retry() noexcept {
+        permanently_disabled_.store(false, std::memory_order_relaxed);
+        create_retry_at_ms_ = 0ULL;
+        composition_host().allow_retry();
+    }
+
+    // Microsoft's software renderer (no graphics driver, some remote sessions and VMs) answers as a "hardware"
+    // device. Drawing on it is slower than the CPU engines and eats their cores, so it counts as "no GPU".
+    static bool is_software_adapter(uint32_t vendor_id, uint32_t device_id, uint32_t desc1_flags) noexcept {
+        return (desc1_flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u || (vendor_id == 0x1414u && device_id == 0x008Cu);
+    }
+
     bool ensure_device() noexcept {
         if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
         if (dev_ && ctx_) {
@@ -1753,6 +1767,9 @@ public:
                 return true;
             }
         }
+        // A failed creation costs tens of milliseconds and this runs from WM_PAINT: never retry it frame by frame.
+        const uint64_t create_now_ms = GetTickCount64();
+        if (create_retry_at_ms_ != 0ULL && create_now_ms < create_retry_at_ms_) return false;
         if (!h_d3d11_) h_d3d11_ = LoadLibraryW(L"d3d11.dll");
         if (!h_d3d11_) {
             last_fail_step_.store(1u, std::memory_order_relaxed);
@@ -1777,8 +1794,12 @@ public:
             last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
             if (ctx_) { ctx_->Release(); ctx_ = nullptr; }
             if (dev_) { dev_->Release(); dev_ = nullptr; }
+            create_retry_at_ms_ = create_now_ms + kDeviceCreateRetryMs;
+            GpuHealth::get().note(GpuFault::DeviceCreate, create_now_ms);
             return false;
         }
+        create_retry_at_ms_ = 0ULL;
+        bool software = false;
         dedicated_vram_bytes_ = 0ULL;
         IDXGIDevice* dxgi_dev = nullptr;
         if (SUCCEEDED(dev_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev))) && dxgi_dev) {
@@ -1792,10 +1813,26 @@ public:
                 DXGI_ADAPTER_DESC ad{};
                 if (SUCCEEDED(adapter->GetDesc(&ad))) {
                     dedicated_vram_bytes_ = static_cast<uint64_t>(ad.DedicatedVideoMemory);
+                    software = is_software_adapter(ad.VendorId, ad.DeviceId, 0u);
+                }
+                IDXGIAdapter1* adapter1 = nullptr;
+                if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adapter1))) && adapter1) {
+                    DXGI_ADAPTER_DESC1 ad1{};
+                    if (SUCCEEDED(adapter1->GetDesc1(&ad1))) software = is_software_adapter(ad1.VendorId, ad1.DeviceId, ad1.Flags);
+                    adapter1->Release();
                 }
                 adapter->Release();
             }
             dxgi_dev->Release();
+        }
+        if (software) {
+            last_fail_step_.store(15u, std::memory_order_relaxed);
+            if (ctx_) { ctx_->Release(); ctx_ = nullptr; }
+            if (dev_) { dev_->Release(); dev_ = nullptr; }
+            dedicated_vram_bytes_ = 0ULL;
+            permanently_disabled_.store(true, std::memory_order_relaxed);
+            GpuHealth::get().note(GpuFault::SoftwareAdapter, create_now_ms);
+            return false;
         }
         device_gen_.fetch_add(1ULL, std::memory_order_acq_rel);
         init_gpu_vp_shaders();
@@ -2328,6 +2365,7 @@ public:
         if (!lost && dev_ && FAILED(dev_->GetDeviceRemovedReason())) lost = true;
         if (!lost) return false;
         device_losts_.fetch_add(1, std::memory_order_relaxed);
+        GpuHealth::get().note(GpuFault::DeviceLost, GetTickCount64());
         composition_host().on_device_lost();
         shutdown(true);
         return true;
@@ -5144,6 +5182,8 @@ private:
     std::atomic<AttachOwner> attach_owner_{AttachOwner::None};
     std::atomic<uint64_t>    device_gen_{0ULL};
     std::atomic<bool>        permanently_disabled_{false};
+    static constexpr uint64_t kDeviceCreateRetryMs = 5000ULL;
+    uint64_t                 create_retry_at_ms_ = 0ULL; // UI thread
     std::atomic<uint64_t> presents_{0};
     std::atomic<uint64_t> full_syncs_{0};
     std::atomic<uint64_t> aborts_{0};
