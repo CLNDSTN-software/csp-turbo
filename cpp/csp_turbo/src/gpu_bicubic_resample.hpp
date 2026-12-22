@@ -551,7 +551,19 @@ struct GpuTileEpochTable {
     static constexpr size_t kBuckets = 65536u;
     static constexpr size_t kMask    = kBuckets - 1u;
 
+    struct SeqEntry {
+        std::atomic<uintptr_t> tag{0};
+        std::atomic<uint64_t>  seq{0};
+    };
+    static constexpr size_t kSeqSets = 16384u;
+    static constexpr size_t kSeqMask = kSeqSets - 1u;
+    static constexpr size_t kSeqWays = 4u;
+
     std::atomic<uint64_t> buckets[kBuckets]{};
+    SeqEntry              seq_table[kSeqSets][kSeqWays]{};
+    std::atomic<uint64_t> set_evict_seq[kSeqSets]{};
+    std::atomic<uint64_t> global_write_seq{0};
+    std::atomic<uint64_t> seq_evictions{0};
     std::atomic<bool>     active{false};
     std::atomic<int32_t>  extra_users{0};
 
@@ -569,14 +581,76 @@ struct GpuTileEpochTable {
         return static_cast<size_t>(x) & kMask;
     }
 
-    __forceinline void bump(const void* te) noexcept {
+    __forceinline void bump(const void* te, bool record_write_seq = true) noexcept {
         if ((!active.load(std::memory_order_relaxed) && extra_users.load(std::memory_order_relaxed) <= 0) || !te) return;
-        buckets[hash_ptr(te)].fetch_add(1u, std::memory_order_release);
+        const size_t idx = hash_ptr(te);
+        buckets[idx].fetch_add(1u, std::memory_order_release);
+        if (!record_write_seq) return;
+        const uintptr_t ptr = reinterpret_cast<uintptr_t>(te);
+        const size_t set = idx & kSeqMask;
+        const uint64_t seq = global_write_seq.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+        size_t victim = 0u;
+        uint64_t min_seq = UINT64_MAX;
+        for (size_t w = 0u; w < kSeqWays; ++w) {
+            const uintptr_t t = seq_table[set][w].tag.load(std::memory_order_relaxed);
+            if (t == ptr) {
+                seq_table[set][w].seq.store(seq, std::memory_order_release);
+                return;
+            }
+            if (t == 0u) {
+                victim = w;
+                min_seq = 0ULL;
+            } else if (min_seq != 0ULL) {
+                const uint64_t s = seq_table[set][w].seq.load(std::memory_order_relaxed);
+                if (s < min_seq) {
+                    min_seq = s;
+                    victim = w;
+                }
+            }
+        }
+        if (min_seq != 0ULL) {
+            uint64_t prev_ev = set_evict_seq[set].load(std::memory_order_relaxed);
+            while (min_seq > prev_ev &&
+                   !set_evict_seq[set].compare_exchange_weak(prev_ev, min_seq, std::memory_order_release, std::memory_order_relaxed)) {}
+        }
+        seq_table[set][victim].seq.store(0ULL, std::memory_order_relaxed);
+        seq_table[set][victim].tag.store(ptr, std::memory_order_release);
+        seq_table[set][victim].seq.store(seq, std::memory_order_release);
+        if (min_seq != 0ULL) {
+            seq_evictions.fetch_add(1ULL, std::memory_order_relaxed);
+        }
     }
 
     __forceinline uint64_t read(const void* te) const noexcept {
         if (!te) return 0u;
         return buckets[hash_ptr(te)].load(std::memory_order_acquire);
+    }
+
+    __forceinline uint64_t read_write_seq(const void* te) const noexcept {
+        if (!te) return 0ULL;
+        const uintptr_t ptr = reinterpret_cast<uintptr_t>(te);
+        const size_t set = hash_ptr(te) & kSeqMask;
+        for (size_t w = 0u; w < kSeqWays; ++w) {
+            const uintptr_t t0 = seq_table[set][w].tag.load(std::memory_order_acquire);
+            if (t0 != ptr) continue;
+            const uint64_t s = seq_table[set][w].seq.load(std::memory_order_acquire);
+            const uintptr_t t1 = seq_table[set][w].tag.load(std::memory_order_acquire);
+            if (t1 == ptr && s != 0ULL) return s;
+        }
+        return 0ULL;
+    }
+
+    __forceinline uint64_t read_write_seq_or_evict(const void* te, bool& out_from_evict) const noexcept {
+        out_from_evict = false;
+        const uint64_t exact = read_write_seq(te);
+        if (exact != 0ULL || !te) return exact;
+        const size_t set = hash_ptr(te) & kSeqMask;
+        const uint64_t ev = set_evict_seq[set].load(std::memory_order_acquire);
+        if (ev != 0ULL) {
+            out_from_evict = true;
+            return ev;
+        }
+        return 0ULL;
     }
 };
 
@@ -671,8 +745,14 @@ public:
     }
 
     // Called from detour_tile_unlock_write BEFORE releasing CSP's per-tile lock!
-    __forceinline void on_tile_unlock_write(const void* te) noexcept {
-        epoch_table.bump(te);
+    __forceinline void on_tile_unlock_write(const void* te, bool record_write_seq = true) noexcept {
+        epoch_table.bump(te, record_write_seq);
+    }
+    uint64_t seq_evictions() const noexcept {
+        return epoch_table.seq_evictions.load(std::memory_order_relaxed);
+    }
+    uint64_t ring_hits_count() const noexcept {
+        return ring_hits.load(std::memory_order_relaxed);
     }
 
     void configure(int32_t adapter_idx, int32_t vram_budget_mb) noexcept {

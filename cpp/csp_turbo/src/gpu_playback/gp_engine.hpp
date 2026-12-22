@@ -1012,6 +1012,7 @@ public:
         //    (Genuinely empty/erased non-lazy tiles already returned early in step 1 via peek_color_identity == false.)
         TilePageFacts stale{};
         if (try_hit_color_lod_stale(*sd, want_lod, tile, stale)) {
+            stale_tile_fallbacks_pass_.fetch_add(1, std::memory_order_relaxed);
             stale.missing_want = true;
             stale.is_opaque    = false;
             return stale;
@@ -1021,6 +1022,7 @@ public:
             const TileXY ct{ static_cast<int16_t>(tile.x >> s), static_cast<int16_t>(tile.y >> s) };
             TilePageFacts anc{};
             if (try_hit_color_lod_stale(*sd, clod, ct, anc)) {
+                stale_tile_fallbacks_pass_.fetch_add(1, std::memory_order_relaxed);
                 anc.shift        = s;
                 anc.missing_want = true;
                 anc.is_opaque    = false;
@@ -1513,6 +1515,17 @@ public:
         s.canon_spaces_live   = canon_spaces_live();
         s.canon_cap_slots     = canon_cap_slots();
         return s;
+    }
+
+    void reset_compile_stale_fallbacks() noexcept {
+        stale_tile_fallbacks_pass_.store(0ULL, std::memory_order_relaxed);
+    }
+    void commit_compile_stale_fallbacks() noexcept {
+        const uint64_t n = stale_tile_fallbacks_pass_.exchange(0ULL, std::memory_order_relaxed);
+        if (n > 0ULL) stale_tile_fallbacks_.fetch_add(n, std::memory_order_relaxed);
+    }
+    uint64_t stale_tile_fallbacks() const noexcept {
+        return stale_tile_fallbacks_.load(std::memory_order_relaxed);
     }
 
     bool debug_lookup_color_key(PageRef ref, PageKey& out) const noexcept {
@@ -2186,6 +2199,8 @@ private:
     std::vector<ContentKey> frame_keys_;
 
     PoolStats               stats_{};
+    mutable std::atomic<uint64_t> stale_tile_fallbacks_{0};
+    mutable std::atomic<uint64_t> stale_tile_fallbacks_pass_{0};
 };
 
 // ============================================================================
@@ -2200,6 +2215,7 @@ struct FrameRenderStats {
     uint32_t tiles_skipped    = 0u;
     uint32_t tiles_uploaded   = 0u;
     uint32_t tiles_deferred   = 0u;
+    uint32_t read_failures    = 0u;
     uint32_t resample_jobs    = 0u;
     uint32_t total_ops        = 0u;
     uint32_t prefix_memo_hits = 0u;
@@ -2392,6 +2408,7 @@ public:
         return false;
     }
     PoolStats pool_stats() const noexcept { return pool_.stats(); }
+    uint64_t stale_tile_fallbacks() const noexcept { return pool_.stale_tile_fallbacks(); }
     std::vector<MaterializeReq> last_stale_;   // Section 5.3: Stale notes of the last frame (all strips)
     uint32_t                    last_wants_ = 0u;
     PagePool& debug_pool() noexcept { return pool_; }
@@ -2504,6 +2521,7 @@ public:
         bool                    resamples_prepped = false;
         bool                    staged_had_more   = false;
         bool                    has_stale         = false; // I-UI-ORDER: a Stale CspLazy tile -> never preplan_match
+        size_t                  staged_src_n      = 0u;
         uint32_t                n_strips          = 1u;
         ViewWindow              full_win{};
         ViewWindow              sub_win{};
@@ -2512,6 +2530,7 @@ public:
         uint32_t                plan_us           = 0u;
         uint32_t                stage_us          = 0u;
         std::vector<StagedTile> staged;
+        std::vector<StreamWant> failed_wants;
         std::vector<uint32_t>   color_buf;
         std::vector<uint8_t>    mask_buf;
 
@@ -2522,15 +2541,18 @@ public:
             resamples_prepped = false;
             staged_had_more   = false;
             has_stale         = false;
+            staged_src_n      = 0u;
             n_strips          = 1u;
             f_before          = 0ULL;
             plan_us           = 0u;
             stage_us          = 0u;
             staged.clear();
+            failed_wants.clear();
         }
         void release_buffers() noexcept {
             reset_job();
             staged.shrink_to_fit();
+            failed_wants.shrink_to_fit();
             color_buf.clear(); color_buf.shrink_to_fit();
             mask_buf.clear();  mask_buf.shrink_to_fit();
         }
@@ -2608,6 +2630,7 @@ public:
         };
 
         const int64_t tp0 = now_qpc();
+        pool_.reset_compile_stale_fallbacks();
         compile_frame_parallel(scene, surfaces, pre.sub_win, pool_, history_, pre.opt, plan_, parallel_for_fn, &compile_scratch_);
         pre.plan_us = to_us(now_qpc() - tp0);
         if (plan_.has_stale) pre.has_stale = true; // the UI thread must materialize() before display
@@ -2616,8 +2639,10 @@ public:
             const int64_t ts0 = now_qpc();
             static constexpr size_t kMaxPreStage = 64u;
             const size_t n = std::min<size_t>(kMaxPreStage, plan_.wants.size());
+            pre.staged_src_n = n;
             pre.staged_had_more = (plan_.wants.size() > n);
             pre.staged.clear();
+            pre.failed_wants.clear();
             uint32_t c_cnt = 0u, m_cnt = 0u;
             std::vector<uint8_t> ok_flags;
             try {
@@ -2657,12 +2682,14 @@ public:
                     ok_flags[i] = src.read_color_tile(*sd, st.want.lod, st.want.tile, dst, 256u, st.cmeta) ? 1u : 0u;
                 }
             });
-            // Compact only succeeded staged tiles
+            // Compact only succeeded staged tiles; preserve failed wants so UI path retries & counts them.
             size_t out_n = 0u;
             for (size_t i = 0u; i < n; ++i) {
                 if (ok_flags[i]) {
                     if (out_n != i) pre.staged[out_n] = pre.staged[i];
                     ++out_n;
+                } else {
+                    try { pre.failed_wants.push_back(pre.staged[i].want); } catch (...) {}
                 }
             }
             pre.staged.resize(out_n);
@@ -2719,6 +2746,7 @@ public:
 
         uint32_t uploaded_cnt = 0u;
         uint32_t deferred_cnt = 0u;
+        uint32_t read_fail_cnt = 0u;
         uint32_t tot_disp = 0u, tot_skip = 0u, tot_resamp = 0u, tot_ops = 0u;
         uint32_t tot_pre_hits = 0u, tot_fld_hits = 0u, tot_occ = 0u;
         bool all_exact = true;
@@ -2765,6 +2793,7 @@ public:
                 any_missing_content = true;
             }
             note_frame_notes(plan_);
+            pool_.commit_compile_stale_fallbacks();
             out_ok = true;
         };
 
@@ -2779,23 +2808,26 @@ public:
 
         auto run_sub_window = [&](auto&& self_fn, const ViewWindow& sw, bool do_stream, uint32_t budget_ms) -> bool {
             const int64_t tp0 = now_qpc();
+            pool_.reset_compile_stale_fallbacks();
             compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
             plan_acc_qpc += (now_qpc() - tp0);
 
             bool pool_exhausted = false;
             if (do_stream && !plan_.wants.empty()) {
                 const int64_t tu0 = now_qpc();
-                uint32_t up_now = 0u, def_now = 0u;
+                uint32_t up_now = 0u, def_now = 0u, rf_now = 0u;
                 stream_wants_parallel(
                     plan_.wants, surfaces, src, budget_ms,
-                    parallel_for_fn, up_now, def_now, &pool_exhausted
+                    parallel_for_fn, up_now, def_now, &pool_exhausted, &rf_now
                 );
                 uploaded_cnt += up_now;
                 deferred_cnt += def_now;
+                read_fail_cnt += rf_now;
                 upload_acc_qpc += (now_qpc() - tu0);
                 if (up_now > 0u && !pool_exhausted) {
                     pool_.rollback_pending_memos();
                     const int64_t tp1 = now_qpc();
+                    pool_.reset_compile_stale_fallbacks();
                     compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                     plan_acc_qpc += (now_qpc() - tp1);
                 }
@@ -2840,6 +2872,7 @@ public:
                 // Recompile after rollback_pending_memos so any tiles uploaded in up_now are bound
                 // and fresh valid memo slots are reserved before executing the 1x1 base tile.
                 const int64_t tp_re = now_qpc();
+                pool_.reset_compile_stale_fallbacks();
                 compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                 plan_acc_qpc += (now_qpc() - tp_re);
                 if (!plan_.memo_exhausted) {
@@ -2854,7 +2887,7 @@ public:
         // 1. Finish preplanned strip 0 (or full viewport when n_strips == 1)
         bool use_prepped_resamples = pre.resamples_prepped;
         bool strip0_pool_exhausted = false;
-        if (!pre.staged.empty() || pre.staged_had_more) {
+        if (!pre.staged.empty() || !pre.failed_wants.empty() || pre.staged_had_more) {
             const int64_t tu0 = now_qpc();
             uint32_t up_now = 0u;
             for (const auto& st : pre.staged) {
@@ -2869,13 +2902,23 @@ public:
                 if (ok) ++up_now;
                 else { ++deferred_cnt; strip0_pool_exhausted = true; }
             }
-            if (pre.staged_had_more && plan_.wants.size() > pre.staged.size() && !strip0_pool_exhausted) {
+            const bool has_tail_wants = pre.staged_had_more && plan_.wants.size() > pre.staged_src_n;
+            if ((!pre.failed_wants.empty() || has_tail_wants) && !strip0_pool_exhausted) {
                 try {
-                    std::vector<StreamWant> rem_wants(plan_.wants.begin() + static_cast<ptrdiff_t>(pre.staged.size()), plan_.wants.end());
-                    uint32_t rem_up = 0u, rem_def = 0u;
-                    stream_wants_parallel(rem_wants, surfaces, src, remaining_upload_ms(), parallel_for_fn, rem_up, rem_def, &strip0_pool_exhausted);
+                    std::vector<StreamWant> rem_wants;
+                    const size_t tail_n = has_tail_wants ? (plan_.wants.size() - pre.staged_src_n) : 0u;
+                    rem_wants.reserve(pre.failed_wants.size() + tail_n);
+                    rem_wants.insert(rem_wants.end(), pre.failed_wants.begin(), pre.failed_wants.end());
+                    if (has_tail_wants) {
+                        rem_wants.insert(rem_wants.end(),
+                                         plan_.wants.begin() + static_cast<ptrdiff_t>(pre.staged_src_n),
+                                         plan_.wants.end());
+                    }
+                    uint32_t rem_up = 0u, rem_def = 0u, rem_rf = 0u;
+                    stream_wants_parallel(rem_wants, surfaces, src, remaining_upload_ms(), parallel_for_fn, rem_up, rem_def, &strip0_pool_exhausted, &rem_rf);
                     up_now += rem_up;
                     deferred_cnt += rem_def;
+                    read_fail_cnt += rem_rf;
                 } catch (...) {
                     strip0_pool_exhausted = true;
                 }
@@ -2885,6 +2928,7 @@ public:
             if (up_now > 0u && !strip0_pool_exhausted) {
                 pool_.rollback_pending_memos();
                 const int64_t tp1 = now_qpc();
+                pool_.reset_compile_stale_fallbacks();
                 compile_frame_parallel(scene, surfaces, pre.sub_win, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                 plan_acc_qpc += (now_qpc() - tp1);
                 use_prepped_resamples = false;
@@ -2928,6 +2972,7 @@ public:
                 }
             } else if (strip0_pool_exhausted && !plan_.memo_exhausted) {
                 const int64_t tp_re = now_qpc();
+                pool_.reset_compile_stale_fallbacks();
                 compile_frame_parallel(scene, surfaces, pre.sub_win, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                 plan_acc_qpc += (now_qpc() - tp_re);
                 if (!plan_.memo_exhausted) {
@@ -2982,6 +3027,7 @@ public:
         res.org_y                = fw_.org_px_y();
         res.window               = fw_;
         res.lod                  = win.lod;
+        if (read_fail_cnt > 0u) all_exact = false;
         res.exact                = all_exact && !any_stale;
         res.has_stale            = any_stale;
         res.has_missing_content  = any_missing_content || (deferred_cnt > 0u);
@@ -2992,6 +3038,7 @@ public:
         res.stats.tiles_skipped    = tot_skip;
         res.stats.tiles_uploaded   = uploaded_cnt;
         res.stats.tiles_deferred   = deferred_cnt;
+        res.stats.read_failures    = read_fail_cnt;
         res.stats.resample_jobs    = tot_resamp;
         res.stats.total_ops        = tot_ops;
         res.stats.prefix_memo_hits = tot_pre_hits;
@@ -3055,6 +3102,7 @@ public:
 
         uint32_t uploaded_cnt = 0u;
         uint32_t deferred_cnt = 0u;
+        uint32_t read_fail_cnt = 0u;
         uint32_t tot_disp = 0u, tot_skip = 0u, tot_resamp = 0u, tot_ops = 0u;
         uint32_t tot_pre_hits = 0u, tot_fld_hits = 0u, tot_occ = 0u;
         bool all_exact = true;
@@ -3098,6 +3146,7 @@ public:
                 any_missing_content = true;
             }
             note_frame_notes(plan_);
+            pool_.commit_compile_stale_fallbacks();
             out_ok = true;
         };
 
@@ -3114,23 +3163,26 @@ public:
         // and bisects Y (half-viewport -> quarter -> row -> tile) if memo OR color pool saturates!
         auto run_sub_window = [&](auto&& self_fn, const ViewWindow& sw, bool do_stream, uint32_t budget_ms) -> bool {
             const int64_t tp0 = now_qpc();
+            pool_.reset_compile_stale_fallbacks();
             compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
             plan_acc_qpc += (now_qpc() - tp0);
 
             bool pool_exhausted = false;
             if (do_stream && !plan_.wants.empty()) {
                 const int64_t tu0 = now_qpc();
-                uint32_t up_now = 0u, def_now = 0u;
+                uint32_t up_now = 0u, def_now = 0u, rf_now = 0u;
                 stream_wants_parallel(
                     plan_.wants, surfaces, src, budget_ms,
-                    parallel_for_fn, up_now, def_now, &pool_exhausted
+                    parallel_for_fn, up_now, def_now, &pool_exhausted, &rf_now
                 );
                 uploaded_cnt += up_now;
                 deferred_cnt += def_now;
+                read_fail_cnt += rf_now;
                 upload_acc_qpc += (now_qpc() - tu0);
                 if (up_now > 0u && !pool_exhausted) {
                     pool_.rollback_pending_memos();
                     const int64_t tp1 = now_qpc();
+                    pool_.reset_compile_stale_fallbacks();
                     compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                     plan_acc_qpc += (now_qpc() - tp1);
                 }
@@ -3174,6 +3226,7 @@ public:
             }
             if (pool_exhausted && !plan_.memo_exhausted) {
                 const int64_t tp_re = now_qpc();
+                pool_.reset_compile_stale_fallbacks();
                 compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                 plan_acc_qpc += (now_qpc() - tp_re);
                 if (!plan_.memo_exhausted) {
@@ -3233,6 +3286,7 @@ public:
         res.org_y                = fw_.org_px_y();
         res.window               = fw_;
         res.lod                  = win.lod;
+        if (read_fail_cnt > 0u) all_exact = false;
         res.exact                = all_exact && !any_stale;
         res.has_stale            = any_stale;
         res.has_missing_content  = any_missing_content || (deferred_cnt > 0u);
@@ -3243,6 +3297,7 @@ public:
         res.stats.tiles_skipped    = tot_skip;
         res.stats.tiles_uploaded   = uploaded_cnt;
         res.stats.tiles_deferred   = deferred_cnt;
+        res.stats.read_failures    = read_fail_cnt;
         res.stats.resample_jobs    = tot_resamp;
         res.stats.total_ops        = tot_ops;
         res.stats.prefix_memo_hits = tot_pre_hits;
@@ -3901,11 +3956,13 @@ private:
         ParallelForFn&&                parallel_for_fn,
         uint32_t&                      out_uploaded,
         uint32_t&                      out_deferred,
-        bool*                          out_pool_exhausted = nullptr
+        bool*                          out_pool_exhausted = nullptr,
+        uint32_t*                      out_read_failures = nullptr
     ) noexcept {
         out_uploaded = 0u;
         out_deferred = 0u;
         if (out_pool_exhausted) *out_pool_exhausted = false;
+        if (out_read_failures) *out_read_failures = 0u;
         // High-resolution QPC timer (never 15.625ms GetTickCount64 ticks that falsely abort a strip after 1 batch!).
         static const int64_t s_qpc_freq = []() noexcept {
             LARGE_INTEGER f{}; QueryPerformanceFrequency(&f);
@@ -3987,7 +4044,11 @@ private:
             bool exhausted = false;
             for (size_t bi = 0u; bi < n; ++bi) {
                 const BatchResLite& r = bres_[bi];
-                if (!r.ok) continue;
+                if (!r.ok) {
+                    ++out_deferred;
+                    if (out_read_failures) ++(*out_read_failures);
+                    continue;
+                }
                 const StreamWant& w = wants[pos + bi];
                 const SurfaceDesc* sd = surfaces.get(w.sid);
                 if (!sd) continue;
