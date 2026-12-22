@@ -22617,7 +22617,7 @@ static int run_gpu_bicubic_resample_tests() {
         std::printf("  [FAIL] reset_caches left active_pool_used=%u\n", gpu.active_pool_used.load());
         ++fails;
     } else {
-        std::printf("  [PASS] reset_caches() cleanly released VRAM slots & ring\n");
+        std::printf("  [PASS] reset_caches() cleanly released VRAM slots & ring (device self-test took %u us)\n", gpu.self_test_us.load());
     }
     gpu.shutdown(false);
     return fails;
@@ -31675,8 +31675,7 @@ static Rendered build_frame(const tlg::LiveSample& ls, bool with_loop, int32_t i
 }
 
 // CPU reference of CSP's paint order (Gate G-TL / audit P0-1): ruler (opaque) -> playhead band + line -> Body
-// (mode-2 dA == 255 blend) -> Temp Loop (opaque, HDC overlay). Pixels outside the claims are holes (0,0,0,0)
-// unless a Temp Loop primitive covers them.
+// (mode-2 dA == 255 blend) -> Temp Loop (opaque, HDC overlay). Pixels outside the claims are holes (0,0,0,0).
 static void cpu_reference(const Rendered& r, std::vector<uint8_t>& out) {
     const tlg::FrameDesc& f = r.f;
     out.assign(static_cast<size_t>(f.w) * f.h * 4u, 0u);
@@ -31711,7 +31710,7 @@ static void cpu_reference(const Rendered& r, std::vector<uint8_t>& out) {
             o[0] = static_cast<uint8_t>(c[0]); o[1] = static_cast<uint8_t>(c[1]); o[2] = static_cast<uint8_t>(c[2]); o[3] = 255u;
         }
         const RECT lim = tlg::rc_intersect(f.loop.clip, RECT{ 0, 0, f.w, f.h });
-        for (uint8_t i = 0; i < f.loop.n; ++i) {
+        for (uint8_t i = 0; claimed && i < f.loop.n; ++i) {
             if (in_rect(tlg::rc_intersect(f.loop.p[i].rc, lim), x, y)) {
                 const COLORREF col = f.loop.p[i].col;
                 o[0] = GetBValue(col); o[1] = GetGValue(col); o[2] = GetRValue(col); o[3] = 255u;
@@ -32013,14 +32012,14 @@ static int run_e83_pr2_timeline_gpu_tests() {
         one_change("dirty bit 0x01 (Ruler clear)", [](tlg::LiveSample&) {}, 0x01u, 1u);
         one_change("dirty bit 0x05 (Ruler + Body edit)", [](tlg::LiveSample&) {}, 0x05u, 2u);
         one_change("dirty bit 0x0E outside gesture (layer select)", [](tlg::LiveSample&) {}, 0x0Eu, 1u);
-        // Active-cel / layer-visibility sync (0x04 / 0x06 / 0x0E without bit 0x01) during an active scrub gesture
+        // SetFrame's active-cel switch (0x04 / 0x06 / 0x0E without bit 0x01), as TimelineGpu::notify() reports it
         // (even when CSP drops [clip+0x3A8] to nullptr) must NOT invalidate the retained GPU Body or Ruler RT.
         for (uint32_t cm : { 0x04u, 0x06u, tlg::kDirtyActiveCelSync }) {
             tlg::LeaseState s2 = st;
             tlg::LiveSample l2 = ls;
             l2.body.cache = nullptr; l2.body.cw = 0; l2.body.ch = 0;
             now += 8;
-            tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.dirty_mask = cm; n.gesture_now = true;
+            tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.dirty_mask = tlg::strip_cel_switch(cm, true); n.cel_switch = true; n.gesture_now = true;
             tlg::lease_step(s2, cfg, n);
             uint32_t h0 = 0, sk0 = 0;
             for (View v : { View::Ruler, View::Clip }) {
@@ -32447,7 +32446,7 @@ static FrameResult pan_frame(tlg::LeaseState& st, const tlg::LeaseConfig& cfg, t
                              bool scroll = true) {
     FrameResult r{};
     if (scroll) { tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.scroll = true; tlg::lease_step(st, cfg, n); }
-    ls.body.cache = nullptr; ls.body.cw = ls.body.ch = 0;
+    if (scroll) { ls.body.cache = nullptr; ls.body.cw = ls.body.ch = 0; }   // ScrollImpl / SetFrameWidth empty the slot
     for (View v : { View::Ruler, View::Clip }) {
         tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = v; d.sample = &ls; d.now_ms = now;
         const tlg::LeaseAction a = tlg::lease_step(st, cfg, d);
@@ -32459,6 +32458,9 @@ static FrameResult pan_frame(tlg::LeaseState& st, const tlg::LeaseConfig& cfg, t
             r.zoom += (a.why == tlg::HarvestWhy::Zoom) ? 1u : 0u;
             r.last_plan = a.plan;
             harvest_sim(st, cfg, ls, v, a);
+            if (v == View::Clip && !a.plan.any()) {   // a viewport-only harvest leaves CSP's own cache in the slot
+                ls.body.cache = st.body_key.cache; ls.body.cw = st.body_key.cw; ls.body.ch = st.body_key.ch;
+            }
         }
     }
     return r;
@@ -39774,6 +39776,7 @@ static int run_light_table_select_layer_tests() {
 #include "e82_gpu_cpu_opt_tests.hpp" // E82 CPU-bottleneck / VRAM pass (V1-V7, --gpu-cpu-opt)
 #include "cel_flip_flicker_tests.hpp" // Cel-flip PlaybackLease / settle / preplan regression (F1-F6, --cel-flip-flicker)
 #include "crash_hardening_tests.hpp" // CrashShield, FatalCrashLatch, .ctem + child crash suite (T1-T8, C1-C6)
+#include "gpu_reliability_b_tests.hpp" // Timeline lease, keyframe-transform and video-memory reliability (B1-B10, --gpu-rel-b)
 
 int main(int argc, char** argv) {
     {
@@ -39908,6 +39911,13 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return fbl == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--gpu-rel-b") == 0) { // GPU reliability part B suite alone (WARP only)
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int frb = report_suite_fails("run_gpu_reliability_b_tests", run_gpu_reliability_b_tests());
+            std::printf(frb == 0 ? "ALL GPU RELIABILITY B TESTS PASSED\n" : "GPU RELIABILITY B: %d failures\n", frb);
+            pool.shutdown();
+            return frb == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--gpu-cpu-opt") == 0) { // E82 CPU-bottleneck / VRAM / E83 alignment suite alone
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int fo = report_suite_fails("run_e82_gpu_cpu_opt_tests", run_e82_gpu_cpu_opt_tests());
@@ -40018,6 +40028,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_bug_report_log_tests", run_bug_report_log_tests());
     fails += report_suite_fails("run_panel_space_pan_tests", run_panel_space_pan_tests());
     fails += report_suite_fails("run_e82_gpu_cpu_opt_tests", run_e82_gpu_cpu_opt_tests());
+    fails += report_suite_fails("run_gpu_reliability_b_tests", run_gpu_reliability_b_tests());
     fails += report_suite_fails("run_e51v4_pose3d_e82_memo_tests", run_e51v4_pose3d_e82_memo_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());

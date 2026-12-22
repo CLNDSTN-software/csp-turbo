@@ -3500,6 +3500,57 @@ inline void bicubic_resample_grid_strip_u8(
         out_opaque_px, out_trans_px, out_mixed_px);
 }
 
+// Is source tile (tx, ty) inside the grid AND inside CSP's TileEntry vector (both can change between two calls)?
+inline constexpr bool bicubic_tile_in_grid(int32_t tx, int32_t ty, int32_t tiles_x, int32_t tiles_y, int32_t num_tiles) noexcept {
+    return tx >= 0 && ty >= 0 && tx < tiles_x && ty < tiles_y &&
+           static_cast<int64_t>(ty) * tiles_x + tx < static_cast<int64_t>(num_tiles);
+}
+
+// The CPU answer for a GPU request over a single source tile (4-byte RGB plane, destination at the origin and at most
+// 256 x 256), packed like the GPU readback. Pixels outside the valid source stay 0. May throw std::bad_alloc.
+inline void bicubic_cpu_reference_bgra32(const GpuBicubicResampleRequest& req, const uint8_t* raw_tile, uint32_t* out_bgra) {
+    const int32_t w = req.layer_rc.width(), h = req.layer_rc.height();
+    if (w <= 0 || h <= 0 || w > 256 || h > 256) return;
+    BicubicTileGrid grid{};
+    grid.raw_tiles = &raw_tile;
+    grid.gw = grid.gh = 1;
+    grid.lock_x0 = req.lock_x0; grid.lock_y0 = req.lock_y0; grid.lock_x1 = req.lock_x1; grid.lock_y1 = req.lock_y1;
+    grid.src_astr = req.src_astr; grid.src_rstr = req.src_rstr; grid.src_rgb_off = req.src_rgb_off;
+    grid.src_rbpp = req.src_rbpp; grid.def_a = req.def_a;
+    int32_t col_ix[264];
+    uint8_t col_fx[264], col_int[264];
+    constexpr double kScale32 = 4294967296.0;
+    const int32_t sx1_m1 = req.src_clip[2] - 1, sy1_m1 = req.src_clip[3] - 1;
+    const int64_t step_x = static_cast<int64_t>(req.scale_x * kScale32);
+    int64_t cx_fp = static_cast<int64_t>(req.off_x * kScale32);
+    int32_t x_beg = w, x_end = 0;
+    for (int32_t dx = 0; dx < w; ++dx, cx_fp += step_x) {
+        int32_t ix = static_cast<int32_t>(cx_fp >> 32);
+        uint8_t fx = static_cast<uint8_t>(cx_fp >> 24);
+        if (req.clip_en) {
+            if (ix < req.src_clip[0]) { ix = req.src_clip[0]; fx = 0; }
+            if (ix >= sx1_m1)         { ix = sx1_m1;          fx = 0; }
+        }
+        const bool valid = ix >= req.vs_x0 && ix < req.vs_x1;
+        const int32_t lx = ix & 255;
+        col_ix[dx]  = valid ? ix : INT32_MIN;
+        col_fx[dx]  = valid ? fx : 0u;
+        col_int[dx] = (valid && ix - 1 >= req.lock_x0 && ix + 2 < req.lock_x1 && lx >= 1 && lx <= 253) ? 1u : 0u;
+        if (valid) { x_beg = std::min(x_beg, dx); x_end = dx + 1; }
+    }
+    if (x_beg >= x_end) return;
+    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+    std::vector<uint8_t> alpha(n, 0u), rgb(n * 4u, 0u);
+    bicubic_resample_grid_strip_u8(grid, col_ix, col_fx, col_int, x_beg, x_end, rgb.data(), alpha.data(), w * 4, w, 0, 0, h,
+                                   4, 3, req.clip_en, req.src_clip[0], req.src_clip[1], sx1_m1, sy1_m1,
+                                   req.vs_y0, req.vs_y1, req.scale_y, req.off_y);
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t px = 0u;
+        std::memcpy(&px, rgb.data() + i * 4u, 4u);
+        out_bgra[i] = (px & 0x00FFFFFFu) | (static_cast<uint32_t>(alpha[i]) << 24);
+    }
+}
+
 class ResampleRectTurbo {
 public:
     std::atomic<uint64_t> calls{0};
@@ -3705,7 +3756,7 @@ public:
                 struct GpuCbCtx {
                     ResampleRectTurbo* self_eng;
                     uint8_t*           te_beg;
-                    int32_t            tiles_x;
+                    int32_t            tiles_x, tiles_y, num_tiles;
                     uint8_t*           dst_lock;
                     int32_t*           dst_clip_rect;
                     int32_t            dst_rbpp;
@@ -3718,7 +3769,7 @@ public:
                     double             scale_x, scale_y, off_x, off_y;
                     uint64_t           total_px;
                 } cb_ctx{
-                    this, te_beg, tiles_x, dst_lock, dst_clip_rect,
+                    this, te_beg, tiles_x, tiles_y, num_tiles, dst_lock, dst_clip_rect,
                     dst_rbpp, dst_rstr, dst_astr, eff_num_ch,
                     clip_en, sx0, sy0, sx1_m1, sy1_m1,
                     vs_x0, vs_y0, vs_x1, vs_y1,
@@ -3787,6 +3838,10 @@ public:
                 };
                 greq.fn_peek = [](void* p, int32_t tx, int32_t ty, const void** out_te, uintptr_t* out_tb, uintptr_t* out_meta) noexcept {
                     auto* c = reinterpret_cast<GpuCbCtx*>(p);
+                    if (!bicubic_tile_in_grid(tx, ty, c->tiles_x, c->tiles_y, c->num_tiles)) {
+                        *out_te = c; *out_tb = 0u; *out_meta = 0u;   // matches no tile: the cached layer is a miss
+                        return;
+                    }
                     const uint8_t* te = c->te_beg + static_cast<size_t>(ty * c->tiles_x + tx) * 0x48u;
                     *out_te = te;
                     *out_tb = *reinterpret_cast<const uintptr_t*>(te + 0x38);

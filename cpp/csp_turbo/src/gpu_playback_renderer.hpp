@@ -144,6 +144,9 @@ inline uint64_t compute_e82_auto_vram_budget(
 //     pages), floored at 512 MB (+ external presenter / E83 VRAM when the GPU share allows it).
 //   * Hook inactive (fallback / headless): the legacy csp_mem_limit clamp, slab-aware with a ceiling of up to
 //     3072 MB when CSP's commit headroom allows it (the base still follows dedicated / 2).
+//   * Never more than the adapter has free for this engine (gpu_free_bytes), not even for the 512 MB floor.
+//   * Integrated graphics (unified_memory): min(15% of free RAM, 40% of the GPU budget, 768 MB) and no floor. A result
+//     below what a frame needs is refused by plan_vram_reservations() and the CPU draws.
 //   * cfg_mb > 0: explicit, clamped to 256..8192 MB as before.
 struct E82AutoBudgetIn {
     int32_t  cfg_mb               = 0;
@@ -155,16 +158,17 @@ struct E82AutoBudgetIn {
     uint64_t avail_phys_bytes     = 0ULL;
     uint64_t total_phys_bytes     = 0ULL;
     bool     exempt_hook_active   = false;
+    bool     unified_memory       = false;       // integrated graphics: video memory is system RAM
+    uint64_t gpu_free_bytes       = UINT64_MAX;  // DXGI budget minus what everything but Engine 82 uses (max = unknown)
 };
 static constexpr uint64_t kE82AutoCeilBytes   = 3072ULL << 20;
 static constexpr uint64_t kE82AutoMinBytes    = 512ULL << 20;
 static constexpr uint32_t kE82AutoGpuPct      = 40u;
 static constexpr uint32_t kE82AutoRamPct      = 35u;
+static constexpr uint64_t kE82UnifiedCeilBytes = 768ULL << 20;
+static constexpr uint32_t kE82UnifiedRamPct   = 15u;
 
-inline uint64_t compute_e82_auto_vram_budget_ex(const E82AutoBudgetIn& in) noexcept {
-    if (in.cfg_mb > 0) {
-        return static_cast<uint64_t>(std::clamp<int32_t>(in.cfg_mb, 256, 8192)) << 20;
-    }
+inline uint64_t e82_discrete_auto_budget(const E82AutoBudgetIn& in) noexcept {
     if (!in.exempt_hook_active) {
         // Legacy path, slab-aware: dedicated / 2 may reach 3072 MB when CSP's commit headroom (the same 75% safe share
         // the legacy helper derives) covers it; otherwise the legacy clamp applies unchanged.
@@ -193,6 +197,21 @@ inline uint64_t compute_e82_auto_vram_budget_ex(const E82AutoBudgetIn& in) noexc
         ? UINT64_MAX : (kE82AutoMinBytes + in.external_vram_bytes);
     const uint64_t floor_b = (gpu_share >= floor_ext) ? floor_ext : kE82AutoMinBytes;
     return std::max<uint64_t>(floor_b, target);
+}
+
+inline uint64_t compute_e82_auto_vram_budget_ex(const E82AutoBudgetIn& in) noexcept {
+    if (in.cfg_mb > 0) {
+        return static_cast<uint64_t>(std::clamp<int32_t>(in.cfg_mb, 256, 8192)) << 20;
+    }
+    auto pct = [](uint64_t v, uint32_t p) noexcept { return (v / 100ULL) * p + ((v % 100ULL) * p) / 100ULL; };
+    uint64_t b = kE82UnifiedCeilBytes;
+    if (in.unified_memory) {
+        if (in.avail_phys_bytes > 0ULL) b = std::min<uint64_t>(b, pct(in.avail_phys_bytes, kE82UnifiedRamPct));
+        if (in.gpu_local_budget > 0ULL) b = std::min<uint64_t>(b, pct(in.gpu_local_budget, kE82AutoGpuPct));
+    } else {
+        b = e82_discrete_auto_budget(in);
+    }
+    return std::min<uint64_t>(b, in.gpu_free_bytes);
 }
 
 // Pure testable UI-occlusion & PlaybackLease safety guards (Engine 82):
@@ -7346,12 +7365,17 @@ public:
                             bool critical_pressure = true) const noexcept {
         if (stats.vram_bytes.load(std::memory_order_relaxed) == 0ULL && !has_idle_device) return false;
         if (stats.last_phase.load(std::memory_order_relaxed) != static_cast<uint32_t>(gp::SessionPhase::Idle)) return false;
+        if (vram_release_pending_.load(std::memory_order_relaxed)) return true;   // over the GPU budget: first idle moment
         const uint64_t last_ms = last_active_ms_.load(std::memory_order_relaxed);
         if (last_ms == 0ULL || now_ms < last_ms) return false;
         const uint64_t eff = idle_reclaim_timeout_ms(under_pressure, under_pressure && critical_pressure, idle_timeout_ms,
                                                      idle_pressure_ms_cfg_.load(std::memory_order_relaxed));
         return (now_ms - last_ms) >= eff;
     }
+
+    // ---- test seams (csp_turbo_tests.exe) ----
+    void debug_budget_poll(uint64_t budget, uint64_t usage) noexcept { note_budget_poll(budget, usage); }
+    void debug_mark_active(uint64_t now_ms) noexcept { last_active_ms_.store(now_ms, std::memory_order_relaxed); }
 
     // Must be called on the UI thread! Two-tier idle reclaim:
     //   Tier 1 (45s normal / 20s mild pressure / 5s critical pressure): frees 100% of heavy Engine 82 VRAM
@@ -7383,6 +7407,7 @@ public:
         const bool drop_vram_now = needs_idle_reclaim(now_ms, under_pressure, idle_timeout_ms, false, critical_pressure);
         if (!drop_vram_now && !drop_dev_now) return false;
         if (drop_vram_now) {
+            take_vram_release_request();
             wait_and_cancel_preplan();
             invalidate_same_frame_reuse();
             clear_doc_te_bloom();
@@ -7583,7 +7608,10 @@ private:
         }
     }
 
-    bool ensure_engine_ready(D3D11FlipPresenter& presenter, int32_t canvas_w = 0, int32_t canvas_h = 0) noexcept {
+    // budget_hint: a budget sampled before the arenas were released (0 = sample now). Windows keeps charging freed
+    // textures to the process for a moment, which would make the card look full right after our own release.
+    bool ensure_engine_ready(D3D11FlipPresenter& presenter, int32_t canvas_w = 0, int32_t canvas_h = 0,
+                             uint64_t budget_hint = 0ULL) noexcept {
         if (!presenter.ensure_device()) {
             stats.init_fail_step.store(1u, std::memory_order_relaxed);
             return false;
@@ -7602,7 +7630,8 @@ private:
         vcfg.lut_mb   = lut_vram_mb_cfg_;
         vcfg.external = pres_bytes;
         vcfg.memo_share_pct = memo_share_pct_cfg_;
-        if (!engine_.init(dref.dev, dref.ctx, dref.device_gen, current_vram_budget(presenter), vcfg)) {
+        const uint64_t budget = budget_hint ? budget_hint : current_vram_budget(presenter);
+        if (!engine_.init(dref.dev, dref.ctx, dref.device_gen, budget, vcfg)) {
             if (dref.dev) {
                 const HRESULT rhr = dref.dev->GetDeviceRemovedReason();
                 if (FAILED(rhr)) presenter.handle_device_lost_hr(rhr);
@@ -7638,9 +7667,10 @@ private:
         in.external_vram_bytes  = pres_bytes;
         in.exempt_hook_active   = vram_exempt::hook_active() && is_enabled();
         uint64_t dxgi_budget = 0ULL, dxgi_usage = 0ULL;
-        if (vram_exempt::query_local_video_memory(dref.dev, dxgi_budget, dxgi_usage)) {
-            vram_exempt::state().dxgi_local_budget.store(dxgi_budget, std::memory_order_relaxed);
-            vram_exempt::state().dxgi_local_usage.store(dxgi_usage, std::memory_order_relaxed);
+        if (vram_exempt::query_local_video_memory(dref.dev, dxgi_budget, dxgi_usage, in.unified_memory)) {
+            vram_exempt::note_local_sample(dxgi_budget, dxgi_usage, in.unified_memory);
+            const uint64_t others = (dxgi_usage > ours) ? (dxgi_usage - ours) : 0ULL;
+            in.gpu_free_bytes = (dxgi_budget > others) ? (dxgi_budget - others) : 0ULL;
         }
         in.gpu_local_budget = dxgi_budget;
         MEMORYSTATUSEX ms{};
@@ -7694,17 +7724,20 @@ private:
         if (!engine_.is_ready()) return false;
         const gp::FrameWindowCaps caps = current_frame_caps(canvas_w, canvas_h);
         const gp::FrameWindowCaps cur  = engine_.frame_caps();
-        if (caps.cap_w != cur.cap_w || caps.cap_h != cur.cap_h) {
+        const uint64_t budget = current_vram_budget(presenter);
+        // Over the GPU budget last session: rebudget() never shrinks live arenas, so give them back first.
+        const bool give_back = take_vram_release_request();
+        if (give_back || caps.cap_w != cur.cap_w || caps.cap_h != cur.cap_h) {
             wait_and_cancel_preplan();
             invalidate_same_frame_reuse();
             engine_.release_all();
             bump_pose_salt(); // E82 pose cache: every pose page died with the arenas
-            if (!ensure_engine_ready(presenter, canvas_w, canvas_h)) return false;
+            if (!ensure_engine_ready(presenter, canvas_w, canvas_h, budget)) return false;
         }
         const uint64_t pres_bytes = presenter.vram_bytes_estimate();
         stats.gp_vram_presenter_bytes.store(pres_bytes, std::memory_order_relaxed);
         const uint32_t pose_cap0 = engine_.pose_cap_slots();
-        if (!engine_.rebudget(current_vram_budget(presenter), pres_bytes)) {
+        if (!engine_.rebudget(budget, pres_bytes)) {
             stats.gp_budget_refusals.fetch_add(1, std::memory_order_relaxed);
             stats.last_reject_mask.store(gp::kIneligBudgetTooSmall, std::memory_order_relaxed);
             stats.init_fail_step.store(4u, std::memory_order_relaxed);
@@ -7742,11 +7775,22 @@ private:
         if (now_ms - dxgi_poll_ms_ >= 250ULL) {
             dxgi_poll_ms_ = now_ms;
             uint64_t b = 0ULL, u = 0ULL;
-            if (vram_exempt::query_local_video_memory(engine_.device(), b, u)) {
-                vram_exempt::state().dxgi_local_budget.store(b, std::memory_order_relaxed);
-                vram_exempt::state().dxgi_local_usage.store(u, std::memory_order_relaxed);
+            bool unified = false;
+            if (vram_exempt::query_local_video_memory(engine_.device(), b, u, unified)) {
+                vram_exempt::note_local_sample(b, u, unified);
+                note_budget_poll(b, u);
             }
         }
+    }
+
+    // Never releases here: a frame is on screen. The pools go at the next arm (rearm_vram_budget) or idle moment.
+    void note_budget_poll(uint64_t budget, uint64_t usage) noexcept {
+        if (budget_pressure_.poll(budget, usage)) vram_release_pending_.store(true, std::memory_order_relaxed);
+    }
+    bool take_vram_release_request() noexcept {
+        if (!vram_release_pending_.exchange(false, std::memory_order_relaxed)) return false;
+        vram_exempt::state().pressure_releases.fetch_add(1ULL, std::memory_order_relaxed);
+        return true;
     }
 
     void note_vram_telemetry() noexcept {
@@ -9366,6 +9410,8 @@ private:
     std::atomic<uint64_t> csp_mem_limit_bytes_{0ULL};
     std::atomic<uint64_t> csp_priv_usage_bytes_{0ULL};
     uint64_t              dxgi_poll_ms_ = 0ULL;
+    vram_exempt::BudgetPressure budget_pressure_{};
+    std::atomic<bool>     vram_release_pending_{false};
 
     std::atomic<void*>    last_main_renderer_{nullptr};
     std::atomic<void*>    last_main_model_{nullptr};

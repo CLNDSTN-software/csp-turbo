@@ -41,9 +41,14 @@ inline constexpr uint32_t kDirtyContentMask   = kDirtyBody | kDirtySelectCut;
 // Scrub / playback cel-switch notifications (0x04, 0x06, 0x0E — always without 0x01 kDirtyPlayheadClear):
 // CSP fires these on every animation folder whose active cel changes during SetFrame (~12x/frame in live scenes)
 // even though zero Timeline Body pixels change (Gate Q2 / live Gen #16-17 0.000% max=0 diff).
-// Real structural/range/undo edits include bit 0x01 (0x01 / 0x05 / 0x101 / 0x105) or occur outside a gesture.
+// The same masks also announce real edits (a track expanded, a cel renamed) that can land during playback, so only
+// a mask that arrives inside SetFrame's own cel switch is dropped (TimelineGpu::note_set_frame).
 inline constexpr uint32_t kDirtyScrubCelMask  = kDirtyTitle | kDirtyBody | kDirtySelectCut | kDirtyPlayhead | kDirtyFrameBox;
 inline constexpr uint32_t kDirtyActiveCelSync = kDirtyTitle | kDirtyBody | kDirtySelectCut;
+// Pure: the part of an UpdateDirtyFlags mask that says something about the retained GPU sources.
+inline constexpr uint32_t strip_cel_switch(uint32_t mask, bool in_cel_switch) noexcept {
+    return (in_cel_switch && (mask & ~kDirtyScrubCelMask) == 0u) ? (mask & ~kDirtyBody) : mask;
+}
 
 // Stock gates (audit P0-5 / P1-10 / P1-15). Any set bit forces CSP's own drawing for that paint.
 enum StockGate : uint32_t {
@@ -99,29 +104,33 @@ struct BodyKey {
     int32_t drag_mode = 0;
     int32_t lw = 0, lh = 0;         // logical view size (detects resize even when cache == nullptr)
     int32_t cw = 0, ch = 0;         // cache dimensions (device px)
+    const void* reader = nullptr;   // [clip+0x248]: the timeline model this Body was drawn from
+    uint32_t theme_sig = 0u;
+    bool    null_ok = false;        // harvested key only: a cel switch emptied CSP's slot since, pixels unchanged
     bool operator==(const BodyKey& o) const noexcept {
-        return cache == o.cache && sx == o.sx && sy == o.sy && fw == o.fw && drag_mode == o.drag_mode &&
-               lw == o.lw && lh == o.lh && cw == o.cw && ch == o.ch;
+        return cache == o.cache && sx == o.sx && sy == o.sy && same_content(o) && cw == o.cw && ch == o.ch;
     }
-    // Matches a previously harvested BodyKey while the GPU Body RT is still valid: a null cache (CSP cleared
-    // [clip+0x3A8] during an active-cel scrub sync) keeps reusing the GPU Body RT as long as view geometry &
-    // scroll/zoom/drag state did not change; any new non-null cache pointer forces a re-harvest.
-    bool matches_harvested(const BodyKey& harvested) const noexcept {
-        if (sx != harvested.sx || sy != harvested.sy || fw != harvested.fw || drag_mode != harvested.drag_mode ||
-            lw != harvested.lw || lh != harvested.lh) {
-            return false;
-        }
-        if (cache == nullptr) return true;
+    // Everything but the scroll position and CSP's cache identity.
+    bool same_content(const BodyKey& o) const noexcept {
+        return fw == o.fw && drag_mode == o.drag_mode && lw == o.lw && lh == o.lh && reader == o.reader &&
+               theme_sig == o.theme_sig;
+    }
+    // CSP's cache against the harvested one. An empty slot is a hit only when we know who emptied it: Engine 83
+    // itself (overscan harvest) or a cel switch. Anything else that clears [clip+0x3A8] changed the tracks.
+    bool cache_matches(const BodyKey& harvested) const noexcept {
+        if (cache == nullptr) return harvested.null_ok || harvested.cache == kClearedSlotCache;
         return cache == harvested.cache && cw == harvested.cw && ch == harvested.ch;
+    }
+    // Matches a previously harvested BodyKey while the GPU Body RT is still valid; any new non-null cache pointer
+    // forces a re-harvest.
+    bool matches_harvested(const BodyKey& harvested) const noexcept {
+        return sx == harvested.sx && sy == harvested.sy && same_content(harvested) && cache_matches(harvested);
     }
     // PR 3: same, but (sx, sy) only has to lie inside the harvested overscan window. A region that was never set
     // (ov_lw == 0) falls back to the exact PR 2 match.
     bool matches_harvested(const BodyKey& harvested, const OverscanRegion& ov) const noexcept {
         if (ov.ov_lw <= 0 || ov.ov_lh <= 0) return matches_harvested(harvested);
-        if (fw != harvested.fw || drag_mode != harvested.drag_mode || lw != harvested.lw || lh != harvested.lh) return false;
-        if (!ov.covers_x(sx, lw) || !ov.covers_y(sy, lh)) return false;
-        if (cache == nullptr) return true;
-        return cache == harvested.cache && cw == harvested.cw && ch == harvested.ch;
+        return same_content(harvested) && ov.covers_x(sx, lw) && ov.covers_y(sy, lh) && cache_matches(harvested);
     }
 };
 struct RulerKey {
@@ -132,13 +141,14 @@ struct RulerKey {
     double   start = 0.0, end = 0.0; // playback range (dimming + brackets)
     int32_t  range_drag[4]{};        // [+0x2A0..+0x2B8] range-preview drag state
     uint32_t theme_sig = 0u;
+    const void* reader = nullptr;    // [bar+0x248]: the timeline model this ruler was drawn from
     bool operator==(const RulerKey& o) const noexcept {
         return sx == o.sx && same_content(o);
     }
     // Everything but the scroll position (the ruler never scrolls vertically).
     bool same_content(const RulerKey& o) const noexcept {
         return fw == o.fw && ruler_h == o.ruler_h && lw == o.lw && lh == o.lh &&
-               start == o.start && end == o.end && theme_sig == o.theme_sig &&
+               start == o.start && end == o.end && theme_sig == o.theme_sig && reader == o.reader &&
                range_drag[0] == o.range_drag[0] && range_drag[1] == o.range_drag[1] &&
                range_drag[2] == o.range_drag[2] && range_drag[3] == o.range_drag[3];
     }
@@ -235,6 +245,9 @@ struct TimelineGpuStats {
     std::atomic<uint64_t> present_busy_skips{0};
     // Cross-engine present coordination (external Present1 limiter) + reversal-tolerant overscan.
     std::atomic<uint64_t> present_coord_defers{0}, present_coord_starved{0}, pan_reversals{0};
+    // Reliability: cel-switch masks dropped / Body masks kept during a gesture (edits), draws of other Timeline
+    // views ignored during a lease, and demotions to the CPU after repeated present or handoff failures.
+    std::atomic<uint64_t> cel_strips{0}, gesture_body_edits{0}, foreign_draws{0}, fault_demotions{0};
 };
 
 } // namespace csp_turbo::tlg
