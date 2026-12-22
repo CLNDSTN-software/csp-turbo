@@ -518,6 +518,12 @@ static constexpr uint8_t  kPrologueGetAutoActionMenu[15] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20
 };
 
+// AutoActionMgr::RunAutoAction: palette, shortcut and command bar all play an auto action through it.
+static constexpr uint64_t kRvaRunAutoAction = 0x2BE7300ULL;
+static constexpr uint8_t  kPrologueRunAutoAction[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10
+};
+
 static constexpr uint64_t kRvaCmdInner = 0x1A5F870ULL;
 static constexpr uint8_t  kPrologueCmdInner[14] = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0x88
@@ -1316,6 +1322,7 @@ static InlineHookX64       g_canvas_setcur_hook;
 static InlineHookX64       g_layer_mgr_setcur_hook;
 static InlineHookX64       g_get_auto_action_menu_hook;
 static InlineHookX64       g_cmd_inner_hook;
+static InlineHookX64       g_run_auto_action_hook;
 static InlineHookX64       g_select_subtool_hook;
 static InlineHookX64       g_tool_prop_notify_hook;
 static InlineHookX64       g_pwzlib_inflate_hook;
@@ -1527,6 +1534,8 @@ static CanvasModelSetCurLayerFn g_orig_canvas_setcur_layer  = nullptr;
 static LayerMgrSetCurFn         g_orig_layer_mgr_cur        = nullptr;
 static GetAutoActionMenuFn      g_orig_get_auto_action_menu = nullptr;
 static CmdInnerFn               g_orig_cmd_inner            = nullptr;
+using RunAutoActionHookFn      = uintptr_t(__fastcall*)(int32_t set_idx, uint64_t packed_action_and_step, int32_t arg3);
+static RunAutoActionHookFn      g_orig_run_auto_action      = nullptr;
 static SelectSubToolFn       g_orig_select_subtool    = nullptr;
 using ToolPropNotifyFn = void(__fastcall*)(void* tm, int32_t prop_id, BoostSharedPtr* vd_byval);
 static ToolPropNotifyFn      g_orig_tool_prop_notify  = nullptr;
@@ -9376,14 +9385,25 @@ static int32_t __fastcall detour_cmd_inner(void* cmd_mgr, uint32_t evt_id, uint3
             }
         }
     }
-    const int32_t rc = g_orig_cmd_inner(cmd_mgr, evt_id, sub_id, flags);
-    if (rc != 0 && evt_id != 0u) {
-        g_guide_layer_cache.bump_epoch();
-        if (exp_act_live && g_expanded_actions.is_recording_fast()) {
-            g_expanded_actions.on_csp_command_event(evt_id);
-        }
-    }
-    return rc;
+    // Recording: everything CSP reports until the command returns belongs to this command.
+    struct RecCommandScope {
+        uint32_t evt;
+        bool     on;
+        int32_t  rc = 0;
+        ~RecCommandScope() { if (on) g_expanded_actions.on_rec_scope_leave(evt, rc != 0); }
+    } rec{ evt_id, exp_act_live && g_expanded_actions.is_recording_fast() && g_expanded_actions.on_csp_command_enter(evt_id) };
+    rec.rc = g_orig_cmd_inner(cmd_mgr, evt_id, sub_id, flags);
+    if (rec.rc != 0 && evt_id != 0u) g_guide_layer_cache.bump_epoch();
+    return rec.rc;
+}
+
+static uintptr_t __fastcall detour_run_auto_action(int32_t set_idx, uint64_t packed, int32_t arg3) {
+    struct RecAutoActionScope {
+        bool on;
+        ~RecAutoActionScope() { if (on) g_expanded_actions.on_rec_scope_leave(0u, true); }
+    } rec{ g_expanded_actions.is_recording_fast() && g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.feature_expanded_actions &&
+           g_expanded_actions.on_csp_auto_action_enter(set_idx, static_cast<int32_t>(packed & 0xFFFFFFFFULL)) };
+    return g_orig_run_auto_action(set_idx, packed, arg3);
 }
 
 static bool get_live_active_canvas_model_sp_seh(BoostSharedPtr* out_cm_sp) noexcept {
@@ -10062,10 +10082,14 @@ static void __fastcall detour_undo_notify_single(void* self, int32_t op_type, in
             }
         }
     }
-    if (op_type == 1) {
-        g_expanded_actions.on_undo_event();
-    } else if (op_type == 0 && g_expanded_actions.is_recording_fast()) {
-        g_expanded_actions.on_edit_committed_event();
+    if (g_expanded_actions.is_recording_fast()) {
+        // merged == 0: the change went into the entry on top (see shift_line_pressure.hpp).
+        const auto what = actions_dsl::classify_undo_notice(op_type, merged != 0);
+        if (what == actions_dsl::UndoNotice::Cleared) {
+            g_expanded_actions.on_undo_history_cleared();
+        } else if (what == actions_dsl::UndoNotice::Added || what == actions_dsl::UndoNotice::Merged) {
+            g_expanded_actions.on_undo_entry_added(act_px, what == actions_dsl::UndoNotice::Added);
+        }
     }
     if (g_live_enabled.load(std::memory_order_relaxed)) {
         g_file_history.on_undo_commit(self, op_type, g_ui_tid.load(std::memory_order_relaxed), !pure_raster_edit);
@@ -10124,6 +10148,10 @@ static void __fastcall detour_undo_notify_batch(void* self, int32_t op_type, voi
         const void* slp_batch_ptrs[256]{};
         const size_t slp_batch_n = extract_undo_batch_actions_seh(vec_actions, slp_batch_ptrs, 256u);
         shift_line_pressure_engine().on_csp_undo_notify_batch(self, op_type, slp_batch_ptrs, slp_batch_n);
+        if (g_expanded_actions.is_recording_fast()) {
+            g_expanded_actions.on_undo_entries_moved(slp_batch_ptrs, slp_batch_n,
+                actions_dsl::classify_undo_notice(op_type, false) == actions_dsl::UndoNotice::Redone);
+        }
     }
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
@@ -10146,11 +10174,6 @@ static void __fastcall detour_undo_notify_batch(void* self, int32_t op_type, voi
         g_undo_full_epoch_bumps.fetch_add(1, std::memory_order_relaxed);
     }
     if (self) g_redo_recovery.note_active_canvas_model(self);
-    if (op_type == 1) {
-        g_expanded_actions.on_undo_event();
-    } else if (op_type == 0 && g_expanded_actions.is_recording_fast()) {
-        g_expanded_actions.on_edit_committed_event();
-    }
     if (g_live_enabled.load(std::memory_order_relaxed)) {
         g_file_history.on_undo_commit(self, op_type, g_ui_tid.load(std::memory_order_relaxed), !all_pure_raster);
     }
@@ -10666,6 +10689,7 @@ struct ToolSwitchTraceRing {
     }
 };
 static ToolSwitchTraceRing g_tool_switch_trace;
+static thread_local uint32_t tl_dispatch_msg_id = 0u; // the message CSP is handling (set in detour_pretranslate_msg)
 
 static int32_t __fastcall detour_select_subtool(void* tool_mgr, BoostSharedPtr* node_byval) {
     const bool has_node = (tool_mgr && node_byval && node_byval->ptr);
@@ -10676,7 +10700,9 @@ static int32_t __fastcall detour_select_subtool(void* tool_mgr, BoostSharedPtr* 
         std::wstring pu;
         prev_name = g_expanded_actions.get_current_tool_label_and_uuid(pu);
     }
+    g_expanded_actions.set_in_tool_select(true);
     const int32_t rc = g_orig_select_subtool(tool_mgr, node_byval);
+    g_expanded_actions.set_in_tool_select(false);
     if (has_node) {
         if (g_smart_fill.has_active_session()) {
             g_smart_fill.commit_and_clear_session(true);
@@ -10684,7 +10710,10 @@ static int32_t __fastcall detour_select_subtool(void* tool_mgr, BoostSharedPtr* 
         std::wstring tuuid;
         std::wstring tname = g_expanded_actions.get_current_tool_label_and_uuid(tuuid);
         g_tool_switch_trace.record_select_subtool(tool_mgr, prev_name, tname, rc);
-        g_expanded_actions.on_manual_subtool_event(tuuid, tname);
+        // CSP re-selects the current tool by itself, for example when a key is released: only a press or a click is a pick.
+        const uint32_t m = tl_dispatch_msg_id;
+        const bool picked = (m >= WM_MOUSEFIRST && m <= WM_MOUSELAST) || (m >= WM_POINTERUPDATE && m <= WM_POINTERUP) || m == WM_KEYDOWN || m == WM_SYSKEYDOWN || m == WM_COMMAND;
+        g_expanded_actions.on_manual_subtool_event(tuuid, tname, rc > 0, picked);
     }
     const bool live_bsl = g_live_enabled.load(std::memory_order_relaxed) &&
                           g_cfg.enabled && g_cfg_ext.exp_brush_size_lock;
@@ -14005,6 +14034,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             return g_orig_pretranslate_msg(msg);
         }
         ScopedHookBreadcrumb bc("PreTranslateMessage");
+        tl_dispatch_msg_id = mm;
         {
             const DWORD cur_tid = GetCurrentThreadId();
             if (cur_tid == g_ui_tid.load(std::memory_order_relaxed) ||
@@ -19546,6 +19576,16 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
             if (ok_aa) g_get_auto_action_menu_hook.uninstall();
             if (ok_ci) g_cmd_inner_hook.uninstall();
             log_init("[CSP-Turbo v3.7.1] Feature 11b SKIPPED: prologue mismatch.");
+        }
+        // Actions+ recording: auto actions played from CSP's palette reach no command.
+        if (ok_aa && ok_ci) {
+            if (install_sym_hook(g_run_auto_action_hook, base, "AutoActionMgr::RunAutoAction",
+                                 reinterpret_cast<void*>(&detour_run_auto_action),
+                                 kRvaRunAutoAction, kPrologueRunAutoAction, sizeof(kPrologueRunAutoAction))) {
+                g_orig_run_auto_action = reinterpret_cast<RunAutoActionHookFn>(g_run_auto_action_hook.trampoline());
+            } else {
+                log_init("[CSP-Turbo] Actions+ recording: auto actions from CSP's palette are not recorded (prologue mismatch).");
+            }
         }
     }
 

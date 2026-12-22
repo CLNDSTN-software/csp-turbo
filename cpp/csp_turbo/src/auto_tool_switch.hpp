@@ -140,6 +140,7 @@ struct LayerSnapshot {
     LayerExprColor expr_color   = LayerExprColor::Unknown;
     int32_t        blend_mode   = 0;
     uint32_t       toggle_flags = 0;
+    uint32_t       color_tag_rgb = 0;   // 0xRRGGBB, for LayerColorTag::Custom
 };
 
 struct ToolAssignmentRule {
@@ -487,16 +488,23 @@ inline const wchar_t* blend_mode_label(int32_t bm) noexcept {
         case 3:  return L"Color Burn";
         case 4:  return L"Linear Burn";
         case 5:  return L"Subtract";
+        case 6:  return L"Darker Color";
         case 7:  return L"Lighten";
         case 8:  return L"Screen";
         case 9:  return L"Color Dodge";
         case 10: return L"Glow Dodge";
         case 11: return L"Add";
         case 12: return L"Add (Glow)";
+        case 13: return L"Lighter Color";
         case 14: return L"Overlay";
         case 15: return L"Soft Light";
         case 16: return L"Hard Light";
+        case 17: return L"Vivid Light";
+        case 18: return L"Linear Light";
+        case 19: return L"Pin Light";
+        case 20: return L"Hard Mix";
         case 21: return L"Difference";
+        case 22: return L"Exclusion";
         case 23: return L"Hue";
         case 24: return L"Saturation";
         case 25: return L"Color";

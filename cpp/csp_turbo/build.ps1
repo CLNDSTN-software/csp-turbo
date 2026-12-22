@@ -333,7 +333,7 @@ if ($ReleaseSingleDll -and ($rebuiltPchRel -or (Test-NeedBuild "$build\dllmain_r
     )
 }
 
-if (-not $installerOnly -and -not $SkipTests -and ($rebuiltPchTest -or ($OptTests -and $rebuiltPchO2) -or (Test-NeedBuild "$build\test_and_bench.obj" @("$root\tests\test_and_bench.cpp",$pchTest) $allHdrTime))) {
+if (-not $installerOnly -and -not $SkipTests -and ($rebuiltPchTest -or ($OptTests -and $rebuiltPchO2) -or (Test-NeedBuild "$build\test_and_bench.obj" (@("$root\tests\test_and_bench.cpp",$pchTest) + @(Get-ChildItem "$root\tests\*.hpp" | ForEach-Object FullName)) $allHdrTime))) {
     $jobs += Start-ClJob "test_and_bench($pchTestTag)" @(
         '/nologo','/utf-8','/std:c++20',$pchTestFlag,'/arch:AVX2','/bigobj','/EHsc','/W3','/DNOMINMAX',
         '/DCSP_TURBO_HAS_EMBEDDED_MAP',

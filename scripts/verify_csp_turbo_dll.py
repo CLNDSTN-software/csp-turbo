@@ -521,6 +521,7 @@ def main() -> None:
         ("PWTimeLineController::StartPlayback", 0x2BB4190, "kPrologueTimelineCtrlStart"),
         ("PWTimeLineController::SetTrackOpenImpl", 0x2BBDDA0, "kPrologueTlSetTrackOpenImpl"),
         ("AutoActionMgr::GetAutoActionMenu", 0x2BE2E50, "kPrologueGetAutoActionMenu"),
+        ("AutoActionMgr::RunAutoAction", 0x2BE7300, "kPrologueRunAutoAction"),
         ("PWTimeLineLayoutView::Draw", 0x2E05500, "kPrologueTlLayoutDraw"),
         ("URLayerListView::Draw", 0xAD6200, "kPrologueLayerListDraw"),
         ("PWBrushTool::MouseDown", 0x3003650, "kPrologueBrushMouseDown"),

@@ -40,6 +40,7 @@
 // ============================================================================
 
 #include "auto_tool_switch.hpp"
+#include "csp_tool_prop_names.hpp"
 #include "config_and_stats.hpp"
 #include "csp_native_palette_host.hpp"
 #include "csp_theme.hpp"
@@ -1945,6 +1946,16 @@ inline const ConditionCriterionDef* get_condition_criteria(int& out_count) noexc
 }
 
 // Pure Natural-Language sentence renderer for Visual Blocks (ZERO code syntax!)
+// "Particle size: smaller [toolbrushspraysizeminus]" is what a recorded command stores; the part in brackets is for playback.
+inline std::wstring menu_cmd_display(const std::wstring& cmd) {
+    const std::wstring t = trim_w(cmd);
+    if (t.size() < 4 || t.back() != L']') return t;
+    const size_t lb = t.rfind(L'[');
+    if (lb == std::wstring::npos || lb == 0) return t;
+    const std::wstring title = trim_w(t.substr(0, lb));
+    return title.empty() ? t : title;
+}
+
 inline std::wstring friendly_subject(const std::wstring& s) {
     const std::wstring l = lower_w(trim_w(s));
     if (l == L"layer.name")               return L"selected layer's name";
@@ -2025,7 +2036,10 @@ inline std::wstring friendly_subject(const std::wstring& s) {
     if (l == L"view.snap_object")         return L"snap to object";
     if (l == L"view.snap_control_point")  return L"snap to control point";
     if (l == L"view.snap_canvas")         return L"snap to canvas";
-    if (l.rfind(L"tool.prop.", 0) == 0)   return L"tool property " + l.substr(10);
+    if (l.rfind(L"tool.prop.", 0) == 0) {
+        const std::wstring nm = tool_prop_display_name(static_cast<uint32_t>(std::wcstoul(l.c_str() + 10, nullptr, 0)));
+        return nm.empty() ? (L"tool property " + l.substr(10)) : nm;
+    }
     if (l == L"key.state")                return L"key state";
     if (l == L"key.name")                 return L"trigger key";
     if (l == L"key.combo")                return L"key combo";
@@ -2138,14 +2152,15 @@ inline std::wstring format_block_plain_english(const ActionBlock& b) {
             return L"Run another action \"" + b.lhs + L"\"";
         case ActionBlockKind::SwitchSubTool:
             if (b.lhs.empty() && b.rhs.empty()) return rec_pfx + L"Switch sub-tool";
-            return rec_pfx + L"Switch sub-tool to \"" + (b.rhs.empty() ? b.lhs : b.rhs) + L"\"";
+            // op holds the tool group for a recorded step: many sub-tools share a name.
+            return rec_pfx + L"Switch sub-tool to \"" + (b.rhs.empty() ? b.lhs : b.rhs) + L"\"" + (b.op.empty() ? L"" : (L" (" + b.op + L")"));
         case ActionBlockKind::LayerOp:
             if (b.lhs.empty() && b.rhs.empty()) return rec_pfx + L"Change layer property";
             if (b.rhs.empty()) return rec_pfx + L"Change " + b.lhs + L" to ...";
             return rec_pfx + L"Change " + b.lhs + L" to " + b.rhs;
         case ActionBlockKind::CspMenuCommand:
             if (b.lhs.empty()) return rec_pfx + L"Run CSP menu command";
-            return rec_pfx + L"Run " + b.lhs;
+            return rec_pfx + L"Run " + menu_cmd_display(b.lhs);
         case ActionBlockKind::RunCspAction:
             if (b.lhs.empty() && b.rhs.empty()) return rec_pfx + L"Play CSP Auto-Action";
             return rec_pfx + L"Play CSP Auto-Action: " + b.lhs + L" > " + b.rhs;
@@ -2892,8 +2907,22 @@ inline std::vector<ScriptDiagnostic> validate_script(const std::wstring& script)
     return diags;
 }
 
+// What CSP's undo model reports. PWUndoModel::NotifySingle (0x1BEDA50) sends 0..2, NotifyBatch (0x1BEDC40) 3..5; read as
+// anything else, every edit looks like an undo and takes the step recorded before it away.
+enum class UndoNotice { None, Added, Merged, Cleared, Undone, Redone };
+constexpr UndoNotice classify_undo_notice(int32_t op_type, bool pushed_new_entry) noexcept {
+    switch (op_type) {
+        case 0: return UndoNotice::Cleared;
+        case 1:                                                     // a new edit
+        case 2: return pushed_new_entry ? UndoNotice::Added : UndoNotice::Merged; // the same after CSP's undo delay
+        case 3: return UndoNotice::Undone;
+        case 4: return UndoNotice::Redone;
+        default: return UndoNotice::None;                           // 5: old entries dropped because the history is full
+    }
+}
+
 // ============================================================================
-// CSP-Style Action Recorder (Coalescing + Ctrl+Z Pop + Smart Trigger Hint)
+// CSP-Style Action Recorder (coalescing, steps tied to CSP's undo history, layer-trigger hint)
 // ============================================================================
 struct ActionRecorder {
     bool                     active            = false;
@@ -2906,6 +2935,15 @@ struct ActionRecorder {
     bool                     suggest_layer_trigger    = false;
     std::vector<ActionBlock> captured;
 
+    // Which entries of CSP's undo history a step made. Ctrl+Z hands back the same entries, so exactly that step goes, and
+    // undoing something that is no step (a brush stroke) takes nothing away. The pointers are only compared, never used.
+    static constexpr size_t kNoStep = static_cast<size_t>(-1);
+    struct StepEdit { const void* entry = nullptr; std::wstring value; };              // value: the step's rhs after this edit
+    struct StepMeta { std::vector<StepEdit> edits; uint64_t touched_ms = 0ULL; };
+    struct Undone   { StepEdit edit; bool whole_step = false; size_t index = 0; ActionBlock block; };
+    std::vector<StepMeta> meta;     // same length as captured
+    std::vector<Undone>   undone;   // for Ctrl+Y
+
     void start(size_t action_idx, size_t at_cursor) {
         active                   = true;
         paused                   = false;
@@ -2916,6 +2954,8 @@ struct ActionRecorder {
         first_layer_kind.clear();
         suggest_layer_trigger    = false;
         captured.clear();
+        meta.clear();
+        undone.clear();
     }
 
     void pause()  noexcept { if (active) paused = true; }
@@ -2924,36 +2964,130 @@ struct ActionRecorder {
 
     // Smart cleanup: coalesce repeated edits to the same property (e.g. Opacity slider drag)
     // or consecutive Sub-Tool switches while hunting for a brush!
-    void push_block(ActionBlock b) {
-        if (!active || paused) return;
+    // Returns the index of the step that now holds it (kNoStep: not recording).
+    size_t push_block(ActionBlock b, uint64_t now_ms = 0ULL) {
+        if (!active || paused) return kNoStep;
         b.recorded = true;
+        meta.resize(captured.size());
         if (!captured.empty()) {
             auto& back = captured.back();
-            if (b.kind == ActionBlockKind::LayerOp && back.kind == ActionBlockKind::LayerOp &&
+            bool merged = false;
+            if ((b.kind == ActionBlockKind::LayerOp || b.kind == ActionBlockKind::SetState) && back.kind == b.kind &&
                 lower_w(b.lhs) == lower_w(back.lhs)) {
                 back.rhs = b.rhs;
-                return;
-            }
-            if (b.kind == ActionBlockKind::SetState && back.kind == ActionBlockKind::SetState &&
-                lower_w(b.lhs) == lower_w(back.lhs)) {
-                back.rhs = b.rhs;
-                return;
-            }
-            if (b.kind == ActionBlockKind::SwitchSubTool && back.kind == ActionBlockKind::SwitchSubTool) {
+                merged = true;
+            } else if (b.kind == ActionBlockKind::SwitchSubTool && back.kind == ActionBlockKind::SwitchSubTool) {
                 back.lhs = b.lhs;
+                back.op  = b.op;
                 back.rhs = b.rhs;
-                return;
+                merged = true;
+            } else if (b.kind == ActionBlockKind::FindLayer && back.kind == ActionBlockKind::FindLayer && back.lhs == b.lhs) {
+                merged = true;
             }
-            if (b.kind == ActionBlockKind::FindLayer && back.kind == ActionBlockKind::FindLayer &&
-                back.lhs == b.lhs) {
-                return;
+            if (merged) {
+                meta.back().touched_ms = now_ms;
+                return captured.size() - 1;
             }
         }
         captured.push_back(std::move(b));
+        meta.emplace_back();
+        meta.back().touched_ms = now_ms;
+        return captured.size() - 1;
     }
 
-    void record_layer_select(const std::wstring& layer_name, const std::wstring& layer_kind) {
-        if (!active || paused || layer_name.empty()) return;
+    // `entry` is what CSP just put on its undo history because of these steps.
+    void link_edit(const std::vector<size_t>& steps, const void* entry) {
+        if (!entry) return;
+        meta.resize(captured.size());
+        forget_edit(entry);
+        for (const size_t idx : steps) {
+            if (idx < captured.size()) meta[idx].edits.push_back({ entry, captured[idx].rhs });
+        }
+    }
+
+    // CSP merged a further change into the entry it already had (dragging a slider): the entry now stands for the new value.
+    void refresh_edit_values(const std::vector<size_t>& steps) {
+        meta.resize(captured.size());
+        for (const size_t idx : steps) {
+            if (idx < captured.size() && !meta[idx].edits.empty()) meta[idx].edits.back().value = captured[idx].rhs;
+        }
+    }
+
+    // A new entry can reuse the address of one that is gone; and any new edit ends CSP's redo history.
+    void on_new_edit(const void* entry) {
+        forget_edit(entry);
+        undone.clear();
+    }
+
+    void forget_edit(const void* entry) {
+        for (auto& m : meta) std::erase_if(m.edits, [&](const StepEdit& x) { return x.entry == entry; });
+    }
+
+    void forget_all_edits() {
+        for (auto& m : meta) m.edits.clear();
+        undone.clear();
+    }
+
+    // The value of the step is newer than the last undo entry it is tied to (a slider CSP commits a moment later).
+    bool awaits_edit(size_t idx) const {
+        if (idx >= captured.size() || idx >= meta.size()) return false;
+        return meta[idx].edits.empty() || meta[idx].edits.back().value != captured[idx].rhs;
+    }
+
+    // Ctrl+Z took `entry` back. True when a step was removed or got its earlier value back.
+    bool undo_edit(const void* entry) {
+        if (!active || !entry) return false;
+        meta.resize(captured.size());
+        bool changed = false;
+        for (size_t i = captured.size(); i-- > 0;) {
+            auto& ed = meta[i].edits;
+            const auto it = std::find_if(ed.begin(), ed.end(), [&](const StepEdit& x) { return x.entry == entry; });
+            if (it == ed.end()) continue;
+            Undone u{};
+            u.edit  = *it;
+            u.index = i;
+            u.block = captured[i];
+            ed.erase(it);
+            if (ed.empty()) {
+                u.whole_step = true;
+                captured.erase(captured.begin() + static_cast<ptrdiff_t>(i));
+                meta.erase(meta.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                captured[i].rhs = ed.back().value;
+            }
+            undone.push_back(std::move(u));
+            changed = true;
+        }
+        return changed;
+    }
+
+    // Ctrl+Y brought `entry` back.
+    bool redo_edit(const void* entry) {
+        if (!active || !entry) return false;
+        meta.resize(captured.size());
+        bool changed = false;
+        for (size_t n = undone.size(); n-- > 0;) {
+            if (undone[n].edit.entry != entry) continue;
+            Undone u = std::move(undone[n]);
+            undone.erase(undone.begin() + static_cast<ptrdiff_t>(n));
+            if (u.whole_step) {
+                const auto at = static_cast<ptrdiff_t>(std::min(u.index, captured.size()));
+                u.block.rhs = u.edit.value;
+                captured.insert(captured.begin() + at, std::move(u.block));
+                meta.insert(meta.begin() + at, StepMeta{});
+                meta[static_cast<size_t>(at)].edits.push_back(std::move(u.edit));
+                changed = true;
+            } else if (u.index < captured.size() && captured[u.index].kind == u.block.kind && captured[u.index].lhs == u.block.lhs) {
+                captured[u.index].rhs = u.edit.value;
+                meta[u.index].edits.push_back(std::move(u.edit));
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    size_t record_layer_select(const std::wstring& layer_name, const std::wstring& layer_kind) {
+        if (!active || paused || layer_name.empty()) return kNoStep;
         if (captured.empty() && !started_with_layer_click) {
             started_with_layer_click = true;
             first_layer_name         = layer_name;
@@ -2964,62 +3098,47 @@ struct ActionRecorder {
         b.op   = L"equals";
         b.lhs  = layer_name;
         b.rhs  = L"document|closest|skip";
-        push_block(std::move(b));
+        return push_block(std::move(b));
     }
 
-    void record_tool_switch(const std::wstring& uuid_hex, const std::wstring& tool_name) {
-        if (!active || paused) return;
+    size_t record_tool_switch(const std::wstring& uuid_hex, const std::wstring& tool_name, const std::wstring& tool_group = L"") {
+        if (!active || paused) return kNoStep;
         if (started_with_layer_click && captured.size() == 1 && captured[0].kind == ActionBlockKind::FindLayer) {
             suggest_layer_trigger = true;
         }
         ActionBlock b{};
         b.kind = ActionBlockKind::SwitchSubTool;
         b.lhs  = uuid_hex;
+        b.op   = tool_group;
         b.rhs  = tool_name;
-        push_block(std::move(b));
+        return push_block(std::move(b));
     }
 
-    void record_layer_prop(const std::wstring& prop, const std::wstring& val) {
-        if (!active || paused) return;
+    size_t record_layer_prop(const std::wstring& prop, const std::wstring& val) {
+        if (!active || paused) return kNoStep;
         ActionBlock b{};
         b.kind = ActionBlockKind::LayerOp;
         b.lhs  = prop;
         b.rhs  = val;
-        push_block(std::move(b));
+        return push_block(std::move(b));
     }
 
-    void record_state_set(const std::wstring& state_key, const std::wstring& val) {
-        if (!active || paused || state_key.empty()) return;
+    size_t record_state_set(const std::wstring& state_key, const std::wstring& val, uint64_t now_ms = 0ULL) {
+        if (!active || paused || state_key.empty()) return kNoStep;
         ActionBlock b{};
         b.kind = ActionBlockKind::SetState;
         b.lhs  = state_key;
         b.op   = L"=";
         b.rhs  = val;
-        push_block(std::move(b));
+        return push_block(std::move(b), now_ms);
     }
 
-    void record_menu_cmd(const std::wstring& cmd_name) {
-        if (!active || paused) return;
+    size_t record_menu_cmd(const std::wstring& cmd_name) {
+        if (!active || paused) return kNoStep;
         ActionBlock b{};
         b.kind = ActionBlockKind::CspMenuCommand;
         b.lhs  = cmd_name;
-        push_block(std::move(b));
-    }
-
-    void record_turbo_op(ActionBlockKind kind, const std::wstring& a, const std::wstring& b_arg = L"") {
-        if (!active || paused) return;
-        ActionBlock b{};
-        b.kind = kind;
-        b.lhs  = a;
-        b.rhs  = b_arg;
-        push_block(std::move(b));
-    }
-
-    // Hitting Ctrl+Z while recording automatically pops the undone step.
-    bool record_undo_pop() {
-        if (!active || paused || captured.empty()) return false;
-        captured.pop_back();
-        return true;
+        return push_block(std::move(b));
     }
 
     // Commit recorded steps into target action at insert_cursor (with optional smart If wrapper!)
@@ -3059,6 +3178,8 @@ struct ActionRecorder {
             actions_dsl::sanitize_block_nesting(target.blocks);
         }
         captured.clear();
+        meta.clear();
+        undone.clear();
         active = false;
         paused = false;
         return committed;
@@ -3659,13 +3780,15 @@ public:
         bool now_recording = false;
         bool should_save = false;
         std::vector<ExpandedAutoAction> save_copy;
+        if (is_recording_fast()) rec_flush_pending(); // a change made just before Stop still counts
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (recorder_.active) {
                 const size_t tidx = std::min(recorder_.target_action_idx, actions_.empty() ? 0u : actions_.size() - 1);
                 size_t committed = 0;
                 if (tidx < actions_.size()) {
-                    committed = recorder_.commit_into(actions_[tidx], recorder_.suggest_layer_trigger);
+                    // Never turns the recording into an "on layer select" rule by itself: the steps stay as they were done.
+                    committed = recorder_.commit_into(actions_[tidx], false);
                 }
                 recorder_.stop();
                 recording_active_.store(false, std::memory_order_release);
@@ -3687,10 +3810,14 @@ public:
                 now_recording = true;
             }
         }
+        log_action_event(now_recording ? L"REC_START" : L"REC_STOP", toast);
         if (now_recording) {
-            capture_recorder_baseline();
             ensure_msg_window();
             HWND mh = msg_hwnd_.load(std::memory_order_acquire);
+            rec_tid_   = (mh && IsWindow(mh)) ? GetWindowThreadProcessId(mh, nullptr) : GetCurrentThreadId();
+            rec_scope_ = RecScope{};
+            capture_recorder_baseline();
+            rec_sync_tool();
             if (mh && IsWindow(mh)) SetTimer(mh, kTimerRecorderPoll, 120, nullptr);
         } else {
             HWND mh = msg_hwnd_.load(std::memory_order_acquire);
@@ -3755,11 +3882,15 @@ public:
         if (!read_layer_snapshot_521_safe(reinterpret_cast<const uint8_t*>(layer_byval->ptr), snap, &parent_name)) return;
         if (!snap.uuid.valid()) return;
 
-        bool was_recording = false;
+        bool   was_recording = false;
+        size_t rec_idx       = actions_dsl::ActionRecorder::kNoStep;
         const bool is_internal = internal_selecting_layer_.load(std::memory_order_acquire);
+        // A selection a command or an action makes is part of that step, not one of its own.
+        const bool rec_layer = !is_internal && rec_ready() && rec_scope_.depth == 0 && in_action_exec_.load(std::memory_order_relaxed) == 0;
+        if (rec_layer) rec_flush_pending();
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            const bool rec_active = (!is_internal && recorder_.active && !recorder_.paused);
+            const bool rec_active = (rec_layer && recorder_.active && !recorder_.paused);
             if (snap.uuid == last_layer_uuid_ && !rec_active && !is_internal) return;
             last_layer_uuid_        = snap.uuid;
             last_layer_snap_        = snap;
@@ -3772,22 +3903,18 @@ public:
             }
             if (rec_active) {
                 const size_t before = recorder_.captured.size();
-                recorder_.record_layer_select(snap.name, layer_kind_label(static_cast<int32_t>(snap.kind)));
+                rec_idx = recorder_.record_layer_select(snap.name, layer_kind_label(static_cast<int32_t>(snap.kind)));
                 was_recording = (recorder_.captured.size() > before);
             }
         }
         if (is_internal) return;
         if (was_recording) {
             capture_recorder_baseline();
-            if (toast_enabled_.load(std::memory_order_relaxed)) {
-                show_subtle_toast(L"Rec: Selected layer \"" + snap.name + L"\"");
-            }
-            HWND sh = studio_hwnd_.load(std::memory_order_acquire);
-            if (sh && IsWindow(sh)) PostMessageW(sh, WM_APP + 0x73, 0, 0);
+            rec_note_step(rec_idx);
             return;
         }
         if (is_recording()) {
-            capture_recorder_baseline();
+            if (rec_layer) capture_recorder_baseline();
             return;
         }
         if (!enabled) return;
@@ -3941,12 +4068,11 @@ public:
         } catch (...) {}
     }
 
-    // Hook callback from PWToolManager::SelectSubTool (manual user tool pick!)
-    void on_manual_subtool_event(const std::wstring& uuid_hex, const std::wstring& tool_name) {
-        if (internal_switching_.load(std::memory_order_acquire)) return;
+    // Hook callback from PWToolManager::SelectSubTool. `ok`: CSP accepted it. `picked`: during a click or a key press
+    // (CSP also re-selects the current tool by itself).
+    void on_manual_subtool_event(const std::wstring& uuid_hex, const std::wstring& tool_name, bool ok = true, bool picked = true) {
+        if (!ok || internal_switching_.load(std::memory_order_acquire)) return;
         const bool mod_now = is_modifier_tool_state_active_now();
-        std::wstring toast;
-        bool did_rec = false;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (!uuid_hex.empty() || !tool_name.empty()) {
@@ -3956,56 +4082,348 @@ public:
             if (!mod_now) {
                 manual_override_active_ = true; // Respect intentional manual tool pick until next layer click!
             }
-            if (recorder_.active && !recorder_.paused && !tool_name.empty() && !mod_now) {
-                recorder_.record_tool_switch(uuid_hex, tool_name);
-                toast = L"Rec (" + std::to_wstring(recorder_.captured.size()) + L"): Switch tool -> " + tool_name;
-                did_rec = true;
-            }
         }
-        if (did_rec) {
-            if (toast_enabled_.load(std::memory_order_relaxed)) show_subtle_toast(toast);
-            HWND sh = studio_hwnd_.load(std::memory_order_acquire);
-            if (sh && IsWindow(sh)) PostMessageW(sh, WM_APP + 0x73, 0, 0);
+        if (is_recording_fast()) rec_check_tool(picked);
+    }
+
+    // CSP is inside SelectSubTool: the settings it announces belong to the new tool, nobody changed them.
+    void set_in_tool_select(bool on) noexcept { rec_in_tool_select_ = on; }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Recording. CSP reports one user action several times: a command runs, inside it the layer selection changes, an
+    // undo entry appears, a setting is announced. A RecScope covers everything that happens inside one command (or one of
+    // the user's own actions, or one of CSP's auto actions), so it becomes one step. UI thread only.
+    // ------------------------------------------------------------------------------------------------------------
+    struct ResolvedEvtInfo {
+        std::string  guid;
+        std::string  ascii_lower;
+        std::wstring menu_title;
+        std::wstring replay_spec;
+    };
+
+    struct RecScope {
+        int                      depth     = 0;
+        bool                     tool_cmd  = false;  // changes the tool or a tool setting: those steps replace the command
+        bool                     tool_step = false;  // ... and one was recorded
+        bool                     has_block = false;  // record `block` instead of the command
+        ActionBlock              block;
+        std::vector<const void*> edits;              // undo entries CSP made meanwhile
+    };
+
+    bool rec_ready() const noexcept { return is_recording_fast() && GetCurrentThreadId() == rec_tid_; }
+
+    // Before cmd: anything still waiting for the next poll becomes its own step first.
+    void rec_flush_pending() {
+        rec_check_tool(false);
+        rec_poll_changes();
+    }
+
+    bool on_csp_command_enter(uint32_t evt_id) noexcept {
+        if (evt_id == 0u || !rec_ready() || in_action_exec_.load(std::memory_order_relaxed) > 0 ||
+            internal_dispatching_cmd_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        try {
+            if (rec_scope_.depth > 0) { ++rec_scope_.depth; return true; }
+            rec_flush_pending();
+            RecScope s{};
+            s.depth = 1;
+            ResolvedEvtInfo info{};
+            s.tool_cmd = resolve_evt_id_cached(evt_id, info) && rec_is_tool_command(info);
+            rec_scope_ = std::move(s);
+            return true;
+        } catch (...) {
+            return false;
         }
     }
 
-    // Hook callback when user hits Ctrl+Z while recording -> pops undone step & resyncs diff baseline!
-    void on_undo_event() {
-        std::wstring toast;
-        bool did_pop = false;
+    // One of the user's own Actions+ actions starts (idx: its place in the list).
+    bool on_own_action_enter(const ExpandedAutoAction& act, size_t idx) {
+        if (!rec_ready() || in_action_exec_.load(std::memory_order_relaxed) > 0) return false;
+        const bool by_hand = act.trigger == ActionTriggerKind::ManualHotkey || act.trigger == ActionTriggerKind::OnKeyDown ||
+                             act.trigger == ActionTriggerKind::OnKeyDoubleTap;
+        size_t target = 0;
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            if (recorder_.record_undo_pop()) {
-                toast = L"Rec: Removed undone step (" + std::to_wstring(recorder_.captured.size()) + L" left)";
-                did_pop = true;
-            }
+            target = recorder_.target_action_idx;
         }
-        if (is_recording_fast()) {
-            capture_recorder_baseline();
-        }
-        if (did_pop) {
-            if (toast_enabled_.load(std::memory_order_relaxed)) show_subtle_toast(toast);
-            HWND sh = studio_hwnd_.load(std::memory_order_acquire);
-            if (sh && IsWindow(sh)) PostMessageW(sh, WM_APP + 0x73, 0, 0);
+        ActionBlock b{};
+        b.kind = ActionBlockKind::CallSubAction;
+        b.lhs  = act.name;
+        // An action tied to holding or releasing a key makes no sense as a step; what it leaves behind is recorded instead.
+        const bool as_step = by_hand && idx != target && !act.name.empty();
+        if (!as_step) log_action_event(L"REC_SKIP", L"own action \"" + act.name + (idx == target ? L"\" is the one being recorded" : L"\" runs by itself"));
+        rec_open_scope(as_step ? &b : nullptr);
+        return true;
+    }
+
+    // CSP plays one of its own auto actions (palette, shortcut, command bar).
+    bool on_csp_auto_action_enter(int32_t set_idx, int32_t act_idx) noexcept {
+        if (!rec_ready() || in_action_exec_.load(std::memory_order_relaxed) > 0) return false;
+        try {
+            ActionBlock b{};
+            b.kind = ActionBlockKind::RunCspAction;
+            const bool named = read_auto_action_names(set_idx, act_idx, b.lhs, b.rhs);
+            if (!named) log_action_event(L"REC_SKIP", L"auto action without a readable name");
+            rec_open_scope(named ? &b : nullptr);
+            return true;
+        } catch (...) {
+            return false;
         }
     }
 
-    // Hook callback when CSP commits a new undoable edit while recording -> immediately diff layer/color/timeline/view!
-    void on_edit_committed_event() noexcept {
-        if (!is_recording_fast() || in_action_exec_.load(std::memory_order_relaxed) > 0) return;
+    // Closes what the three functions above opened. evt_id: the command, 0 for the other two.
+    void on_rec_scope_leave(uint32_t evt_id, bool ran) noexcept {
+        if (rec_scope_.depth <= 0 || --rec_scope_.depth > 0) return;
         try {
-            poll_recorder_state_diff();
+            const RecScope s = std::move(rec_scope_);
+            rec_scope_ = RecScope{};
+            if (!rec_ready()) return;
+            size_t idx = actions_dsl::ActionRecorder::kNoStep;
+            if (ran && s.has_block) {
+                std::lock_guard<std::mutex> lk(mtx_);
+                idx = recorder_.push_block(s.block);
+            } else if (ran && evt_id != 0u) {
+                idx = rec_push_command(evt_id, s);
+            }
+            if (idx != actions_dsl::ActionRecorder::kNoStep) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    for (const void* entry : s.edits) recorder_.link_edit({ idx }, entry);
+                }
+                rec_note_step(idx);
+            }
+            // What the command changed besides is part of it.
+            capture_recorder_baseline();
+            if (evt_id != 0u || s.has_block) rec_sync_tool();
         } catch (...) {}
+    }
+
+    // CSP put an entry on its undo history (is_new), or merged the change into the entry on top.
+    void on_undo_entry_added(const void* entry, bool is_new) noexcept {
+        if (!rec_ready()) return;
+        try {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                recorder_.on_new_edit(is_new ? entry : nullptr);
+            }
+            if (rec_scope_.depth > 0) {
+                if (is_new && rec_scope_.edits.size() < 256u) rec_scope_.edits.push_back(entry);
+                return;
+            }
+            std::vector<size_t> steps = rec_poll_changes();
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (steps.empty() && !recorder_.captured.empty()) {
+                // The poll may have seen the new value before CSP committed it (dragging a slider).
+                const size_t last = recorder_.captured.size() - 1;
+                const auto&  b    = recorder_.captured[last];
+                if (b.kind == ActionBlockKind::SetState && b.lhs.rfind(L"layer.", 0) == 0 && recorder_.awaits_edit(last) &&
+                    last < recorder_.meta.size() && GetTickCount64() - recorder_.meta[last].touched_ms <= 3000ULL) {
+                    steps.push_back(last);
+                }
+            }
+            if (!is_new)             recorder_.refresh_edit_values(steps);
+            else if (!steps.empty()) recorder_.link_edit(steps, entry); // else a brush stroke or the like: no step owns it
+        } catch (...) {}
+    }
+
+    // Ctrl+Z / Ctrl+Y (or a jump in the History palette): `entries` went back or came back.
+    void on_undo_entries_moved(const void* const* entries, size_t n, bool redo) noexcept {
+        if (!rec_ready() || !entries) return;
+        try {
+            bool   changed = false;
+            size_t left    = 0;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                for (size_t i = 0; i < n; ++i) {
+                    changed |= redo ? recorder_.redo_edit(entries[i]) : recorder_.undo_edit(entries[i]);
+                }
+                left = recorder_.captured.size();
+            }
+            if (rec_scope_.depth == 0) capture_recorder_baseline();
+            if (!changed) return;
+            const std::wstring msg = (redo ? L"Redone step is back (" : L"Undone step removed (") + std::to_wstring(left) + L" steps)";
+            log_action_event(redo ? L"REC_REDO" : L"REC_UNDO", msg);
+            if (toast_enabled_.load(std::memory_order_relaxed)) show_subtle_toast(L"Rec: " + msg);
+            rec_refresh_ui();
+        } catch (...) {}
+    }
+
+    // CSP dropped its undo history: the steps stay, nothing can take them back any more.
+    void on_undo_history_cleared() noexcept {
+        if (!is_recording_fast()) return;
+        std::lock_guard<std::mutex> lk(mtx_);
+        recorder_.forget_all_edits();
+    }
+
+    void rec_open_scope(const ActionBlock* block) {
+        if (rec_scope_.depth > 0) {
+            ++rec_scope_.depth;
+        } else {
+            rec_flush_pending();
+            rec_scope_       = RecScope{};
+            rec_scope_.depth = 1;
+        }
+        if (block && !rec_scope_.has_block) {
+            rec_scope_.has_block = true;
+            rec_scope_.block     = *block;
+        }
+    }
+
+    void rec_refresh_ui() noexcept {
+        HWND sh = studio_hwnd_.load(std::memory_order_acquire);
+        if (sh && IsWindow(sh)) PostMessageW(sh, WM_APP + 0x73, 0, 0);
+    }
+
+    // Shows and logs the step that was just added or changed.
+    void rec_note_step(size_t idx) {
+        std::wstring text;
+        size_t total = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (idx >= recorder_.captured.size()) return;
+            ActionBlock b = recorder_.captured[idx];
+            b.recorded = false;
+            text  = actions_dsl::format_block_plain_english(b);
+            total = recorder_.captured.size();
+        }
+        log_action_event(L"REC", std::to_wstring(idx + 1) + L": " + text);
+        if (toast_enabled_.load(std::memory_order_relaxed)) show_subtle_toast(L"Rec (" + std::to_wstring(total) + L"): " + text);
+        rec_refresh_ui();
+    }
+
+    // The tool in use, or false while a held key may be swapping it for a moment (Alt: eyedropper, Space: hand).
+    bool rec_read_tool(std::wstring& u, std::wstring& n, std::wstring& g, bool allow_held_keys) const {
+        u.clear(); n.clear(); g.clear();
+        if (rec_test_) {
+            if (rec_test_->key_held && !allow_held_keys) return false;
+            u = rec_test_->tool_uuid; n = rec_test_->tool_name; g = rec_test_->tool_group;
+            return !u.empty();
+        }
+        if (!fn_get_main_tm_ || (!allow_held_keys && is_any_modifier_key_down_now())) return false;
+        BoostSharedPtr tm{ nullptr, nullptr };
+        if (!call_get_main_tm_seh(tm) || !tm.ptr) return false;
+        auto pod = std::make_unique<LiveToolSnapshotPod>();
+        const bool shifted = is_tm_modifier_shifted_seh(tm.ptr);
+        if (!shifted) (void)read_live_tool_pod_seh(tm.ptr, *pod);
+        release_sp_seh(tm);
+        if (shifted) return false;
+        bool has_uuid = false;
+        for (const uint8_t c : pod->uuid16) has_uuid = has_uuid || c != 0u;
+        if (!has_uuid && !pod->name[0]) return false;
+        u = uuid16_to_hex(pod->uuid16);
+        n = pod->name;
+        g = pod->group[0] ? pod->group : pod->category;
+        return true;
+    }
+
+    // Records the tool when it is another one than the recording knows. Also run by the timer: tools picked while a key is
+    // held, and shortcuts that do not go through SelectSubTool.
+    void rec_check_tool(bool picked) {
+        if (!rec_ready() || in_action_exec_.load(std::memory_order_relaxed) > 0 ||
+            internal_switching_.load(std::memory_order_acquire) || rec_in_tool_select_) return;
+        if (rec_scope_.depth > 0 && !rec_scope_.tool_cmd) return;
+        std::wstring u, n, g;
+        if (!rec_read_tool(u, n, g, false)) return;
+        size_t idx = actions_dsl::ActionRecorder::kNoStep;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!recorder_.active || recorder_.paused) return;
+            if (u == rec_tool_uuid_) {
+                // Picking the tool that is already active is worth a step only as the first tool of the recording.
+                if (!picked) return;
+                for (const auto& b : recorder_.captured) {
+                    if (b.kind == ActionBlockKind::SwitchSubTool) return;
+                }
+            }
+            rec_tool_uuid_ = u;
+            idx = recorder_.record_tool_switch(u, n, g);
+        }
+        if (rec_scope_.depth > 0) rec_scope_.tool_step = true;
+        rec_note_step(idx);
+    }
+
+    void rec_sync_tool() {
+        std::wstring u, n, g;
+        if (rec_read_tool(u, n, g, true)) rec_tool_uuid_ = u;
+    }
+
+    static bool rec_is_tool_command(const ResolvedEvtInfo& info) noexcept {
+        static constexpr const char* kGuidCsp = "742DEA58-ED6B-4402-BC11-20DFC6D08040";
+        static constexpr const char* kGuidPw  = "E79C2AC5-BC3F-4838-9E87-F49B629F84B5";
+        // "toolopacityplus", "toolbrushsize..."; and the per-tool commands CSP registers under other ids.
+        return info.ascii_lower.rfind("tool", 0) == 0 ||
+               (_stricmp(info.guid.c_str(), kGuidCsp) != 0 && _stricmp(info.guid.c_str(), kGuidPw) != 0);
+    }
+
+    // CSP blend modes and colour tags without a name of their own are stored so that playback can read them.
+    static std::wstring rec_blend_value(int32_t bm) {
+        const std::wstring l = blend_mode_label(bm);
+        return parse_blend_mode_name(l) == bm ? l : std::to_wstring(bm);
+    }
+    static std::wstring rec_quoted(const std::wstring& s) { // text, not a formula ("A + B")
+        return s.find(L'"') == std::wstring::npos ? (L"\"" + s + L"\"") : s;
+    }
+
+    // Unit tests drive the recorder with made-up CSP state.
+    struct RecTestState {
+        std::wstring tool_uuid, tool_name, tool_group;
+        bool         key_held = false;
+        uint64_t     layer = 1ULL;
+        std::wstring layer_name;
+        int32_t      layer_blend = 0, layer_opacity = 100;
+        bool         layer_visible = true;
+        uint8_t      main_r = 0, main_g = 0, main_b = 0;
+    };
+    void test_rec_begin(const RecTestState* st, size_t target) {
+        rec_test_  = st;
+        rec_tid_   = GetCurrentThreadId();
+        rec_scope_ = RecScope{};
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            recorder_.start(target, 0);
+            rec_baseline_.valid = false;
+        }
+        recording_active_.store(true, std::memory_order_release);
+        capture_recorder_baseline();
+        rec_sync_tool();
+    }
+    std::vector<ActionBlock> test_rec_end() {
+        rec_flush_pending();
+        std::lock_guard<std::mutex> lk(mtx_);
+        std::vector<ActionBlock> out = recorder_.captured;
+        recorder_.stop();
+        recording_active_.store(false, std::memory_order_release);
+        rec_test_ = nullptr;
+        return out;
+    }
+    void test_rec_add_command(uint32_t evt_id, const char* guid, const char* ascii, const wchar_t* title) {
+        ResolvedEvtInfo info{};
+        info.guid = guid;
+        info.ascii_lower = ascii;
+        info.menu_title  = title;
+        info.replay_spec = make_replay_spec(info, ascii);
+        std::lock_guard<std::mutex> lk(mtx_);
+        evt_rev_cache_[evt_id] = info;
+    }
+    void test_rec_tick() { rec_flush_pending(); }
+    size_t test_rec_steps() const { std::lock_guard<std::mutex> lk(mtx_); return recorder_.captured.size(); }
+    static uint32_t test_tool_prop_id(const std::wstring& key) {
+        uint32_t id = 0u;
+        ToolHolderKind k{};
+        return resolve_tool_prop_key(key, id, k) ? id : 0u;
     }
 
     // Hook callback from PWToolManager::NotifyVariantPropChanged (0x2B20240) -> captures ALL Tool Property edits!
     void on_tool_prop_changed_event(void* tm, int32_t prop_id, const BoostSharedPtr* vd_byval) noexcept {
-        if (!is_recording_fast()) return;
+        if (!rec_ready() || rec_in_tool_select_) return;
         if (in_action_exec_.load(std::memory_order_relaxed) > 0) return;
         if (internal_switching_.load(std::memory_order_acquire)) return;
         if (internal_setting_tool_prop_.load(std::memory_order_acquire)) return;
+        if (rec_scope_.depth > 0 && !rec_scope_.tool_cmd) return;
         if (prop_id <= 0 || !exe_base_) return;
         try {
+            rec_check_tool(false); // the tool first, then its setting
             const uint64_t now = GetTickCount64();
             // Skip auto-linked Particle Size (0x46B) / Dual Brush Size (0xC738) cascade fired inside SetParam<SLength>(0x03E8)
             if ((prop_id == 0x46B || prop_id == 0xC738) && now >= last_rec_brush_size_tick_ && (now - last_rec_brush_size_tick_) <= 40ULL) {
@@ -4022,27 +4440,28 @@ public:
 
             std::wstring key;
             std::wstring val_str;
-            if (!format_tool_prop_for_recording_seh(static_cast<uint32_t>(prop_id), holder, key, val_str)) return;
-            if (key.empty() || val_str.empty()) return;
+            if (!format_tool_prop_for_recording_seh(static_cast<uint32_t>(prop_id), holder, key, val_str) || key.empty() || val_str.empty()) {
+                const std::wstring nm = tool_prop_display_name(static_cast<uint32_t>(prop_id));
+                log_action_event(L"REC_SKIP", L"tool setting " + std::to_wstring(prop_id) + (nm.empty() ? L"" : (L" (" + nm + L")")) +
+                                              L" has a kind of value that cannot be stored");
+                return;
+            }
             if (prop_id == 0x03E8) last_rec_brush_size_tick_ = now;
 
-            std::wstring toast;
+            size_t idx = actions_dsl::ActionRecorder::kNoStep;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
-                if (!recorder_.active || recorder_.paused) return;
-                recorder_.record_state_set(key, val_str);
-                toast = L"Rec (" + std::to_wstring(recorder_.captured.size()) + L"): Set " +
-                        actions_dsl::friendly_subject(key) + L" = " + val_str;
+                idx = recorder_.record_state_set(key, val_str, now);
             }
-            if (toast_enabled_.load(std::memory_order_relaxed)) show_subtle_toast(toast);
-            HWND sh = studio_hwnd_.load(std::memory_order_acquire);
-            if (sh && IsWindow(sh)) PostMessageW(sh, WM_APP + 0x73, 0, 0);
+            if (idx == actions_dsl::ActionRecorder::kNoStep) return;
+            if (rec_scope_.depth > 0) rec_scope_.tool_step = true;
+            rec_note_step(idx);
         } catch (...) {}
     }
 
     // Hook callback from PWTimeLine::SetFrame (0x2062BB0) when not playing -> captures timeline scrubbing/frame jumps!
     void on_timeline_frame_changed_event(double frame_0b) noexcept {
-        if (!is_recording_fast()) return;
+        if (!rec_ready() || rec_scope_.depth > 0) return; // a command's own frame change is part of the command
         if (in_action_exec_.load(std::memory_order_relaxed) > 0) return;
         if (internal_setting_state_.load(std::memory_order_acquire)) return;
         if (!std::isfinite(frame_0b) || frame_0b < 0.0 || frame_0b > 100000.0) return;
@@ -4050,81 +4469,82 @@ public:
             const uint64_t now = GetTickCount64();
             if (now >= last_rec_tl_cmd_tick_ && (now - last_rec_tl_cmd_tick_) <= 120ULL) return;
             const int32_t f1 = static_cast<int32_t>(std::llround(frame_0b)) + 1;
-            std::wstring toast;
+            size_t idx = actions_dsl::ActionRecorder::kNoStep;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 if (!recorder_.active || recorder_.paused) return;
                 if (rec_baseline_.valid && rec_baseline_.tl_frame_1b == f1) return;
                 rec_baseline_.tl_frame_1b = f1;
-                recorder_.record_state_set(L"timeline.frame", std::to_wstring(f1));
-                toast = L"Rec (" + std::to_wstring(recorder_.captured.size()) + L"): Set frame = " + std::to_wstring(f1);
+                idx = recorder_.record_state_set(L"timeline.frame", std::to_wstring(f1), now);
             }
-            if (toast_enabled_.load(std::memory_order_relaxed)) show_subtle_toast(toast);
-            HWND sh = studio_hwnd_.load(std::memory_order_acquire);
-            if (sh && IsWindow(sh)) PostMessageW(sh, WM_APP + 0x73, 0, 0);
+            rec_note_step(idx);
         } catch (...) {}
     }
 
-    // Hook callback from Cmd::Inner (0x1A5F870) -> captures ALL menu, toolbar, timeline & shortcut commands!
-    void on_csp_command_event(uint32_t evt_id) noexcept {
-        if (evt_id == 0u || !is_recording_fast()) return;
-        if (in_action_exec_.load(std::memory_order_relaxed) > 0) return;
-        if (internal_dispatching_cmd_.load(std::memory_order_acquire)) return;
+    // Turns a finished CSP command (menu, command bar, quick access, timeline, shortcut) into a step.
+    size_t rec_push_command(uint32_t evt_id, const RecScope& scope) noexcept {
+        constexpr size_t kNone = actions_dsl::ActionRecorder::kNoStep;
         try {
             ResolvedEvtInfo info{};
-            if (!resolve_evt_id_cached(evt_id, info)) return;
+            if (!resolve_evt_id_cached(evt_id, info) || info.ascii_lower.empty()) {
+                log_action_event(L"REC_SKIP", L"command without a name CSP can look up (event " + std::to_wstring(evt_id) + L")");
+                return kNone;
+            }
             const std::string& asc = info.ascii_lower;
-            if (asc.empty()) return;
+            const auto skip = [&](const wchar_t* why) {
+                log_action_event(L"REC_SKIP", info.replay_spec + L": " + why);
+                return kNone;
+            };
+            if (scope.tool_cmd && scope.tool_step) return skip(L"recorded as the tool or setting it changed");
 
-            // Skip internal CSP-Turbo actions/palettes, undo (handled by on_undo_event), and pure viewport pan/zoom drags
-            if (asc == "undo" || asc == "cspturbo_toggle" ||
+            // Skip internal CSP-Turbo actions/palettes, undo / redo (on_undo_entries_moved), and pure viewport pan/zoom drags
+            if (asc == "undo" || asc == "redo" || asc == "cspturbo_toggle" ||
                 asc.rfind("cspturbo_", 0) == 0 ||
                 asc.rfind("windowshowcspturbo", 0) == 0 ||
                 asc.rfind("windowbubblecspturbo", 0) == 0 ||
                 asc.rfind("viewzoom", 0) == 0 ||
                 asc.rfind("viewrotate", 0) == 0 ||
                 asc == "viewfitting" || asc == "viewwholesize" || asc == "viewpixelsize" || asc == "viewreset") {
-                return;
+                return skip(L"not a step");
             }
             // Skip generic palette toggle commands EXCEPT Timeline palette visibility
             if ((asc.rfind("windowshow", 0) == 0 || asc.rfind("windowbubble", 0) == 0) &&
                 asc != "windowshowtimelinepalette") {
-                return;
+                return skip(L"shows or hides a palette");
             }
 
             const uint64_t now = GetTickCount64();
             ActionBlock rec_blk{};
             bool have_blk = false;
-            std::wstring toast_label;
 
             // 1) Semantic Timeline navigation commands
             if (asc == "animationplaystop") {
                 rec_blk.kind = ActionBlockKind::TimelineOp; rec_blk.lhs = L"play";
-                have_blk = true; toast_label = L"Timeline: play/stop";
+                have_blk = true;
                 last_rec_tl_cmd_tick_ = now;
             } else if (asc == "animationmovetonextframe") {
                 rec_blk.kind = ActionBlockKind::TimelineOp; rec_blk.lhs = L"next";
-                have_blk = true; toast_label = L"Timeline: next frame";
+                have_blk = true;
                 last_rec_tl_cmd_tick_ = now;
             } else if (asc == "animationmovetopreviousframe") {
                 rec_blk.kind = ActionBlockKind::TimelineOp; rec_blk.lhs = L"prev";
-                have_blk = true; toast_label = L"Timeline: previous frame";
+                have_blk = true;
                 last_rec_tl_cmd_tick_ = now;
             } else if (asc == "animationselectnextanimationcel") {
                 rec_blk.kind = ActionBlockKind::TimelineOp; rec_blk.lhs = L"next_cel";
-                have_blk = true; toast_label = L"Timeline: next cel";
+                have_blk = true;
                 last_rec_tl_cmd_tick_ = now;
             } else if (asc == "animationselectpreviousanimationcel") {
                 rec_blk.kind = ActionBlockKind::TimelineOp; rec_blk.lhs = L"prev_cel";
-                have_blk = true; toast_label = L"Timeline: previous cel";
+                have_blk = true;
                 last_rec_tl_cmd_tick_ = now;
             } else if (asc == "animationmovetostartframe") {
                 rec_blk.kind = ActionBlockKind::TimelineOp; rec_blk.lhs = L"start";
-                have_blk = true; toast_label = L"Timeline: start frame";
+                have_blk = true;
                 last_rec_tl_cmd_tick_ = now;
             } else if (asc == "animationmovetoendframe") {
                 rec_blk.kind = ActionBlockKind::TimelineOp; rec_blk.lhs = L"end";
-                have_blk = true; toast_label = L"Timeline: end frame";
+                have_blk = true;
                 last_rec_tl_cmd_tick_ = now;
             }
 
@@ -4155,7 +4575,6 @@ public:
                         rec_blk.op   = L"=";
                         rec_blk.rhs  = cur_v.empty() ? L"toggle" : cur_v;
                         have_blk     = true;
-                        toast_label  = L"Set " + actions_dsl::friendly_subject(tm.state_key) + L" = " + rec_blk.rhs;
                         break;
                     }
                 }
@@ -4164,27 +4583,18 @@ public:
             // 3) Every other CSP menu / toolbar / timeline / layer / filter / edit command!
             if (!have_blk) {
                 std::wstring cmd_spec = info.replay_spec;
-                if (cmd_spec.empty()) return;
+                if (cmd_spec.empty()) return kNone;
                 rec_blk.kind = ActionBlockKind::CspMenuCommand;
                 rec_blk.lhs  = cmd_spec;
                 have_blk     = true;
-                toast_label  = L"Run " + cmd_spec;
             }
 
-            if (!have_blk) return;
-            std::wstring toast;
-            {
-                std::lock_guard<std::mutex> lk(mtx_);
-                if (!recorder_.active || recorder_.paused) return;
-                recorder_.push_block(std::move(rec_blk));
-                toast = L"Rec (" + std::to_wstring(recorder_.captured.size()) + L"): " + toast_label;
-            }
-            // Refresh state-diff baseline immediately so the 120ms poller won't double-record side effects of this command!
-            capture_recorder_baseline();
-            if (toast_enabled_.load(std::memory_order_relaxed)) show_subtle_toast(toast);
-            HWND sh = studio_hwnd_.load(std::memory_order_acquire);
-            if (sh && IsWindow(sh)) PostMessageW(sh, WM_APP + 0x73, 0, 0);
-        } catch (...) {}
+            if (!have_blk) return kNone;
+            std::lock_guard<std::mutex> lk(mtx_);
+            return recorder_.push_block(std::move(rec_blk), now);
+        } catch (...) {
+            return kNone;
+        }
     }
 
     void fire_trigger_async(ActionTriggerKind kind) noexcept {
@@ -4611,6 +5021,11 @@ public:
             last_error_block_idx_ = -1;
             last_error_msg_.clear();
         }
+        struct ScopedRecRun {
+            ExpandedAutoActionsEngine* eng;
+            bool                       on;
+            ~ScopedRecRun() { if (on) eng->on_rec_scope_leave(0u, true); }
+        } rec_run{ this, is_recording_fast() && on_own_action_enter(copy, idx) };
         struct ScopedExecGuard {
             std::atomic<int>& depth;
             explicit ScopedExecGuard(std::atomic<int>& d) noexcept : depth(d) { depth.fetch_add(1, std::memory_order_acq_rel); }
@@ -5306,6 +5721,8 @@ private:
             const uint32_t pal_off = g_csp_structs.pwlayer_folder_flags - 0x14u;
             const uint32_t pal_en  = *reinterpret_cast<const uint32_t*>(layer + pal_off);
             out.color_tag = classify_palette_color_rgb(pal_en, layer[pal_off + 0x07u], layer[pal_off + 0x0Bu], layer[pal_off + 0x0Fu]);
+            out.color_tag_rgb = (static_cast<uint32_t>(layer[pal_off + 0x07u]) << 16) | (static_cast<uint32_t>(layer[pal_off + 0x0Bu]) << 8) |
+                                layer[pal_off + 0x0Fu];
 
             uint32_t t = 0;
             int32_t iv = 0;
@@ -5729,7 +6146,7 @@ private:
             case 0x03E8u: out_key = L"tool.brush_size";       out_val = actions_dsl::format_num(pod.dbl); return true;
             case 0x000Au: out_key = L"tool.opacity";          out_val = std::to_wstring(pod.kind == ToolHolderKind::Uint32 ? static_cast<int32_t>(pod.u32) : pod.i32); return true;
             case 0x0014u: out_key = L"tool.anti_alias";       out_val = anti_alias_label(pod.i32); return true;
-            case 0x001Eu: out_key = L"tool.blend";            out_val = blend_mode_label(pod.i32); return true;
+            case 0x001Eu: out_key = L"tool.blend";            out_val = rec_blend_value(pod.i32); return true;
             case 0x0028u: out_key = L"tool.stabilization";    out_val = std::to_wstring(pod.kind == ToolHolderKind::Uint32 ? static_cast<int32_t>(pod.u32) : pod.i32); return true;
             case 0x03FCu: out_key = L"tool.density";          out_val = std::to_wstring(pod.i32); return true;
             case 0x0406u: out_key = L"tool.hardness";         out_val = std::to_wstring(pod.i32); return true;
@@ -6362,6 +6779,14 @@ private:
         if (v == L"brightness" || v == L"luminosity") return 26;
         if (v == L"through")                       return 30;
         if (v == L"divide")                        return 36;
+        if (v == L"darker color")                  return 6;
+        if (v == L"lighter color")                 return 13;
+        if (v == L"vivid light")                   return 17;
+        if (v == L"linear light")                  return 18;
+        if (v == L"pin light")                     return 19;
+        if (v == L"hard mix")                      return 20;
+        if (v == L"exclusion")                     return 22;
+        if (!v.empty() && v.size() <= 2 && v.find_first_not_of(L"0123456789") == std::wstring::npos) return std::stoi(v);
         return -1;
     }
 
@@ -8195,16 +8620,17 @@ private:
         out_pid = 0;
         out_default_kind = ToolHolderKind::Unknown;
         struct ToolPropSpec { const wchar_t* key; uint32_t pid; ToolHolderKind kind; };
+        // The same ids as read_live_tool_pod_seh() and format_tool_prop_for_recording_seh(); see csp_tool_prop_names.hpp.
         static constexpr ToolPropSpec kSpecs[] = {
             { L"tool.brush_size",         0x03E8u, ToolHolderKind::SLength },
-            { L"tool.opacity",            0x0406u, ToolHolderKind::Int32 },
-            { L"tool.anti_alias",         0x0407u, ToolHolderKind::Int32 },
-            { L"tool.blend",              0x0408u, ToolHolderKind::Int32 },
-            { L"tool.stabilization",      0x041Au, ToolHolderKind::Int32 },
-            { L"tool.density",            0x0427u, ToolHolderKind::Int32 },
-            { L"tool.hardness",           0x0460u, ToolHolderKind::Int32 },
-            { L"tool.color_mixing",       0x046Fu, ToolHolderKind::Uint32 },
-            { L"tool.post_correction",    0x0482u, ToolHolderKind::Uint32 },
+            { L"tool.opacity",            0x000Au, ToolHolderKind::Int32 },
+            { L"tool.anti_alias",         0x0014u, ToolHolderKind::Int32 },
+            { L"tool.blend",              0x001Eu, ToolHolderKind::Int32 },
+            { L"tool.stabilization",      0x0028u, ToolHolderKind::Int32 },
+            { L"tool.density",            0x03FCu, ToolHolderKind::Int32 },
+            { L"tool.hardness",           0x0406u, ToolHolderKind::Int32 },
+            { L"tool.color_mixing",       0x043Eu, ToolHolderKind::Uint32 },
+            { L"tool.post_correction",    0x047Eu, ToolHolderKind::Uint32 },
             { L"tool.vector_eraser",      0x04BCu, ToolHolderKind::Uint32 },
             { L"tool.erase_all_layers",   0x04C4u, ToolHolderKind::Uint32 },
             { L"tool.enable_snap",        0x04CEu, ToolHolderKind::Uint32 },
@@ -8312,15 +8738,15 @@ private:
         bool parsed = false;
 
         if (kind == ToolHolderKind::Int32) {
-            if (pid == 0x0408u) {
+            if (pid == 0x001Eu) {
                 iv = parse_blend_mode_name(lo);
                 parsed = (iv >= 0);
-            } else if (pid == 0x0407u) {
+            } else if (pid == 0x0014u) {
                 iv = parse_anti_alias_name(lo);
                 parsed = (iv >= 0);
             } else if (is_num) {
                 iv = static_cast<int32_t>(std::llround(num));
-                if (pid == 0x0406u || pid == 0x041Au || pid == 0x0427u || pid == 0x0460u) {
+                if (pid == 0x000Au || pid == 0x0028u || pid == 0x03FCu || pid == 0x0406u) {
                     iv = std::clamp(iv, 0, 100);
                 }
                 parsed = true;
@@ -8822,13 +9248,6 @@ private:
         return ok;
     }
 
-    struct ResolvedEvtInfo {
-        std::string  guid;
-        std::string  ascii_lower;
-        std::wstring menu_title;
-        std::wstring replay_spec;
-    };
-
     bool evt_id_reverse_lookup_pod_seh(uint32_t evt_id, wchar_t* guid_out, size_t guid_cap, wchar_t* name_out, size_t name_cap) const noexcept {
         if (guid_out && guid_cap) guid_out[0] = L'\0';
         if (name_out && name_cap) name_out[0] = L'\0';
@@ -8875,6 +9294,31 @@ private:
         return ok;
     }
 
+    // CSP's own list of about 900 commands with their titles, also those outside the menu bar (it fills Shortcut Settings
+    // and the command bar): std::map<event id, info> at *(exe + 0x5E53788), built at start-up by 0x1119940.
+    // Node: +0x00 left, +0x08 parent, +0x10 right, +0x19 nil, +0x20 event id, +0x38 PWString* title (0x1118980).
+    bool find_command_title_seh(uint32_t evt_id, wchar_t* title_out, size_t cap) const noexcept {
+        if (title_out && cap) title_out[0] = L'\0';
+        if (!exe_base_ || !g_sym_table.map_loaded() || evt_id == 0u) return false;
+        __try {
+            const auto* obj = *reinterpret_cast<const uint8_t* const*>(exe_base_ + 0x5E53788ULL);
+            if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000ULL) return false;
+            const auto* head = *reinterpret_cast<const uint8_t* const*>(obj);
+            if (!head || reinterpret_cast<uintptr_t>(head) < 0x10000ULL) return false;
+            const uint8_t* cur = *reinterpret_cast<const uint8_t* const*>(head + 0x08);
+            for (int guard = 0; guard < 64 && cur && reinterpret_cast<uintptr_t>(cur) >= 0x10000ULL && cur[0x19] == 0; ++guard) {
+                const uint32_t key = *reinterpret_cast<const uint32_t*>(cur + 0x20);
+                if (key == evt_id) {
+                    const auto* str = *reinterpret_cast<const uint8_t* const*>(cur + 0x38);
+                    size_t len = 0;
+                    return str && read_pwstring_pod_seh(str, title_out, cap, len) && len > 0;
+                }
+                cur = *reinterpret_cast<const uint8_t* const*>(cur + (evt_id < key ? 0x00 : 0x10));
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        return false;
+    }
+
     static std::wstring clean_menu_display_title(const std::wstring& raw) {
         const size_t tab_pos = raw.find(L'\t');
         const std::wstring s = (tab_pos != std::wstring::npos) ? raw.substr(0, tab_pos) : raw;
@@ -8893,6 +9337,19 @@ private:
         return actions_dsl::normalize_spaces_w(out);
     }
 
+    // "Title [exact command]". Titles alone are not enough to play a step back: "Flip Horizontal" is a layer, a canvas and a
+    // view command.
+    static std::wstring make_replay_spec(const ResolvedEvtInfo& info, const std::string& ascii) {
+        static constexpr const char* kGuidCsp = "742DEA58-ED6B-4402-BC11-20DFC6D08040";
+        static constexpr const char* kGuidPw  = "E79C2AC5-BC3F-4838-9E87-F49B629F84B5";
+        std::wstring tag;
+        if (_stricmp(info.guid.c_str(), kGuidCsp) == 0)      tag = L"csp:";
+        else if (_stricmp(info.guid.c_str(), kGuidPw) == 0)  tag = L"pw:";
+        else                                                 tag = std::wstring(info.guid.begin(), info.guid.end()) + L":";
+        tag.append(ascii.begin(), ascii.end());
+        return info.menu_title.empty() ? tag : (info.menu_title + L" [" + tag + L"]");
+    }
+
     bool resolve_evt_id_cached(uint32_t evt_id, ResolvedEvtInfo& out) const {
         if (evt_id == 0u) return false;
         {
@@ -8908,44 +9365,20 @@ private:
         if (!evt_id_reverse_lookup_pod_seh(evt_id, gbuf, 96, nbuf, 160)) return false;
 
         ResolvedEvtInfo info{};
+        std::string ascii; // as CSP spells it: 441 of its names have capitals
         for (size_t i = 0; gbuf[i]; ++i) info.guid.push_back(static_cast<char>(gbuf[i] & 0x7F));
         for (size_t i = 0; nbuf[i]; ++i) {
             char c = static_cast<char>(nbuf[i] & 0x7F);
+            ascii.push_back(c);
             if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
             info.ascii_lower.push_back(c);
         }
 
         wchar_t tbuf[192]{};
-        if (find_menu_title_by_evt_seh(evt_id, tbuf, 192)) {
+        if (find_menu_title_by_evt_seh(evt_id, tbuf, 192) || find_command_title_seh(evt_id, tbuf, 192)) {
             info.menu_title = clean_menu_display_title(tbuf);
         }
-
-        static constexpr const char* kGuidCsp = "742DEA58-ED6B-4402-BC11-20DFC6D08040";
-        static constexpr const char* kGuidPw  = "E79C2AC5-BC3F-4838-9E87-F49B629F84B5";
-        std::wstring spec_tag;
-        if (_stricmp(info.guid.c_str(), kGuidCsp) == 0) {
-            spec_tag.assign(info.ascii_lower.begin(), info.ascii_lower.end());
-        } else if (_stricmp(info.guid.c_str(), kGuidPw) == 0) {
-            spec_tag = L"pw:" + std::wstring(info.ascii_lower.begin(), info.ascii_lower.end());
-        } else {
-            spec_tag = std::wstring(info.guid.begin(), info.guid.end()) + L":" +
-                       std::wstring(info.ascii_lower.begin(), info.ascii_lower.end());
-        }
-
-        if (!info.menu_title.empty()) {
-            // Verify whether plain menu title uniquely resolves to this exact evt_id; otherwise append [spec_tag] for zero ambiguity!
-            bool title_unique = false;
-            BoostSharedPtr root{ nullptr, nullptr };
-            if (acquire_main_menu_seh(root) && root.ptr) {
-                uint32_t part = 0;
-                const uint32_t found = walk_menu_find_cmd_id(root.ptr, normalize_menu_label(info.menu_title), 0, part);
-                release_sp_seh(root);
-                title_unique = (found == evt_id && _stricmp(info.guid.c_str(), kGuidCsp) == 0);
-            }
-            info.replay_spec = title_unique ? info.menu_title : (info.menu_title + L" [" + spec_tag + L"]");
-        } else {
-            info.replay_spec = spec_tag;
-        }
+        info.replay_spec = make_replay_spec(info, ascii);
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -8964,6 +9397,7 @@ private:
         int32_t        layer_blend      = 0;
         int32_t        layer_opacity    = 100;
         LayerColorTag  layer_color_tag  = LayerColorTag::None;
+        uint32_t       layer_tag_rgb    = 0u;      // 0xRRGGBB
         LayerExprColor layer_expr_color = LayerExprColor::Color;
         bool           layer_visible    = true;
         bool           layer_mask_en    = false;
@@ -8997,6 +9431,18 @@ private:
 
     void read_recorder_state_snap(RecorderLiveStateSnap& out) const {
         out = {};
+        if (rec_test_) {
+            out.layer_uuid.lo = rec_test_->layer;
+            out.layer_uuid.hi = 1ULL;
+            out.layer_name    = rec_test_->layer_name;
+            out.layer_blend   = rec_test_->layer_blend;
+            out.layer_opacity = rec_test_->layer_opacity;
+            out.layer_visible = rec_test_->layer_visible;
+            out.has_color     = true;
+            out.main_r = rec_test_->main_r; out.main_g = rec_test_->main_g; out.main_b = rec_test_->main_b;
+            out.valid = true;
+            return;
+        }
         BoostSharedPtr lsp{};
         LayerSnapshot lsnap{};
         std::wstring lpname;
@@ -9009,6 +9455,7 @@ private:
                 out.layer_blend      = lsnap.blend_mode;
                 out.layer_opacity    = ex.opacity_pct;
                 out.layer_color_tag  = lsnap.color_tag;
+                out.layer_tag_rgb    = lsnap.color_tag_rgb;
                 out.layer_expr_color = lsnap.expr_color;
                 out.layer_visible    = ex.visible;
                 out.layer_mask_en    = ex.mask_enabled;
@@ -9046,49 +9493,54 @@ private:
     }
 
     void capture_recorder_baseline() {
-        if (!is_recording_fast()) return;
+        if (!rec_ready()) return;
         RecorderLiveStateSnap snap{};
         read_recorder_state_snap(snap);
         std::lock_guard<std::mutex> lk(mtx_);
         rec_baseline_ = std::move(snap);
     }
 
-    void poll_recorder_state_diff() {
-        if (!is_recording_fast()) return;
-        if (in_action_exec_.load(std::memory_order_relaxed) > 0) return;
-        if (internal_setting_state_.load(std::memory_order_acquire)) return;
-        if (internal_selecting_layer_.load(std::memory_order_acquire)) return;
-        if (internal_dispatching_cmd_.load(std::memory_order_acquire)) return;
+    // Layer, colour, timeline and view changes made in palettes reach no hook with their value: compare with the last look.
+    // Returns the steps that were added or changed.
+    std::vector<size_t> rec_poll_changes() {
+        std::vector<size_t> touched;
+        if (!rec_ready() || rec_scope_.depth > 0) return touched;
+        if (in_action_exec_.load(std::memory_order_relaxed) > 0) return touched;
+        if (internal_setting_state_.load(std::memory_order_acquire)) return touched;
+        if (internal_selecting_layer_.load(std::memory_order_acquire)) return touched;
+        if (internal_dispatching_cmd_.load(std::memory_order_acquire)) return touched;
 
         RecorderLiveStateSnap cur{};
         read_recorder_state_snap(cur);
-        if (!cur.valid) return;
+        if (!cur.valid) return touched;
 
-        std::wstring last_toast;
-        bool any_recorded = false;
+        const uint64_t now = GetTickCount64();
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            if (!recorder_.active || recorder_.paused) return;
+            if (!recorder_.active || recorder_.paused) return touched;
             if (!rec_baseline_.valid) {
                 rec_baseline_ = std::move(cur);
-                return;
+                return touched;
             }
             const auto& prev = rec_baseline_;
             auto emit = [&](const wchar_t* key, const std::wstring& val) {
-                recorder_.record_state_set(key, val);
-                last_toast = L"Rec (" + std::to_wstring(recorder_.captured.size()) + L"): Set " +
-                             actions_dsl::friendly_subject(key) + L" = " + val;
-                any_recorded = true;
+                const size_t idx = recorder_.record_state_set(key, val, now);
+                if (std::find(touched.begin(), touched.end(), idx) == touched.end()) touched.push_back(idx);
             };
             auto bstr = [](bool b) -> std::wstring { return b ? L"true" : L"false"; };
 
             // 1) Layer property / mask / rename edits (only when staying on the SAME layer UUID!)
             if (cur.layer_uuid.valid() && prev.layer_uuid.valid() && cur.layer_uuid == prev.layer_uuid) {
-                if (cur.layer_name != prev.layer_name && !cur.layer_name.empty()) emit(L"layer.name", cur.layer_name);
+                if (cur.layer_name != prev.layer_name && !cur.layer_name.empty()) emit(L"layer.name", rec_quoted(cur.layer_name));
                 if (cur.layer_visible != prev.layer_visible)     emit(L"layer.visible", bstr(cur.layer_visible));
                 if (cur.layer_opacity != prev.layer_opacity)     emit(L"layer.opacity", std::to_wstring(cur.layer_opacity));
-                if (cur.layer_blend != prev.layer_blend)         emit(L"layer.blend", blend_mode_label(cur.layer_blend));
-                if (cur.layer_color_tag != prev.layer_color_tag) emit(L"layer.color_tag", color_tag_label(cur.layer_color_tag));
+                if (cur.layer_blend != prev.layer_blend)         emit(L"layer.blend", rec_blend_value(cur.layer_blend));
+                if (cur.layer_color_tag != prev.layer_color_tag ||
+                    (cur.layer_color_tag == LayerColorTag::Custom && cur.layer_tag_rgb != prev.layer_tag_rgb)) {
+                    wchar_t hex[16]{};
+                    std::swprintf(hex, 16, L"#%06X", cur.layer_tag_rgb & 0xFFFFFFu);
+                    emit(L"layer.color_tag", cur.layer_color_tag == LayerColorTag::Custom ? hex : color_tag_label(cur.layer_color_tag));
+                }
                 if (cur.layer_expr_color != prev.layer_expr_color) emit(L"layer.expr_color", expr_color_label(cur.layer_expr_color));
                 const uint32_t tdiff = cur.layer_toggles ^ prev.layer_toggles;
                 if (tdiff & kToggleLockLayer)        emit(L"layer.locked",      bstr((cur.layer_toggles & kToggleLockLayer) != 0));
@@ -9144,11 +9596,8 @@ private:
             }
             rec_baseline_ = std::move(cur);
         }
-        if (any_recorded) {
-            if (toast_enabled_.load(std::memory_order_relaxed)) show_subtle_toast(last_toast);
-            HWND sh = studio_hwnd_.load(std::memory_order_acquire);
-            if (sh && IsWindow(sh)) PostMessageW(sh, WM_APP + 0x73, 0, 0);
-        }
+        for (const size_t idx : touched) rec_note_step(idx);
+        return touched;
     }
 
     // Real native CSP menu command execution (exact [evt_spec] + built-in verified event IDs + full Root Menu walker + raw event ID!)
@@ -9345,6 +9794,21 @@ private:
             const BoostSharedPtr* sp = fn_act_set_at_(set_obj, idx);
             return (sp && sp->ptr) ? reinterpret_cast<const uint8_t*>(sp->ptr) : nullptr;
         } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+    }
+
+    bool read_auto_action_names(int32_t set_idx, int32_t act_idx, std::wstring& set_name, std::wstring& act_name) const {
+        uint8_t* beg = nullptr;
+        uint8_t* end = nullptr;
+        if (!read_auto_action_sets_seh(beg, end)) return false;
+        const int32_t set_cnt = static_cast<int32_t>((end - beg) / 0x128);
+        if (set_idx < 0 || set_idx >= set_cnt || set_cnt > 512 || act_idx < 0) return false;
+        uint8_t* set_obj = beg + static_cast<ptrdiff_t>(set_idx) * 0x128 + 0x38;
+        if (act_idx >= get_auto_action_count_seh(set_obj)) return false;
+        const uint8_t* act = get_auto_action_at_seh(set_obj, act_idx);
+        if (!act) return false;
+        read_pwstring_safe(set_obj + 0x30, set_name);
+        read_pwstring_safe(act + 0x30, act_name);
+        return !act_name.empty();
     }
 
     bool run_auto_action_idx_seh(int32_t run_s, int32_t run_a) const noexcept {
@@ -10982,7 +11446,7 @@ private:
             return 0;
         }
         if (self && msg == WM_TIMER && wp == kTimerRecorderPoll) {
-            self->poll_recorder_state_diff();
+            self->rec_flush_pending();
             return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -14235,6 +14699,11 @@ private:
     uint64_t      last_rec_brush_size_tick_ = 0;
     uint64_t      last_rec_tl_cmd_tick_     = 0;
     RecorderLiveStateSnap                          rec_baseline_{};
+    RecScope              rec_scope_{};                  // UI thread, like the three below
+    std::wstring          rec_tool_uuid_;                // the tool the recording knows about
+    bool                  rec_in_tool_select_ = false;
+    DWORD                 rec_tid_ = 0u;
+    const RecTestState*   rec_test_ = nullptr;
     std::vector<ToolHistoryEntry>                  tool_history_;
     std::unordered_map<std::wstring, std::wstring> persistent_vars_;
     mutable std::unordered_map<uint32_t, ResolvedEvtInfo> evt_rev_cache_;
