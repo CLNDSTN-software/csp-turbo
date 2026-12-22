@@ -38,8 +38,11 @@ if layer.name equals "Lineart" exact_case=1
 
 ### Action recording and native shortcuts
 
-- **Record** captures live Clip Studio Paint menu commands, sub-tool switches, layer selections, layer property changes, color changes, timeline edits, and view toggle changes directly into blocks.
-- Consecutive edits to the same property (such as dragging an opacity slider) and consecutive sub-tool switches while picking a brush are coalesced into a single step. Pressing `Ctrl+Z` while recording pops the last recorded step.
+- **Record** captures live Clip Studio Paint menu commands, sub-tool switches, tool settings, layer selections, layer property changes, color changes, timeline edits, and view toggle changes directly into blocks. Auto actions you play from Clip Studio Paint's palette and your own Actions+ actions are recorded as one step each.
+- One command is one step: a layer it selects, a frame it moves to, or a setting it changes is not recorded a second time.
+- Consecutive edits to the same property (such as dragging an opacity slider) and consecutive sub-tool switches while picking a brush are coalesced into a single step. Pressing `Ctrl+Z` while recording removes the step that made the undone change, and `Ctrl+Y` puts it back. Undoing something that is not a step, such as a brush stroke, removes nothing.
+- Not recorded: brush strokes, zooming and rotating the view, showing or hiding palettes, the values you choose in a dialog, and changes to a layer that is not the selected one (such as its eye icon).
+- `csp_turbo_actions.log` lists every recorded step (`[REC]`) and why something was left out (`[REC_SKIP]`).
 - Actions+ registers each action into Clip Studio Paint's native **File -> Shortcut Settings...** dialog under its menu category, so you can bind any action to a native Clip Studio Paint shortcut key or stylus button.
 
 ---
@@ -809,7 +812,7 @@ csp_cmd "<menu_command_or_event_spec>"
 
 Executes any Clip Studio Paint menu command on the UI thread using four resolution stages in order:
 
-1. **Recorded bracket tag or namespace spec:** `"Display Title [evt_spec]"`, `"csp:<ascii_id>"`, `"pw:<ascii_id>"`, or `"<GUID>:<ascii_id>"`. Recorded actions append `[evt_spec]` automatically whenever a menu title is ambiguous.
+1. **Recorded bracket tag or namespace spec:** `"Display Title [evt_spec]"`, `"csp:<ascii_id>"`, `"pw:<ascii_id>"`, or `"<GUID>:<ascii_id>"`. Recorded steps always end in `[evt_spec]`, because several commands share a title. The block shows the title only.
 2. **Built-in fast command table** (case-insensitive, picks dialog-free variants automatically):
    - Layer: `New Raster Layer` (`New Layer`), `New Vector Layer`, `New Layer Folder` (`New Folder`), `Create folder and insert layer`, `Duplicate Layer`, `Delete Layer`, `Merge with layer below` (`Merge Down`), `Merge selected layers`, `Merge visible`, `Flatten Image`, `Rasterize`
    - Edit and Selection: `Clear` (`Delete`), `Clear outside selection`, `Fill`, `Deselect`, `Invert selected area` (`Invert Selection`), `Select All`, `Undo`, `Redo`, `Cut`, `Copy`, `Paste`

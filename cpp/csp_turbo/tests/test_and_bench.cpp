@@ -4584,8 +4584,9 @@ static int run_expanded_auto_actions_tests() {
         rec.record_layer_prop(L"Opacity", L"80%");
         rec.record_layer_prop(L"Opacity", L"60%");
         rec.record_layer_prop(L"Opacity", L"45%");     // Coalesces into 1 Opacity 45% step!
-        rec.record_menu_cmd(L"Delete Layer");
-        const bool popped = rec.record_undo_pop();     // Ctrl+Z removes accidental Delete Layer!
+        const int entry = 0;
+        rec.link_edit({ rec.record_menu_cmd(L"Delete Layer") }, &entry);
+        const bool popped = rec.undo_edit(&entry);     // Ctrl+Z removes accidental Delete Layer!
 
         ExpandedAutoAction target;
         target.name = L"Recorded Test";
@@ -6698,7 +6699,9 @@ static int run_wave_b_audit_tests() {
             ok = ok && (rec.captured[0].kind == ActionBlockKind::SetState && rec.captured[0].lhs == L"tool.brush_size" && rec.captured[0].rhs == L"25");
             ok = ok && (rec.captured[1].kind == ActionBlockKind::SetState && rec.captured[1].lhs == L"layer.opacity" && rec.captured[1].rhs == L"45");
         }
-        ok = ok && rec.record_undo_pop() && (rec.captured.size() == 1);
+        const int entry = 0, stroke = 0;
+        rec.link_edit({ 1u }, &entry);
+        ok = ok && !rec.undo_edit(&stroke) && rec.undo_edit(&entry) && (rec.captured.size() == 1);
 
         if (!ok) {
             std::printf("  [FAIL] v3.7.24 Organized Blocks, Get/Set State & Full Recorder tests failed!\n");
@@ -37413,6 +37416,7 @@ static int run_light_table_select_layer_tests() {
 
 #include "e82_gpu_cpu_opt_tests.hpp" // E82 CPU-bottleneck / VRAM pass (V1-V7, --gpu-cpu-opt)
 #include "cel_flip_flicker_tests.hpp" // Cel-flip PlaybackLease / settle / preplan regression (F1-F6, --cel-flip-flicker)
+#include "actions_recording_tests.hpp"
 #include "crash_hardening_tests.hpp" // CrashShield, FatalCrashLatch, .ctem + child crash suite (T1-T8, C1-C6)
 
 int main(int argc, char** argv) {
@@ -37432,6 +37436,13 @@ int main(int argc, char** argv) {
             std::printf(fcf == 0 ? "ALL CEL-FLIP FLICKER TESTS PASSED\n" : "CEL-FLIP FLICKER: %d failures\n", fcf);
             pool.shutdown();
             return fcf == 0 ? 0 : 1;
+        }
+        if (std::strcmp(argv[i], "--actions-recording") == 0) {
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int frec = report_suite_fails("run_actions_recording_tests", actions_recording_tests::run_actions_recording_tests());
+            std::printf(frec == 0 ? "ALL ACTIONS RECORDING TESTS PASSED\n" : "ACTIONS RECORDING: %d failures\n", frec);
+            pool.shutdown();
+            return frec == 0 ? 0 : 1;
         }
         if (std::strcmp(argv[i], "--crash-hardening") == 0) {
             std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -37673,6 +37684,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_rotate_double_tap_reset_tests", run_rotate_double_tap_reset_tests());
     fails += report_suite_fails("run_pan_rotate_overlay_nav_tests", run_pan_rotate_overlay_nav_tests());
     fails += report_suite_fails("run_cel_flip_flicker_tests", cel_flip_flicker_tests::run_cel_flip_flicker_tests());
+    fails += report_suite_fails("run_actions_recording_tests", actions_recording_tests::run_actions_recording_tests());
     fails += report_suite_fails("run_crash_hardening_tests", crash_hardening_tests::run_crash_hardening_tests(argv[0]));
     fails += report_suite_fails("run_fuzz_edge_tests", fuzz_edge::run_fuzz_edge_tests(1u)); // fast seeded fuzz pass (--fuzz-heavy = 10x)
     if (fails != 0) {

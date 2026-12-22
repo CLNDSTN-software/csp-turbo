@@ -10,8 +10,8 @@ Target: CSP-Turbo `v3.6.0` on Clip Studio Paint `5.2.1.0`. Starts in **Window ->
   - Click **Record**, perform normal actions in Clip Studio Paint (new layer, blend mode, opacity, tool switch, menu commands, CSP auto-actions, or CSP-Turbo custom tools), and CSP-Turbo captures each step in order and constructs editable natural-language blocks automatically.
   - **Smart Cleanup while Recording:**
     - Merges repeated slider drags/tweaks (e.g. Opacity `100% -> 70% -> 45%` becomes one `Change Opacity to 45%` block).
-    - Ignores camera pan/zoom/rotate, and automatically pops the last recorded block if the user presses `Ctrl+Z` while recording.
-    - **Smart Trigger Suggestion:** if a recording starts by clicking a layer then picking a tool, offers 1-click conversion into an `When I select a layer` trigger rule.
+    - Ignores camera pan/zoom/rotate, and ties each block to the undo entries it made: `Ctrl+Z` removes exactly that block, `Ctrl+Y` restores it.
+    - A recording that starts with a layer click and a tool stays a plain list of steps. It is never turned into a `When I select a layer` rule by itself.
     - **Pause / Resume & Insert At Cursor:** pause recording mid-flow or insert newly recorded steps between existing blocks.
 - **Natural-Language Nested C-Blocks (Zero Code Syntax in Visual Mode + Optional Script View):**
   - Visually reads top-to-bottom like structured code using plain English sentences with zero braces/operators in Visual Mode.
