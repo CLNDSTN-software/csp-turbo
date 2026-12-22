@@ -1646,7 +1646,41 @@ inline bool ascii_only(std::string_view v) noexcept {
     return true;
 }
 inline bool csp_known_name(std::string_view comp) noexcept {
-    return ascii_only(comp) && (istarts(comp, "csp_") || istarts(comp, "CSP-Turbo") || istarts(comp, "CLIPStudio"));
+    if (!ascii_only(comp) || comp.empty()) return false;
+    std::string_view ext;
+    const bool has_ext = split_ext(comp, ext);
+    if (has_ext && is_artwork_ext(ext)) return false;
+    static constexpr const char* kExactKnownNames[] = {
+        "CLIPStudioPaint.exe", "CLIPStudio.exe",
+        "CSP-Turbo.dll", "CSP-Turbo-Core.dll", "CSP-Turbo-Setup.exe",
+        "csp_turbo.ini", "csp_turbo_init.log", "csp_turbo_stats.log",
+        "csp_turbo_profile.log", "csp_turbo_loader.log", "csp_turbo_crash.log",
+        "csp_turbo_frame_trace.csv", "csp_turbo_slow_pin.log", "csp_turbo_actions.ini",
+        "csp_turbo_auto_tool.ini", "csp_turbo_brush_locks.ini", "csp_turbo_command_bar.ini",
+        "csp_turbo_dock_layout.ini", "csp_turbo_history.db", "csp_turbo_bug_report.txt",
+        "csp_turbo_hot_reload.log", "csp_turbo_panel.ini", "csp_turbo_timeline.log",
+        "csp_turbo_init.log.prev", "csp_turbo_stats.log.prev", "csp_turbo_loader.log.prev",
+    };
+    for (const char* k : kExactKnownNames) {
+        if (ieq(comp, k)) return true;
+    }
+    // Exact symbol map filename: "csp_<8 hex chars>.map" (e.g. csp_7bc7853a.map)
+    if (comp.size() == 16u && istarts(comp, "csp_") && iends(comp, ".map")) {
+        bool all_hex = true;
+        for (size_t i = 4u; i < 12u; ++i) {
+            if (!std::isxdigit(static_cast<unsigned char>(comp[i]))) { all_hex = false; break; }
+        }
+        if (all_hex) return true;
+    }
+    // Hot-reload shadow DLL: "CSP-Turbo-Core.gen<digits>.dll"
+    if (istarts(comp, "CSP-Turbo-Core.gen") && iends(comp, ".dll") && comp.size() > 22u) {
+        bool all_dig = true;
+        for (size_t i = 18u; i + 4u < comp.size(); ++i) {
+            if (!detail::is_digit(comp[i])) { all_dig = false; break; }
+        }
+        if (all_dig) return true;
+    }
+    return false;
 }
 // "\<REDACTED>.ext", "\<kept csp name>", or "" for a directory.
 inline std::string redacted_tail(std::string_view comp, bool dir_marker) {
