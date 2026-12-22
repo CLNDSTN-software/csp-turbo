@@ -131,6 +131,18 @@ inline int run_actions_recording_tests() {
         undo(2, 60);
         is(eng.test_rec_end(), L"Set layer opacity = 60|", "undoing the second of two changes gives the step its first value back");
     }
+    // 3b. A colour is never undone, so a stroke reported with it does not own it; quick commands can share an entry.
+    {
+        start();
+        st.main_r = 0xFF;
+        eng.on_undo_entry_added(entry(0), true);              // a stroke before the next poll
+        undo(0, 100);
+        chk(eng.test_rec_steps() == 1u, "undoing a stroke keeps the colour picked just before it");
+        command(kNewLayer, [&] { eng.on_undo_entry_added(entry(1), true); });
+        command(kFlipLayer, [&] { eng.on_undo_entry_added(entry(9), false); }); // merged into entry 1
+        undo(1, 100);
+        is(eng.test_rec_end(), L"Set main color hex = #FF0000|", "one undo of two merged commands removes both steps");
+    }
     // 4. What a command changes along the way is part of the command.
     {
         start();
@@ -200,17 +212,16 @@ inline int run_actions_recording_tests() {
         start();
         ExpandedAutoAction own{};
         own.name = L"Shade";
-        const auto run = [&](size_t idx) {
-            const bool on = eng.on_own_action_enter(own, idx);
+        const auto run = [&](size_t idx, bool by_hand) {
+            const bool on = eng.on_own_action_enter(own, idx, by_hand);
             st.layer_opacity -= 10;
             eng.on_undo_entry_added(entry(static_cast<int>(idx)), true);
             if (on) eng.on_rec_scope_leave(0u, true);
         };
-        run(3u);
-        own.trigger = ActionTriggerKind::OnKeyUp;
-        run(4u);
-        own.trigger = ActionTriggerKind::ManualHotkey;
-        run(99u);                                             // the action being recorded: a step would call itself
+        own.trigger = ActionTriggerKind::OnLayerSelected;     // played by hand all the same
+        run(3u, true);
+        run(4u, false);
+        run(99u, true);                                       // the action being recorded: a step would call itself
         is(eng.test_rec_end(), L"Run another action \"Shade\"|", "running one of your own actions is one step");
     }
     // 8. Names, and commands that are not steps.
@@ -264,6 +275,21 @@ inline int run_actions_recording_tests() {
         const auto v = eng.test_rec_end();
         actions_dsl::EvalContext ctx{};
         chk(v.size() == 1u && actions_dsl::eval_expr(v[0].rhs, ctx) == L"A + B", "a layer called \"A + B\" stays \"A + B\"");
+    }
+    // 10b. The tool group survives Script mode, and scripts without one still load.
+    {
+        ExpandedAutoAction a{};
+        ActionBlock b{};
+        b.kind = Kind::SwitchSubTool; b.lhs = L"2E044F1CBF694F34A5C5B1B31F72125D"; b.op = L"Markers (new)"; b.rhs = L"Marker";
+        a.blocks.push_back(b);
+        const std::wstring script = actions_dsl::serialize_to_script(a);
+        auto back = actions_dsl::parse_from_script(script);
+        chk(back.size() == 1u && back[0].op == b.op && back[0].lhs == b.lhs && back[0].rhs == b.rhs, "the group is part of the script");
+        chk(actions_dsl::validate_script(script).empty(), "the script checker knows the group");
+        b.op.clear();
+        a.blocks[0] = b;
+        back = actions_dsl::parse_from_script(actions_dsl::serialize_to_script(a));
+        chk(back.size() == 1u && back[0].op.empty() && back[0].lhs == b.lhs && back[0].rhs == b.rhs, "a script without a group loads as before");
     }
     // 11. A recording that starts with a layer and a tool stays a list of steps.
     {
