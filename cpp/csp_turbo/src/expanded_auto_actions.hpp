@@ -2277,7 +2277,9 @@ inline std::wstring serialize_to_script(const ExpandedAutoAction& act) {
             case ActionBlockKind::CallSubAction:
                 out += L"call_action \"" + b.lhs + L"\"\r\n"; break;
             case ActionBlockKind::SwitchSubTool:
-                out += L"select_subtool \"" + b.rhs + L"\"" + (b.lhs.empty() ? L"" : (L" uuid=" + b.lhs)) + L"\r\n"; break;
+                out += L"select_subtool \"" + b.rhs + L"\"" + (b.lhs.empty() ? L"" : (L" uuid=" + b.lhs));
+                if (!b.op.empty() && b.op.find(L'"') == std::wstring::npos) out += L" group=\"" + b.op + L"\"";
+                out += L"\r\n"; break;
             case ActionBlockKind::LayerOp:
                 out += L"layer_op " + b.lhs + L" = \"" + b.rhs + L"\"\r\n"; break;
             case ActionBlockKind::CspMenuCommand:
@@ -2471,6 +2473,10 @@ inline std::vector<ActionBlock> parse_from_script(const std::wstring& script) {
             b.kind = ActionBlockKind::CallSubAction; b.lhs = unquote_w(rest);
         } else if (kw == L"select_subtool") {
             b.kind = ActionBlockKind::SwitchSubTool;
+            if (const size_t g = rest.rfind(L" group=\""); g != std::wstring::npos && rest.back() == L'"' && g + 8 < rest.size()) {
+                b.op = rest.substr(g + 8, rest.size() - g - 9); // shown only: which of several tools with this name
+                rest = trim_w(rest.substr(0, g));
+            }
             size_t u = rest.find(L"uuid=");
             if (u != std::wstring::npos) {
                 b.rhs = unquote_w(rest.substr(0, u));
@@ -2943,6 +2949,7 @@ struct ActionRecorder {
     struct Undone   { StepEdit edit; bool whole_step = false; size_t index = 0; ActionBlock block; };
     std::vector<StepMeta> meta;     // same length as captured
     std::vector<Undone>   undone;   // for Ctrl+Y
+    const void*           top_entry = nullptr; // the newest undo entry, null when unknown (after Ctrl+Z)
 
     void start(size_t action_idx, size_t at_cursor) {
         active                   = true;
@@ -2956,6 +2963,7 @@ struct ActionRecorder {
         captured.clear();
         meta.clear();
         undone.clear();
+        top_entry = nullptr;
     }
 
     void pause()  noexcept { if (active) paused = true; }
@@ -3005,18 +3013,32 @@ struct ActionRecorder {
         }
     }
 
-    // CSP merged a further change into the entry it already had (dragging a slider): the entry now stands for the new value.
-    void refresh_edit_values(const std::vector<size_t>& steps) {
+    // CSP merged a further change into the entry on top (dragging a slider, two quick commands): these steps belong to that
+    // entry as well, with the value they have now.
+    void share_top_edit(const std::vector<size_t>& steps) {
+        if (!top_entry) return;
         meta.resize(captured.size());
         for (const size_t idx : steps) {
-            if (idx < captured.size() && !meta[idx].edits.empty()) meta[idx].edits.back().value = captured[idx].rhs;
+            if (idx >= captured.size()) continue;
+            auto& ed = meta[idx].edits;
+            if (!ed.empty() && ed.back().entry == top_entry) ed.back().value = captured[idx].rhs;
+            else ed.push_back({ top_entry, captured[idx].rhs });
         }
+    }
+
+    // CSP's undo history holds layer and timeline changes. Colours, tools and the view are never undone, so a brush stroke
+    // that is reported together with one of them does not own it.
+    bool can_be_undone(size_t idx) const {
+        if (idx >= captured.size()) return false;
+        const auto& b = captured[idx];
+        return b.kind != ActionBlockKind::SetState || b.lhs.rfind(L"layer.", 0) == 0 || b.lhs.rfind(L"timeline.", 0) == 0;
     }
 
     // A new entry can reuse the address of one that is gone; and any new edit ends CSP's redo history.
     void on_new_edit(const void* entry) {
         forget_edit(entry);
         undone.clear();
+        if (entry) top_entry = entry;
     }
 
     void forget_edit(const void* entry) {
@@ -3026,6 +3048,7 @@ struct ActionRecorder {
     void forget_all_edits() {
         for (auto& m : meta) m.edits.clear();
         undone.clear();
+        top_entry = nullptr;
     }
 
     // The value of the step is newer than the last undo entry it is tied to (a slider CSP commits a moment later).
@@ -3037,6 +3060,7 @@ struct ActionRecorder {
     // Ctrl+Z took `entry` back. True when a step was removed or got its earlier value back.
     bool undo_edit(const void* entry) {
         if (!active || !entry) return false;
+        top_entry = nullptr;
         meta.resize(captured.size());
         bool changed = false;
         for (size_t i = captured.size(); i-- > 0;) {
@@ -3064,6 +3088,7 @@ struct ActionRecorder {
     // Ctrl+Y brought `entry` back.
     bool redo_edit(const void* entry) {
         if (!active || !entry) return false;
+        top_entry = entry;
         meta.resize(captured.size());
         bool changed = false;
         for (size_t n = undone.size(); n-- > 0;) {
@@ -4108,6 +4133,7 @@ public:
         bool                     has_block = false;  // record `block` instead of the command
         ActionBlock              block;
         std::vector<const void*> edits;              // undo entries CSP made meanwhile
+        bool                     merged = false;     // ... or it merged the change into the entry before
     };
 
     bool rec_ready() const noexcept { return is_recording_fast() && GetCurrentThreadId() == rec_tid_; }
@@ -4137,11 +4163,9 @@ public:
         }
     }
 
-    // One of the user's own Actions+ actions starts (idx: its place in the list).
-    bool on_own_action_enter(const ExpandedAutoAction& act, size_t idx) {
+    // One of the user's own Actions+ actions starts (idx: its place in the list; by_hand: Play or its shortcut, not a trigger).
+    bool on_own_action_enter(const ExpandedAutoAction& act, size_t idx, bool by_hand) {
         if (!rec_ready() || in_action_exec_.load(std::memory_order_relaxed) > 0) return false;
-        const bool by_hand = act.trigger == ActionTriggerKind::ManualHotkey || act.trigger == ActionTriggerKind::OnKeyDown ||
-                             act.trigger == ActionTriggerKind::OnKeyDoubleTap;
         size_t target = 0;
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -4189,6 +4213,7 @@ public:
             if (idx != actions_dsl::ActionRecorder::kNoStep) {
                 {
                     std::lock_guard<std::mutex> lk(mtx_);
+                    if (s.merged && s.edits.empty()) recorder_.share_top_edit({ idx });
                     for (const void* entry : s.edits) recorder_.link_edit({ idx }, entry);
                 }
                 rec_note_step(idx);
@@ -4208,11 +4233,13 @@ public:
                 recorder_.on_new_edit(is_new ? entry : nullptr);
             }
             if (rec_scope_.depth > 0) {
-                if (is_new && rec_scope_.edits.size() < 256u) rec_scope_.edits.push_back(entry);
+                if (!is_new) rec_scope_.merged = true;
+                else if (rec_scope_.edits.size() < 256u) rec_scope_.edits.push_back(entry);
                 return;
             }
             std::vector<size_t> steps = rec_poll_changes();
             std::lock_guard<std::mutex> lk(mtx_);
+            std::erase_if(steps, [&](size_t idx) { return !recorder_.can_be_undone(idx); });
             if (steps.empty() && !recorder_.captured.empty()) {
                 // The poll may have seen the new value before CSP committed it (dragging a slider).
                 const size_t last = recorder_.captured.size() - 1;
@@ -4222,7 +4249,7 @@ public:
                     steps.push_back(last);
                 }
             }
-            if (!is_new)             recorder_.refresh_edit_values(steps);
+            if (!is_new)             recorder_.share_top_edit(steps);
             else if (!steps.empty()) recorder_.link_edit(steps, entry); // else a brush stroke or the like: no step owns it
         } catch (...) {}
     }
@@ -4257,6 +4284,7 @@ public:
     }
 
     void rec_open_scope(const ActionBlock* block) {
+        ActionBlock copy = block ? *block : ActionBlock{}; // before the depth goes up: a copy can throw
         if (rec_scope_.depth > 0) {
             ++rec_scope_.depth;
         } else {
@@ -4266,7 +4294,7 @@ public:
         }
         if (block && !rec_scope_.has_block) {
             rec_scope_.has_block = true;
-            rec_scope_.block     = *block;
+            rec_scope_.block     = std::move(copy);
         }
     }
 
@@ -4361,9 +4389,7 @@ public:
         const std::wstring l = blend_mode_label(bm);
         return parse_blend_mode_name(l) == bm ? l : std::to_wstring(bm);
     }
-    static std::wstring rec_quoted(const std::wstring& s) { // text, not a formula ("A + B")
-        return s.find(L'"') == std::wstring::npos ? (L"\"" + s + L"\"") : s;
-    }
+    static std::wstring rec_quoted(const std::wstring& s) { return L"\"" + s + L"\""; } // text, not a formula ("A + B")
 
     // Unit tests drive the recorder with made-up CSP state.
     struct RecTestState {
@@ -5021,11 +5047,14 @@ public:
             last_error_block_idx_ = -1;
             last_error_msg_.clear();
         }
+        // Triggers that fire by themselves (layer, document, key hold) pass no prompts; key triggers pass the key.
+        const bool by_hand = allow_prompts && (!key_snap || copy.trigger == ActionTriggerKind::ManualHotkey ||
+                                               copy.trigger == ActionTriggerKind::OnKeyDown || copy.trigger == ActionTriggerKind::OnKeyDoubleTap);
         struct ScopedRecRun {
             ExpandedAutoActionsEngine* eng;
             bool                       on;
             ~ScopedRecRun() { if (on) eng->on_rec_scope_leave(0u, true); }
-        } rec_run{ this, is_recording_fast() && on_own_action_enter(copy, idx) };
+        } rec_run{ this, is_recording_fast() && on_own_action_enter(copy, idx, by_hand) };
         struct ScopedExecGuard {
             std::atomic<int>& depth;
             explicit ScopedExecGuard(std::atomic<int>& d) noexcept : depth(d) { depth.fetch_add(1, std::memory_order_acq_rel); }
@@ -5088,7 +5117,7 @@ public:
         uint32_t mask = 0u;
         if (palette_host_.is_visible())    mask |= 1u;
         if (my_actions_host_.is_visible()) mask |= 2u;
-        recording_active_.store(false, std::memory_order_release);
+        if (is_recording_fast()) toggle_recording(); // keeps the steps so far
         pending_parity_sync_.store(false, std::memory_order_release);
         if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
             KillTimer(mh, kTimerLayerTrigger);
@@ -5116,7 +5145,9 @@ public:
     // Called when a hot-reload deactivates this generation: tear down ONLY per-generation
     // hidden message/toast HWNDs (keep palette_host_ & my_actions_host_ alive for the new generation to adopt!).
     void deactivate_runtime_only() noexcept {
-        recording_active_.store(false, std::memory_order_release);
+        if (is_recording_fast()) {
+            try { toggle_recording(); } catch (...) { recording_active_.store(false, std::memory_order_release); }
+        }
         HWND th = toast_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
         if (th && IsWindow(th)) DestroyWindow(th);
         HWND mh = msg_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
@@ -10232,8 +10263,9 @@ private:
                 log_action_event(L"GET_STATE", key + L" -> $" + var + L" = " + val);
             } else if (b.kind == ActionBlockKind::SetState) {
                 const std::wstring key      = actions_dsl::strip_var_sigil(actions_dsl::interpolate_vars(b.lhs, ctx));
-                const std::wstring val_eval = actions_dsl::eval_expr(b.rhs, ctx);
-                step_ok = write_live_state_by_key(key, val_eval, &ctx);
+                const bool literal = b.recorded && actions_dsl::lower_w(key) == L"layer.name"; // "$1", "A + B" are names here
+                const std::wstring val_eval = literal ? actions_dsl::unquote_w(b.rhs) : actions_dsl::eval_expr(b.rhs, ctx);
+                step_ok = literal ? execute_layer_op_official(L"name", val_eval) : write_live_state_by_key(key, val_eval, &ctx);
                 log_action_event(step_ok ? L"SET_STATE_OK" : L"SET_STATE_FAIL", key + L" = " + val_eval);
                 if (!step_ok) fail_reason = L"Could not set CSP state: " + key + L" = " + val_eval;
             } else if (b.kind == ActionBlockKind::PromptInput) {

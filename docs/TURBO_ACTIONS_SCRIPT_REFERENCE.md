@@ -171,14 +171,14 @@ Writing any tool setting calls Clip Studio Paint's native `PWToolManager::SetPar
 | Key | Access | Property ID | Values and notes |
 | --- | --- | --- | --- |
 | `tool.brush_size` | Read/Write | `0x03E8` | Number clamped to `0.01` through `5000.0` (preserves active length unit). |
-| `tool.opacity` | Read/Write | `0x0406` | Integer `0` through `100`. |
-| `tool.anti_alias` | Read/Write | `0x0407` | `None` (`0`, `off`), `Weak` (`1`, `low`), `Medium` (`2`, `middle`, `mid`), `Strong` (`3`, `high`). |
-| `tool.blend` | Read/Write | `0x0408` | Same blend mode names as `layer.blend`. |
-| `tool.stabilization` | Read/Write | `0x041A` | Integer `0` through `100`. |
-| `tool.density` | Read/Write | `0x0427` | Integer `0` through `100` (Brush Density). |
-| `tool.hardness` | Read/Write | `0x0460` | Integer `0` through `100`. |
-| `tool.color_mixing` | Read/Write | `0x046F` | Boolean (`true` / `false`). |
-| `tool.post_correction` | Read/Write | `0x0482` | Boolean. |
+| `tool.opacity` | Read/Write | `0x000A` | Integer `0` through `100`. |
+| `tool.anti_alias` | Read/Write | `0x0014` | `None` (`0`, `off`), `Weak` (`1`, `low`), `Medium` (`2`, `middle`, `mid`), `Strong` (`3`, `high`). |
+| `tool.blend` | Read/Write | `0x001E` | Same blend mode names as `layer.blend`. |
+| `tool.stabilization` | Read/Write | `0x0028` | Integer `0` through `100`. |
+| `tool.density` | Read/Write | `0x03FC` | Integer `0` through `100` (Brush Density). |
+| `tool.hardness` | Read/Write | `0x0406` | Integer `0` through `100`. |
+| `tool.color_mixing` | Read/Write | `0x043E` | Boolean (`true` / `false`). |
+| `tool.post_correction` | Read/Write | `0x047E` | Boolean. |
 | `tool.vector_eraser` | Read/Write | `0x04BC` | Boolean. |
 | `tool.erase_all_layers` | Read/Write | `0x04C4` | Boolean. |
 | `tool.enable_snap` | Read/Write | `0x04CE` | Boolean (Able to snap). |
@@ -190,7 +190,7 @@ Writing any tool setting calls Clip Studio Paint's native `PWToolManager::SetPar
 | `tool.area_scaling` | Read/Write | `0x13F6` | Boolean. |
 | `tool.tolerance` | Read/Write | `0x1400` | Number (Color margin / Tolerance). |
 | `tool.fill_anti_alias` | Read/Write | `0x140A` | Boolean (Fill anti-aliasing). |
-| `tool.prop.<id>` | Read/Write | `<id>` | Reads or writes any numeric Clip Studio Paint tool property ID (decimal or `0x` hex, such as `tool.prop.0x0406`). Automatically detects the holder type (`Int32`, `Uint32`, `Double`, `SLength`, or `RgbColor` as `#RRGGBB`). |
+| `tool.prop.<id>` | Read/Write | `<id>` | Reads or writes any numeric Clip Studio Paint tool property ID (decimal or `0x` hex, such as `tool.prop.0x046B` for particle size). The ID is used exactly as written: up to v1.0.6 this table listed wrong IDs for eight settings (opacity was `0x0406`, which is hardness), so check scripts that use them. Automatically detects the holder type (`Int32`, `Uint32`, `Double`, `SLength`, or `RgbColor` as `#RRGGBB`). |
 
 ### Drawing color
 
