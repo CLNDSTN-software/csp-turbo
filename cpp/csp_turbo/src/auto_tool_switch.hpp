@@ -508,6 +508,14 @@ inline const wchar_t* blend_mode_label(int32_t bm) noexcept {
         case 26: return L"Brightness";
         case 30: return L"Through";
         case 36: return L"Divide";
+        // Tools only (CSP's command table 0x11D3AA0: toolcompositeerase = 27, ...)
+        case 27: return L"Erase";
+        case 29: return L"Background";
+        case 31: return L"Replace alpha";
+        case 32: return L"Black burn";
+        case 33: return L"White dodge";
+        case 34: return L"Compare density";
+        case 35: return L"Erase (compare)";
         default: return L"Custom Blend";
     }
 }

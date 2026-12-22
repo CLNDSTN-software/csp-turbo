@@ -23,7 +23,7 @@ inline int run_actions_recording_tests() {
     };
     static constexpr const char* kCsp = "742DEA58-ED6B-4402-BC11-20DFC6D08040";
     static constexpr const char* kPw  = "E79C2AC5-BC3F-4838-9E87-F49B629F84B5";
-    enum : uint32_t { kNewLayer = 101u, kCopy, kFlipLayer, kUndo, kRedo, kToolSize, kShowPalette, kUntitled, kNextFrame };
+    enum : uint32_t { kNewLayer = 101u, kCopy, kFlipLayer, kUndo, kRedo, kToolSize, kShowPalette, kUntitled, kNextFrame, kLightTable };
 
     auto engine = std::make_unique<ExpandedAutoActionsEngine>();
     auto& eng = *engine;
@@ -37,6 +37,8 @@ inline int run_actions_recording_tests() {
     eng.test_rec_add_command(kShowPalette, kCsp, "windowshowlayerpalette", L"Layer");
     eng.test_rec_add_command(kUntitled,    kCsp, "somethinghidden", L"");
     eng.test_rec_add_command(kNextFrame,   kCsp, "animationmovetonextframe", L"Go to next frame");
+
+    eng.test_rec_add_command(kLightTable,  kCsp, "togglelighttabletool", L"");
 
     ExpandedAutoActionsEngine::RecTestState st{};
     const int dummy[16]{};                        // addresses that stand for CSP's undo entries
@@ -197,6 +199,10 @@ inline int run_actions_recording_tests() {
             eng.on_manual_subtool_event(L"BB", L"Brush", true, true);
         });
         is(eng.test_rec_end(), L"Switch sub-tool to \"Brush\" (Brushes)|", "a tool command is recorded as what it did, not twice");
+        start();
+        command(kLightTable, [&] { st.tool_uuid = L"LT"; st.tool_name = L"Light table"; st.tool_group = L"Operation"; });
+        eng.test_rec_tick();
+        is(eng.test_rec_end(), L"Switch sub-tool to \"Light table\" (Operation)|", "a palette button that picks a tool is recorded as that tool");
     }
     // 6. A change the timer has not seen yet comes before the command that follows it.
     {
@@ -266,7 +272,9 @@ inline int run_actions_recording_tests() {
         for (int32_t bm = 0; bm <= 36; ++bm) {
             chk(ExpandedAutoActionsEngine::test_parse_blend_mode_name(ExpandedAutoActionsEngine::rec_blend_value(bm)) == bm, "every blend mode can be read back");
         }
-        chk(ExpandedAutoActionsEngine::rec_blend_value(18) == L"Linear Light", "blend modes have their names");
+        chk(ExpandedAutoActionsEngine::rec_blend_value(18) == L"Linear Light" && ExpandedAutoActionsEngine::rec_blend_value(32) == L"Black burn",
+            "blend modes have their names, tool-only ones too");
+        chk(actions_dsl::friendly_subject(L"tool.prop.0x438") == L"color mixing method", "settings found in the live check have names");
     }
     // 10. A layer name is text, not a formula.
     {
