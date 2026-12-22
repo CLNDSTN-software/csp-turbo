@@ -68,6 +68,7 @@
 #include "fuzz_edge_tests.hpp"
 #include "e82_canon3d_tests.hpp" // E82 canonical 3D + pose hygiene + duplicate paints (C1-C15, G1-G7, Z1-Z10, D1-D4)
 #include "bug_report_log_tests.hpp" // v1.0.3 Bug Reports & Logs (recorder, slicing, report, privacy, files, COM, panel)
+#include "gpu_reliability_tests.hpp" // GPU / CPU drawing switch, GPU health, self-test, scene walk (R1-R9)
 #include "alt_menu_tests.hpp" // Experimental: Disable Alt Menu Activation (filter, Stock Mode, config, panel)
 #include "panel_space_pan_tests.hpp" // Hold Space to Scroll in CSP-Turbo panels and popups (S/G/H/L/C/F/K + ABI lock)
 #include "smart_fill_freehand_tests.hpp" // Experimental: Smart Fill free-draw gap dam line (F1-F22)
@@ -13816,7 +13817,7 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size unexpected!"); // + double_tap_header_collapse_mode (896)
+            static_assert(sizeof(TurboConfigExt) == 920u, "TurboConfigExt size unexpected!"); // + double_tap_header_collapse_mode (896)
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -22704,6 +22705,17 @@ static void e82_occ_set(gp::SurfaceDesc& sd, int32_t idx) {
     });
 }
 // FrameWindow capacity for headless engines (no LUT reserve) so the arenas keep their PR 1A sizes.
+// Software rendering by default, so a test run never competes with the graphics card someone is drawing on.
+// CSP_TURBO_TEST_HW=1 runs the same suites on the real card.
+static D3D_DRIVER_TYPE e82_test_driver_type() {
+    static const D3D_DRIVER_TYPE type = []() {
+        char   buf[8]{};
+        size_t n = 0;
+        getenv_s(&n, buf, sizeof(buf), "CSP_TURBO_TEST_HW");
+        return (n != 0 && buf[0] == '1') ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_WARP;
+    }();
+    return type;
+}
 static gp::EngineVramConfig e82_test_vram(int32_t cap = 2048) {
     gp::EngineVramConfig c{};
     c.caps   = gp::FrameWindowCaps{ cap, cap };
@@ -22933,7 +22945,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
         if (fn_create) {
             const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
             D3D_FEATURE_LEVEL got_fl = D3D_FEATURE_LEVEL_11_0;
-            if (SUCCEEDED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2u, D3D11_SDK_VERSION, &dev, &got_fl, &ctx)) && dev && ctx) {
+            if (SUCCEEDED(fn_create(nullptr, e82_test_driver_type(), nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2u, D3D11_SDK_VERSION, &dev, &got_fl, &ctx)) && dev && ctx) {
                 using_hw = true;
             } else {
                 fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2u, D3D11_SDK_VERSION, &dev, &got_fl, &ctx);
@@ -24678,7 +24690,7 @@ static int run_e82_pr1c_tests() {
         if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
             const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
             D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
+            if (FAILED(fn_create(nullptr, e82_test_driver_type(), nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
                 fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
             }
         }
@@ -26010,7 +26022,7 @@ static int run_e82_pr1b_tests() {
         if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
             const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
             D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &ctx)) || !dev) {
+            if (FAILED(fn_create(nullptr, e82_test_driver_type(), nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &ctx)) || !dev) {
                 fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &ctx);
             }
         }
@@ -26610,7 +26622,7 @@ static int run_e82_pr1d_tests() {
         if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
             const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
             D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
+            if (FAILED(fn_create(nullptr, e82_test_driver_type(), nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
                 fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
             }
         }
@@ -27070,7 +27082,7 @@ static int run_e82_pr1e_tests() {
         if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
             const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
             D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
+            if (FAILED(fn_create(nullptr, e82_test_driver_type(), nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
                 fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
             }
         }
@@ -28086,7 +28098,7 @@ static int run_e82_pr2a_tests() {
         if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
             const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
             D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
+            if (FAILED(fn_create(nullptr, e82_test_driver_type(), nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
                 fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
             }
         }
@@ -36918,7 +36930,7 @@ static int run_double_tap_header_collapse_tests() {
                       "exp_double_tap_header_collapse must be appended at the tail!");
         static_assert(offsetof(TurboConfigExt, double_tap_header_collapse_mode) == 896u,
                       "double_tap_header_collapse_mode must be appended at the tail!");
-        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size unexpected!");
+        static_assert(sizeof(TurboConfigExt) == 920u, "TurboConfigExt size unexpected!");
         TurboConfig def_cfg{};
         TurboConfigExt def_ext{};
         chk(def_ext.exp_double_tap_header_collapse == 1u, "T10 experimental setting defaults ON");
@@ -38400,7 +38412,7 @@ static int run_e82_pose3d_tests() {
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset");
-        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size"); // + double_tap_header_collapse_mode (896)
+        static_assert(sizeof(TurboConfigExt) == 920u, "TurboConfigExt size"); // + double_tap_header_collapse_mode (896)
         TurboConfigExt def{};
         chk(def.exp_gpu_playback_pose3d == 1 && def.gpu_playback_pose3d_vram_pct == 50 && def.gpu_playback_pose3d_max_poses == 2048 &&
             def.gpu_playback_pose3d_audit_every == 0, "S2 defaults: experimental ON, 50%, 2048 poses, audit 0");
@@ -39855,6 +39867,13 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return fsf == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--gpu-reliability") == 0) { // GPU reliability + GPU / CPU switch suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fgr = report_suite_fails("run_gpu_reliability_tests", gpu_reliability_tests::run_gpu_reliability_tests());
+            std::printf(fgr == 0 ? "ALL GPU RELIABILITY TESTS PASSED\n" : "GPU RELIABILITY: %d failures\n", fgr);
+            pool.shutdown();
+            return fgr == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--alt-menu") == 0) { // Disable Alt Menu Activation suite alone
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int fam = report_suite_fails("run_alt_menu_tests", run_alt_menu_tests());
@@ -40004,6 +40023,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     fails += report_suite_fails("run_double_tap_header_collapse_tests", run_double_tap_header_collapse_tests());
     fails += report_suite_fails("run_alt_menu_tests", run_alt_menu_tests());
+    fails += report_suite_fails("run_gpu_reliability_tests", gpu_reliability_tests::run_gpu_reliability_tests());
     fails += report_suite_fails("run_smart_fill_freehand_tests", smart_fill_freehand_tests::run_smart_fill_freehand_tests(false));
     fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());
     fails += report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());

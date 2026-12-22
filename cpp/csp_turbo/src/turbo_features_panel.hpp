@@ -345,6 +345,10 @@ public:
         return out;
     }
     void test_set_gpu_rendering(bool gpu) { set_gpu_rendering(gpu); }
+    void test_paint_performance_tab(HDC dc, int w, int h, const TurboConfig* live_cfg) {
+        (void)test_gpu_switch(w, live_cfg);
+        paint_panel(dc, w, h);
+    }
     static constexpr uint32_t test_perf_sections_mask() noexcept { return section_mask_bit(kWSecPerfPaint) | section_mask_bit(kWSecPerfPlay); }
 
     // ---- Tab layout test hook (non-virtual: 0 bytes of layout) ----

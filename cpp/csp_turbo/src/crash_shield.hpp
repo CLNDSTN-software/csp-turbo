@@ -506,6 +506,14 @@ public:
         }
     }
 
+    // The user asked for this engine again (GPU / CPU switch): forget its trip, keep the totals.
+    void reset_engine(ShieldEngine e) noexcept {
+        const uint32_t idx = static_cast<uint32_t>(e);
+        if (idx >= static_cast<uint32_t>(ShieldEngine::kCount)) return;
+        slots_[idx].faults.store(0u, std::memory_order_relaxed);
+        slots_[idx].tripped.store(false, std::memory_order_release);
+    }
+
     uint32_t engine_faults(ShieldEngine e) const noexcept {
         const uint32_t idx = static_cast<uint32_t>(e);
         return (idx < static_cast<uint32_t>(ShieldEngine::kCount))

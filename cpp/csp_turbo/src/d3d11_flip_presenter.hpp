@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "anim_preview_turbo.hpp"
@@ -1673,6 +1674,7 @@ public:
                 ctx_->CopySubresourceRegion(bb_stage_, 0u, static_cast<UINT>(idx++), 0u, 0u, tex_mirror_, 0u, &box);
             }
         }
+        ctx_->Flush(); // nothing else may be submitted before the settle reads this back: unflushed, it never completes
         bb_last_valid_   = false;
         bb_stage_queued_ = true;
         return true;
@@ -1747,6 +1749,7 @@ public:
     void allow_device_retry() noexcept {
         permanently_disabled_.store(false, std::memory_order_relaxed);
         create_retry_at_ms_ = 0ULL;
+        attach_retry_at_ms_ = 0ULL;
         composition_host().allow_retry();
     }
 
@@ -1758,18 +1761,21 @@ public:
 
     bool ensure_device() noexcept {
         if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
+        // A failed creation costs tens of milliseconds and this runs from WM_PAINT: never retry it frame by frame.
+        const uint64_t create_now_ms = GetTickCount64();
+        if (create_retry_at_ms_ != 0ULL && create_now_ms < create_retry_at_ms_) return false;
         if (dev_ && ctx_) {
             const HRESULT rhr = dev_->GetDeviceRemovedReason();
             if (FAILED(rhr)) {
                 handle_device_lost_hr(rhr);
-            } else {
-                init_gpu_vp_shaders();
+            } else if (init_gpu_vp_shaders()) {
                 return true;
+            } else {
+                create_retry_at_ms_ = GetTickCount64() + kDeviceCreateRetryMs;
+                last_fail_step_.store(16u, std::memory_order_relaxed);
+                return false;
             }
         }
-        // A failed creation costs tens of milliseconds and this runs from WM_PAINT: never retry it frame by frame.
-        const uint64_t create_now_ms = GetTickCount64();
-        if (create_retry_at_ms_ != 0ULL && create_now_ms < create_retry_at_ms_) return false;
         if (!h_d3d11_) h_d3d11_ = LoadLibraryW(L"d3d11.dll");
         if (!h_d3d11_) {
             last_fail_step_.store(1u, std::memory_order_relaxed);
@@ -1835,8 +1841,24 @@ public:
             return false;
         }
         device_gen_.fetch_add(1ULL, std::memory_order_acq_rel);
-        init_gpu_vp_shaders();
+        if (!init_gpu_vp_shaders()) {
+            // Without them nothing can be shown, and an engine that renders frames nobody shows freezes the canvas.
+            last_fail_step_.store(16u, std::memory_order_relaxed);
+            create_retry_at_ms_ = create_now_ms + kDeviceCreateRetryMs;
+            GpuHealth::get().note(GpuFault::DeviceCreate, create_now_ms);
+            return false;
+        }
         return true;
+    }
+
+    // Can a new overlay go up right now? False while a failed device or swapchain waits for its next try, or while
+    // DirectComposition backs off. Asked before a frame is rendered: the CPU was told to skip that paint.
+    bool can_attach_now() const noexcept {
+        if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
+        const uint64_t now = GetTickCount64();
+        if (create_retry_at_ms_ != 0ULL && now < create_retry_at_ms_) return false;
+        if (attach_retry_at_ms_ != 0ULL && now < attach_retry_at_ms_) return false;
+        return !composition_host().permanently_disabled() && !composition_host().in_backoff();
     }
 
     void release_warm_playback_swapchain() noexcept {
@@ -2083,6 +2105,24 @@ public:
         D3D11FlipTimings*             timings = nullptr,
         bool                          skip_identical = false
     ) noexcept {
+        lease_fail_hard_ = false;
+        const uint64_t losses = device_losts_.load(std::memory_order_relaxed);
+        if (present_playback_lease_impl(hwnd, scope_rc, p, timings, skip_identical)) return true;
+        // Device losses are counted where they are detected; a DirectComposition back-off is someone else's window.
+        if (lease_fail_hard_ && losses == device_losts_.load(std::memory_order_relaxed) && !composition_host().in_backoff()) {
+            GpuHealth::get().note(GpuFault::PresentFailed, GetTickCount64());
+        }
+        return false;
+    }
+
+private:
+    bool present_playback_lease_impl(
+        HWND                          hwnd,
+        const D3D11FlipRect&          scope_rc,
+        const GpuViewportFrameParams& p,
+        D3D11FlipTimings*             timings,
+        bool                          skip_identical
+    ) noexcept {
         if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
         if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || scope_rc.empty()) return false;
         if (!p.active || (!p.all_surround && !p.blank_white && !p.external_canvas_srv)) return false;
@@ -2095,6 +2135,7 @@ public:
         }
         // Never hijack an active full-window ViewportFlip attachment (full-window try_present handles it!)
         if (attach_owner_.load(std::memory_order_acquire) == AttachOwner::ViewportFlip) return false;
+        lease_fail_hard_ = true;
 
         static const int64_t s_freq = []() noexcept {
             LARGE_INTEGER f{}; QueryPerformanceFrequency(&f);
@@ -2153,6 +2194,10 @@ public:
         const uint32_t lines_drawn = render_gpu_viewport_to_mirror(p, p.external_canvas_srv, inner);
         // Clear captured overlays immediately after rendering so lines/rects can never accumulate across frames.
         begin_gpu_vp_overlay_capture();
+        if (!vp_render_ok_ || !ctx_ || !swap_chain_ || !tex_mirror_) {
+            detach(AttachOwner::PlaybackLease, true);
+            return false;
+        }
 
         LARGE_INTEGER t_draw{};
         if (timings) QueryPerformanceCounter(&t_draw);
@@ -2190,8 +2235,13 @@ public:
             return false;
         }
         if (pending_lease_reshape_) {
-            canvas_lease_.reshape(pending_lease_place_, &pending_lease_place_, 1u);
+            const HRESULT hr_rs = canvas_lease_.reshape(pending_lease_place_, &pending_lease_place_, 1u);
             pending_lease_reshape_ = false;
+            if (FAILED(hr_rs)) {
+                // The new picture would sit at the old position. Take it down; CSP repaints the canvas.
+                if (!handle_device_lost_hr(hr_rs)) detach(AttachOwner::PlaybackLease, true);
+                return false;
+            }
         }
         last_pl_key_          = pl_key;   // on_canvas_presented cleared it; this frame is now what the swapchain shows
         last_pl_key_valid_    = true;
@@ -2240,6 +2290,7 @@ public:
         return true;
     }
 
+public:
     HWND active_hwnd() const noexcept {
         return active_hwnd_.load(std::memory_order_acquire);
     }
@@ -2459,6 +2510,8 @@ public:
 
     void request_full_sync() noexcept {
         full_sync_needed_ = true;
+        last_pl_key_valid_ = false;
+        mark_warm_playback_swapchain_stale();
     }
 
     // Attempt hardware D3D11 + DirectComposition flip-model presentation for hwnd.
@@ -2622,9 +2675,10 @@ public:
         // then renders the full canvas quad + captured overlay lines directly on the GPU
         // into tex_mirror_rtv_ (~0.06ms), copies to backbuffer & Present1 (~0.06ms) -> <0.25ms TOTAL!
         const bool has_ext_srv = (gpu_vp && gpu_vp->active && gpu_vp->external_canvas_srv != nullptr);
-        if (gpu_vp && gpu_vp->active && (!was_full_sync || has_ext_srv) && has_gpu_vp_ready()) {
+        const bool procedural = (gpu_vp && gpu_vp->active && (gpu_vp->all_surround || gpu_vp->blank_white));
+        if (gpu_vp && gpu_vp->active && (!was_full_sync || has_ext_srv || procedural) && has_gpu_vp_ready()) {
             ID3D11ShaderResourceView* canvas_srv = has_ext_srv ? gpu_vp->external_canvas_srv : nullptr;
-            if (!canvas_srv && !gpu_vp->all_surround) {
+            if (!canvas_srv && !procedural) {
                 const D3D11FlipRect vis_rc = compute_gpu_vp_canvas_aabb(*gpu_vp);
                 for (uint32_t i = 0; i < kCanvasCacheSlots; ++i) {
                     const auto& s = canvas_slots_[i];
@@ -2637,7 +2691,7 @@ public:
                     }
                 }
             }
-            if (gpu_vp->all_surround || canvas_srv != nullptr) {
+            if (procedural || canvas_srv != nullptr) {
                 const D3D11FlipRect vp_clip{ gpu_vp->clip_x0, gpu_vp->clip_y0, gpu_vp->clip_x1, gpu_vp->clip_y1 };
                 D3D11FlipRect strips[4]{};
                 D3D11FlipRect inner{};
@@ -2667,6 +2721,9 @@ public:
                     // 2. Render GPU canvas affine quad + GPU overlay guide lines/rects/texts strictly inside `inner`!
                     const uint32_t lines_drawn = render_gpu_viewport_to_mirror(*gpu_vp, canvas_srv, inner);
                     begin_gpu_vp_overlay_capture();
+                    if (!vp_render_ok_ || !ctx_ || !swap_chain_ || !tex_mirror_) {
+                        return abort_to_gdi();
+                    }
                     LARGE_INTEGER t_after_copy{};
                     if (timings) QueryPerformanceCounter(&t_after_copy);
 
@@ -4280,6 +4337,7 @@ public:
         dev_ = d;
         ctx_ = c;
     }
+    void debug_fail_next_viewport_map_for_test(HRESULT hr) noexcept { debug_vp_map_hr_ = hr; }
     void debug_unborrow_device() noexcept {
         release_size_resources();
         release_gpu_vp_resources();
@@ -4401,6 +4459,9 @@ private:
         ID3D11ShaderResourceView*     canvas_srv,
         const D3D11FlipRect&          scissor_rc
     ) noexcept {
+        // Set only at the very end. Every early return below leaves the mirror with the previous picture (or without a
+        // device at all), and the line count alone cannot say so: callers must check vp_render_ok_ before presenting.
+        vp_render_ok_ = false;
         if (!ctx_ || !tex_mirror_rtv_ || !vp_vs_ || !vp_ps_ || !vp_cb_) return 0u;
 
         // Compute centered affine coefficients in 64-bit double for exact 0.000px precision!
@@ -4421,7 +4482,8 @@ private:
         const CanvasVpCBData cb = build_vp_cb(p, vp_cx_win, vp_cy_win, vp_cx, vp_cy);
 
         D3D11_MAPPED_SUBRESOURCE mb{};
-        const HRESULT hr_vp = ctx_->Map(vp_cb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mb);
+        HRESULT hr_vp = std::exchange(debug_vp_map_hr_, S_OK);
+        if (SUCCEEDED(hr_vp)) hr_vp = ctx_->Map(vp_cb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mb);
         if (FAILED(hr_vp) || !mb.pData) {
             if (SUCCEEDED(hr_vp)) ctx_->Unmap(vp_cb_, 0u);
             handle_device_lost_hr(hr_vp);
@@ -4636,7 +4698,9 @@ private:
                 const int32_t sc_y1 = std::min<int32_t>(rt_sc.y1, tx.cy1 + ioy - off_y);
                 if (sc_x1 <= sc_x0 || sc_y1 <= sc_y0) continue;
 
-                if (!ensure_text_sprite_gpu(sp) || !sp.srv) continue;
+                const bool sprite_ok = ensure_text_sprite_gpu(sp) && sp.srv;
+                if (!dev_ || !ctx_) return drawn_lines; // device lost while creating the sprite
+                if (!sprite_ok) continue;
 
                 const float dx0 = std::floor(tx.x) + ox + static_cast<float>(sp.ox - off_x);
                 const float dy0 = std::floor(tx.y) + oy + static_cast<float>(sp.oy - off_y);
@@ -4664,7 +4728,7 @@ private:
                     ++drawn_lines;
                 } else {
                     if (SUCCEEDED(hr_tvb)) ctx_->Unmap(overlay_tex_vb_, 0u);
-                    if (handle_device_lost_hr(hr_tvb) || !dev_ || !ctx_) break;
+                    if (handle_device_lost_hr(hr_tvb) || !dev_ || !ctx_) return drawn_lines;
                 }
             }
             ID3D11ShaderResourceView* null_srv = nullptr;
@@ -4676,6 +4740,7 @@ private:
 
         ID3D11RenderTargetView* null_rtv = nullptr;
         ctx_->OMSetRenderTargets(1u, &null_rtv, nullptr);
+        vp_render_ok_ = true;
         return drawn_lines;
     }
 
@@ -4838,8 +4903,9 @@ private:
                         pending_lease_reshape_ = true;
                         pending_lease_place_ = place;
                         diag_reshape_while_mounted_.fetch_add(1ULL, std::memory_order_relaxed);
-                    } else {
-                        canvas_lease_.reshape(place, &place, 1u);
+                    } else if (const HRESULT hr_rs = canvas_lease_.reshape(place, &place, 1u); FAILED(hr_rs)) {
+                        if (!handle_device_lost_hr(hr_rs)) detach(AttachOwner::None, true);
+                        return false;
                     }
                 }
                 return true;
@@ -4874,8 +4940,9 @@ private:
                 pending_lease_reshape_ = true;
                 pending_lease_place_ = place;
                 diag_reshape_while_mounted_.fetch_add(1ULL, std::memory_order_relaxed);
-            } else {
-                canvas_lease_.reshape(place, &place, 1u);
+            } else if (const HRESULT hr_rs = canvas_lease_.reshape(place, &place, 1u); FAILED(hr_rs)) {
+                if (!handle_device_lost_hr(hr_rs)) detach(AttachOwner::None, true);
+                return false;
             }
             return true;
         }
@@ -4988,14 +5055,22 @@ private:
             scd.AlphaMode          = DXGI_ALPHA_MODE_IGNORE;
             scd.Flags              = 0u;
             hr = factory2->CreateSwapChainForComposition(dev_, &scd, nullptr, &swap_chain_);
+            if (FAILED(hr) && !is_device_lost_hr(hr)) {
+                scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; // older drivers know only this flip model
+                hr = factory2->CreateSwapChainForComposition(dev_, &scd, nullptr, &swap_chain_);
+            }
             factory2->Release();
             if (FAILED(hr) || !swap_chain_) {
                 last_fail_step_.store(6u, std::memory_order_relaxed);
                 last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
                 dxgi_dev->Release();
-                if (!handle_device_lost_hr(hr)) detach(AttachOwner::None, false);
+                if (!handle_device_lost_hr(hr)) {
+                    attach_retry_at_ms_ = GetTickCount64() + kDeviceCreateRetryMs;
+                    detach(AttachOwner::None, false);
+                }
                 return false;
             }
+            attach_retry_at_ms_ = 0ULL;
 
             dxgi_dev->Release();
             swapchain_creates_.fetch_add(1, std::memory_order_relaxed);
@@ -5184,6 +5259,10 @@ private:
     std::atomic<bool>        permanently_disabled_{false};
     static constexpr uint64_t kDeviceCreateRetryMs = 5000ULL;
     uint64_t                 create_retry_at_ms_ = 0ULL; // UI thread
+    uint64_t                 attach_retry_at_ms_ = 0ULL; // UI thread
+    HRESULT                  debug_vp_map_hr_    = S_OK;
+    bool                     vp_render_ok_       = false; // last render_gpu_viewport_to_mirror() finished
+    bool                     lease_fail_hard_    = false; // last try_present_playback_lease() failed on the GPU's side
     std::atomic<uint64_t> presents_{0};
     std::atomic<uint64_t> full_syncs_{0};
     std::atomic<uint64_t> aborts_{0};

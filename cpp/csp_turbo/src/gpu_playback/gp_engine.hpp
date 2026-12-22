@@ -425,9 +425,10 @@ public:
         // A miss is Stale (never streamed: only the UI-thread CompositeLayerFx materialize produces its pixels).
         if (sd && sd->is_proxy_fx()) {
             if (out.missing_want) {
-                out.state        = TileState::Stale;
-                out.missing_want = false;
-                out.is_opaque    = false;
+                out.state            = TileState::Stale;
+                out.missing_want     = false;
+                out.missing_resident = true; // its page was evicted after the materialize pass saw it: a hole, not "slightly old"
+                out.is_opaque        = false;
             }
             return out;
         }
@@ -2301,8 +2302,14 @@ public:
         mcbd.Usage          = D3D11_USAGE_DYNAMIC;
         mcbd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
         mcbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        (void)edge_mip_cb_.create(dev_, mcbd, nullptr, ledger_, VramCat::Buffer);
+        // Zoomed-out views need the edge-clamped mips: GenerateMips() averages the padding outside the canvas into its
+        // border. Without this shader the engine is not usable.
+        const bool edge_cb_ok = edge_mip_cb_.create(dev_, mcbd, nullptr, ledger_, VramCat::Buffer);
         init_edge_mip_cs();
+        if (!edge_cb_ok || !cs_edge_mip_) {
+            release_all();
+            return false;
+        }
         // I-VRAM-ORDER step 2: the LutBank atlas lives inside the fixed `lut_reserve` (charged VramCat::Lut).
         if (!create_lut_texture()) {
             release_all();
@@ -4101,17 +4108,27 @@ private:
         }
     }
 
+    // Every job carries a page table over its whole source grid, so many large transformed layers can ask for hundreds
+    // of MB here. Past this cap, or when the allocation fails, the frame is refused and the CPU draws it.
+    static constexpr size_t kMaxResamplePageEntries = size_t{ 32u } << 20; // 2 tables x 4 bytes = 256 MB
+
     template <typename ParallelForFn>
     void build_resamples_cpu(
         const std::vector<PlannedResample>& jobs,
         const SurfaceTable&                 surfaces,
         ParallelForFn&&                     parallel_for_fn
     ) noexcept {
+        rtable_failed_ = false;
         if (jobs.empty()) return;
         const size_t n = jobs.size();
-        rjobs_cpu_.resize(n);
-        pt_bases_cpu_.resize(n);
         size_t total_pt = 0u;
+        try {
+            rjobs_cpu_.resize(n);
+            pt_bases_cpu_.resize(n);
+        } catch (...) {
+            rtable_failed_ = true;
+            return;
+        }
         for (size_t i = 0u; i < n; ++i) {
             pt_bases_cpu_[i] = static_cast<uint32_t>(total_pt);
             const SurfaceDesc* sd = surfaces.get(jobs[i].src_sid);
@@ -4119,8 +4136,17 @@ private:
                 total_pt += static_cast<size_t>(jobs[i].src_tiles_x) * static_cast<size_t>(jobs[i].src_tiles_y);
             }
         }
-        pt_cpu_.assign(std::max<size_t>(1u, total_pt), 0u);
-        pt_solid_cpu_.assign(pt_cpu_.size(), 0u);
+        if (total_pt > kMaxResamplePageEntries) {
+            rtable_failed_ = true;
+            return;
+        }
+        try {
+            pt_cpu_.assign(std::max<size_t>(1u, total_pt), 0u);
+            pt_solid_cpu_.assign(pt_cpu_.size(), 0u);
+        } catch (...) {
+            rtable_failed_ = true;
+            return;
+        }
 
         auto build_one = [&](size_t i) {
             const auto& pr = jobs[i];
@@ -4196,6 +4222,7 @@ private:
     }
 
     bool submit_resamples_gpu() noexcept {
+        if (rtable_failed_) return false;
         if (rjobs_cpu_.empty()) return true;
         if (rpal_overflow_) { ++solid_palette_overflows_; return false; } // never alias two colours
         ID3D11UnorderedAccessView* memo_uav = pool_.memo_uav();
@@ -4401,6 +4428,7 @@ private:
     std::vector<uint32_t>       rpal_cpu_;      // I-SOLID-PAL: resample palette (dedup of pt_solid_cpu_)
     std::unordered_map<uint32_t, uint32_t> rpal_lookup_;
     bool                        rpal_overflow_ = false;
+    bool                      rtable_failed_ = false; // build_resamples_cpu() could not build its page tables
     uint64_t                    solid_palette_overflows_ = 0ULL;
     std::vector<uint32_t>       pack_color_scratch_;
     std::vector<uint8_t>        pack_mask_scratch_;

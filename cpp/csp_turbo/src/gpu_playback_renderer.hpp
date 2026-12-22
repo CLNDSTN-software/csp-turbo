@@ -14,11 +14,13 @@
 #include "csp_symbol_table.hpp"
 #include "d3d11_flip_presenter.hpp"
 #include "gpu_bicubic_resample.hpp"
+#include "gpu_health.hpp"
 #include "gpu_vram_exempt.hpp"
 #include "gpu_playback/gp_csp_sandbox.hpp"
 #include "gpu_playback/gp_canon3d.hpp"
 #include "gpu_playback/gp_mat_ahead.hpp"
 #include "gpu_playback/gp_engine.hpp"
+#include "gpu_playback/gp_selftest.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1421,6 +1423,15 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> gp_pose_salt{1};
     std::atomic<uint64_t> gp_converge_posts{0};        // follow-up InvalidateRects for held-still deferred/missing frames
     std::atomic<uint64_t> gp_converge_capped{0};       // gestures that hit the convergence retry cap
+    std::atomic<uint64_t> gp_incomplete_frames{0};     // first try had missing / old tiles
+    std::atomic<uint64_t> gp_incomplete_finished{0};   // ... completed in the same paint
+    std::atomic<uint64_t> gp_incomplete_fallbacks{0};  // ... or handed to the CPU
+    std::atomic<uint32_t> gp_incomplete_last{0};       // why (1 stale, 2 missing, 4 read, 8 deferred, 16 render)
+    std::atomic<uint64_t> gp_present_fails{0};         // GPU frame rendered but not shown -> CPU repaint
+    std::atomic<uint32_t> gp_selftest_state{0};        // 0 = not run, 1 = passed, 2 = failed, 3 = could not run
+    std::atomic<uint32_t> gp_selftest_us{0};
+    std::atomic<uint32_t> gp_selftest_bad{0};
+    std::atomic<uint32_t> gp_selftest_max{0};
     // E82 pose hygiene + duplicate paints (canonical design Sections 4 / 5; appended at the end; internal).
     std::atomic<uint64_t> gp_pose_demotes{0};          // poses refused before any CSP call (kPoseRejNoRoom)
     std::atomic<uint64_t> gp_pose_rollbacks{0};        // new poses removed whole after a partial commit
@@ -2913,6 +2924,20 @@ public:
     void set_pose_ctx(const PoseCtx& ctx) noexcept { pose_ctx_ = ctx; }
     const PoseCtx& pose_ctx() const noexcept { return pose_ctx_; }
     const PoseBuildStats& pose_build_stats() const noexcept { return pose_stats_; }
+    // Test seam: drives build_scene() over fake layers with fake property getters (no CSP process).
+    struct TestFns {
+        Void1Fn sp_dtor = nullptr; Int1Fn is_passthrough = nullptr; Int2Fn has_flag = nullptr; GetPropIntFn get_int = nullptr;
+        GetPropPtrFn get_ptr = nullptr; GetPropSpFn get_sp = nullptr; HasPropFn has_prop = nullptr; GetPropColorFn get_color = nullptr;
+    };
+    void debug_bind_fns_for_test(const TestFns& f) noexcept {
+        fn_sp_dtor_ = f.sp_dtor; fn_is_passthrough_ = f.is_passthrough; fn_has_flag_ = f.has_flag; fn_get_prop_int_ = f.get_int;
+        fn_get_prop_ptr_ = f.get_ptr; fn_get_prop_cb20_ = f.get_ptr; fn_get_prop_sp_ = f.get_sp; fn_has_prop_ = f.has_prop;
+        fn_get_prop_color_ = f.get_color;
+        // Only ready() looks at these three; the scene walk never calls them.
+        fn_get_mip_lvl_ = reinterpret_cast<GetMipLevelFn>(f.sp_dtor);
+        fn_comp_vr_     = reinterpret_cast<ComputeViewFn>(f.sp_dtor);
+        fn_v2c_rc_      = reinterpret_cast<ViewToCliFn>(f.sp_dtor);
+    }
     // Test seam: PropBag / GetPropSp bindings used for pose keying.
     void set_pose_prop_fns(const pose3d::PropFns& pf) noexcept { pose_pf_ = pf; }
 
@@ -3366,8 +3391,9 @@ public:
 
         int32_t excl_keys[16]{ 2, 3 };
         int     excl_count = 2;
-        if (layer_ren) {
-            read_excl_keys_seh(layer_ren, excl_keys, 16, excl_count);
+        if (layer_ren && !read_excl_keys_seh(layer_ren, excl_keys, 16, excl_count)) {
+            out_scene.ineligible.feature_mask |= gp::kIneligSehFault; // half a list would draw a layer CSP leaves out
+            return false;
         }
 
         int node_budget = 8192;
@@ -3583,13 +3609,15 @@ private:
         }
     }
 
-    static void read_excl_keys_seh(void* layer_ren, int32_t* keys, int max_keys, int& out_cnt) noexcept {
+    // false: the list exists but could not be read completely.
+    static bool read_excl_keys_seh(void* layer_ren, int32_t* keys, int max_keys, int& out_cnt) noexcept {
         __try {
             const auto* ren = reinterpret_cast<const uint8_t*>(layer_ren);
             const uint64_t cnt = *reinterpret_cast<const uint64_t*>(ren + 0x108);
-            if (cnt == 0 || cnt > static_cast<uint64_t>(max_keys)) return;
+            if (cnt == 0) return true;
+            if (cnt > static_cast<uint64_t>(max_keys)) return false;
             const auto* head = *reinterpret_cast<const uint8_t* const*>(ren + 0x100);
-            if (!head) return;
+            if (!head) return false;
             out_cnt = 0;
             const uint8_t* cur = *reinterpret_cast<const uint8_t* const*>(head);
             uint64_t seen = 0;
@@ -3609,7 +3637,10 @@ private:
                     cur = par;
                 }
             }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            return seen == cnt;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
     }
 
     static bool find_prop_payload_seh(const uint8_t* layer, int32_t prop_id, const uint8_t*& out_payload) noexcept {
@@ -4157,6 +4188,9 @@ private:
             if (is_mipmap) {
                 const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap_or_off + 0x68);
                 const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap_or_off + 0x70);
+                // Only the verified empty 0-tile grid below may drop a layer. A chain that is missing or half built
+                // (a cel switch, a layer CSP is still creating) has unknown pixels: Stock draws it.
+                out_format_bad = true;
                 if (!beg || end <= beg) return false;
                 const ptrdiff_t n = std::min<ptrdiff_t>(end - beg, static_cast<ptrdiff_t>(gp::kMaxLod + 1u));
                 for (ptrdiff_t i = 0; i < n; ++i) {
@@ -4255,7 +4289,8 @@ private:
                 sd.def_fill   = da;
                 sd.num_levels = 1u;
             }
-            if (sd.num_levels == 0u || !sd.levels[0].valid) return false;
+            if (sd.num_levels == 0u || !sd.levels[0].valid) { out_format_bad = true; return false; }
+            out_format_bad = false;
 
             // Level-0 occupancy bits & pixel AABB (any canvas size: the pyramid is built by the caller)
             const auto& l0 = sd.levels[0];
@@ -4345,6 +4380,7 @@ private:
         try {
             if (occ_scratch_.size() < kOccCapBits / 64u) occ_scratch_.resize(kOccCapBits / 64u);
         } catch (...) {
+            out_format_bad = true; // out of memory: the surface exists, so it may not be skipped
             return false;
         }
         std::fill(occ_scratch_.begin(), occ_scratch_.end(), 0ULL);
@@ -4412,6 +4448,7 @@ private:
             }
             out_sid = table.upsert(sd);
         } catch (...) {
+            out_format_bad = true;
             return false;
         }
         return true;
@@ -4496,6 +4533,9 @@ private:
         }
 
         const size_t n = siblings.size();
+        // CSP draws nothing of a layer clipped to a base that is hidden or has no pixels. A dropped base must take its
+        // clipped siblings with it: left in the list they would attach to the next lower layer that survived.
+        bool clip_base_dropped = false;
         for (size_t i = 0u; i < n; ++i) {
             const uint8_t* layer = reinterpret_cast<const uint8_t*>(siblings[i].ptr);
             const uintptr_t layer_ctrl = reinterpret_cast<uintptr_t>(siblings[i].ctrl);
@@ -4509,7 +4549,12 @@ private:
                 return false;
             }
 
-            if ((lp.vis & 1u) == 0u) continue;
+            const bool clipped_to_below = (lp.clip_flg & 1u) != 0u;
+            if (!clipped_to_below) clip_base_dropped = false;
+            else if (clip_base_dropped) continue;
+            auto drop_layer = [&]() noexcept { if (!clipped_to_below) clip_base_dropped = true; };
+
+            if ((lp.vis & 1u) == 0u) { drop_layer(); continue; }
             bool excluded = false;
             for (int k = 0; k < ws.excl_count; ++k) {
                 if (lp.prop_2e == ws.excl_keys[k]) { excluded = true; break; }
@@ -4522,15 +4567,16 @@ private:
                 ws.scene->ineligible.reject_feature = static_cast<uint8_t>(gp::FeatureId::ColorProofView);
                 return false;
             }
-            if (excluded) continue;
+            if (excluded) { drop_layer(); continue; }
             // Verified @ 0x1425ACCA3 -> 0x1424E2B70: skip File Object / Light Table / Frame layers
             // with PropID 0x07DA != 0 unconditionally (even when hide_draft == 0) so LazyFillLayer
             // never materializes CSP-skipped layers onto the canvas.
-            if (gp::is_layer_hidden_by_7da(lp.prop_7da, ws.hide_draft, lp.has_prop_708, lp.has_prop_709)) continue;
+            if (gp::is_layer_hidden_by_7da(lp.prop_7da, ws.hide_draft, lp.has_prop_708, lp.has_prop_709)) { drop_layer(); continue; }
 
             const bool inactive_cel = in_inactive_cel || ((lp.flags & 0x310000u) != 0u);
             if (inactive_cel && !ws.census_all_cels) {
                 collect_ahead_candidate(layer, layer_ctrl, lp, anc_kf, ws); // PR 4 (pure: zero CSP calls)
+                drop_layer();
                 continue;
             }
 
@@ -4671,7 +4717,17 @@ private:
             };
             gp::LayerPlan plan = gp::plan_layer(facts, policy_);
             if (plan.rejected()) { apply_plan(plan, 1u); return false; }
-            if (plan.skipped()) continue;
+            if (plan.skipped()) { drop_layer(); continue; }
+            // An effect on a folder (or paper) is drawn around its finished content. No GPU rung does that, and the
+            // leaf-effect check below never sees a folder: refuse here instead of drawing it without its effect.
+            if ((is_folder || is_paper) && lp.is_fx_prop) {
+                gp::LayerPlan r{};
+                r.action  = gp::PlanAction::Reject;
+                r.feature = is_folder ? gp::FeatureId::FolderLayerFx : gp::FeatureId::LeafLayerFx;
+                r.inelig  = gp::kIneligLayerFx5DE;
+                apply_plan(r, 1u);
+                return false;
+            }
             const bool      is_lazy   = plan.lazy();
             const gp::FeatureId lazy_feat = is_lazy ? plan.feature : gp::FeatureId::None;
             auto reject_lazy = [&](uint8_t branch, bool lz_mask = false) noexcept -> bool {
@@ -5033,7 +5089,7 @@ private:
             }
             plan = gp::plan_layer(facts, policy_);
             if (plan.rejected()) { apply_plan(plan, 6u, is_lazy, lazy_mask, false, color_bad_fmt, 0u); return false; }
-            if (plan.skipped()) { ++last_leaf_skips_; continue; }
+            if (plan.skipped()) { ++last_leaf_skips_; drop_layer(); continue; }
             const bool is_proxy = (plan.origin == gp::SurfaceOrigin::ProxyFx);
 
             // PR 3B: canvas-aligned ProxyFx surface over the layer's own (eager) color surface.
@@ -5422,8 +5478,50 @@ public:
             if (epoch_tbl_) epoch_tbl_->add_extra_user();
         } else if (!enabled && was) {
             if (epoch_tbl_) epoch_tbl_->remove_extra_user();
+            paint_cpu_behind_overlay(presenter);
             release_all(presenter, true);
         }
+    }
+
+    // Turning the GPU off mid-gesture: CSP's own window buffer still holds the picture from before the gesture. Let it
+    // paint the current one behind the overlay first, so removing the overlay never uncovers an old frame.
+    // UI thread, outside WM_PAINT. No-op without an overlay.
+    void paint_cpu_behind_overlay(D3D11FlipPresenter& presenter) noexcept {
+        if (in_timeout_redraw_ || presenter.attach_owner() != D3D11FlipPresenter::AttachOwner::PlaybackLease) return;
+        HWND h = presenter.active_hwnd();
+        const D3D11FlipRect sc = active_settle_scope(presenter);
+        if (!h || !IsWindow(h) || sc.empty()) return;
+        wait_and_cancel_preplan();
+        canon_settle();
+        ScopedTlsBool redraw_guard(in_timeout_redraw_, true);
+        invalidate_canvas_window(h, sc);
+        const RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
+        ::RedrawWindow(h, &r, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+        ::GdiFlush();
+        dwm_flush_safe();
+    }
+
+    // Complete-frame policy (gpu_playback_complete_frames).
+    void set_complete_frames(bool on) noexcept { complete_frames_cfg_ = on; }
+
+    // Blit side: this paint skipped the CPU for a GPU frame that could not be shown. The window buffer is therefore
+    // out of date. Leave GPU mode so the repaint the caller just queued is a CPU paint; without this the next paint
+    // skips the CPU again and the canvas stays frozen for the rest of the gesture.
+    void note_lease_present_failed(D3D11FlipPresenter& presenter) noexcept {
+        stats.gp_present_fails.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t doc = session_.doc_id;
+        if (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease) {
+            fallback_to_stock(doc, presenter, /*latch_for_doc=*/false);
+        } else {
+            wait_and_cancel_preplan();
+            invalidate_same_frame_reuse();
+            canon_settle();
+            gp::SessionEffects eff{};
+            session_ = gp::reduce_session(session_, gp::SessionEvent::DisableOrStockMode, eff);
+            stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+            interactive_mode_.store(0u, std::memory_order_relaxed);
+        }
+        latch_fallback(doc);
     }
 
     // E82 pose-keyed 3D cache settings (any thread). Applied on the UI thread at the next paint / pre-plan kick
@@ -5890,12 +5988,15 @@ public:
             last_main_renderer_.store(nullptr, std::memory_order_release);
         }
         clear_lazy_session_state();
-        clear_pending_settle_latch(/*count_cancel=*/false);
-        pending_settle_from_fallback_ = false;
         last_logged_rej_key_ = 0ULL;
         rej_log_count_       = 0u;
         const uint64_t dead_id = reinterpret_cast<uint64_t>(canvas_model);
+        if (play_refused_doc_ == dead_id) play_refused_doc_ = 0ULL;
+        if (session_fallback_doc_ == dead_id) session_fallback_doc_ = 0ULL;
         if (session_.doc_id == dead_id || last_rendered_doc_id_ == dead_id) {
+            // Only the document that owns the overlay may drop its settle: closing another tab must not strand it.
+            clear_pending_settle_latch(/*count_cancel=*/false);
+            pending_settle_from_fallback_ = false;
             gp::SessionEffects eff{};
             session_ = gp::reduce_session(session_, gp::SessionEvent::DisableOrStockMode, eff);
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
@@ -5912,6 +6013,7 @@ public:
         wait_and_cancel_preplan();
         invalidate_same_frame_reuse();
         PlayStartGuard guard{};
+        play_refused_doc_ = 0ULL;
         stats.play_starts_seen.fetch_add(1, std::memory_order_relaxed);
         if (!is_enabled() || !scene_reader_.ready()) { stats.init_fail_step.store(201u, std::memory_order_relaxed); return guard; }
 
@@ -5956,17 +6058,23 @@ public:
 
         if (!eligible) {
             log_rejection_once("play", scene_scratch_.ineligible, l_vis, l_tot);
-            // Latch fallback doc so on_canvas_paint(Playback) does not immediately re-arm & thrash VRAM
-            // during the same rejected playback session (cleared in on_play_stop).
-            session_fallback_doc_ = reinterpret_cast<uint64_t>(model);
             gp::SessionEffects eff{};
             session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStartRefused, eff);
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
             // Immediately release + flush + trim any stale Engine 82 VRAM from a previous document
             // BEFORE CSP's CPU pre-render loop runs so WDDM PrivateUsage does not push CSP into SWP_0!
             if (engine_.pool_stats().vram_bytes_allocated > 0ULL) {
-                release_all(presenter, false);
+                // A scrub overlay may still be up (its 750 ms tail). Settle it normally instead of dropping it over the
+                // picture from before the scrub; the swapchain keeps its frame, so the tile pools can go right away.
+                on_play_stop(presenter, presenter.active_hwnd());
+                engine_.release_all();
+                bump_pose_salt(); // E82 pose cache: every pose page died with the arenas
+                note_vram_telemetry();
+                stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
             }
+            // on_canvas_paint(Playback) must not re-arm & thrash VRAM during this refused playback. Kept apart from
+            // session_fallback_doc_, which the settle above clears; on_play_stop / the next start clear this one.
+            play_refused_doc_ = reinterpret_cast<uint64_t>(model);
             return guard;
         }
 
@@ -6013,6 +6121,7 @@ public:
         // pollute seq_table (release_all() and doc-change/rebuild still clear/replace it).
         scene_reader_.clear_surface_cache();
         session_fallback_doc_ = 0ULL;
+        play_refused_doc_     = 0ULL;
         interactive_mode_.store(0u, std::memory_order_relaxed);
         // Keep ensured_rects_ keyed by (content_gen, tile_write_seq) across idle/settle so chained
         // pan/zoom/rotate strokes on an unchanged frame skip redundant EnsureRendered calls!
@@ -6053,6 +6162,7 @@ public:
         uint32_t            max_threads
     ) noexcept {
         if (!is_enabled() || session_.phase != gp::SessionPhase::Playing) return;
+        if (CrashShieldRegistry::get().is_tripped(ShieldEngine::GpuPlayback)) return;
         if (want_parity_dump_.load(std::memory_order_relaxed)) return;
         if (last_rendered_win_.empty() || last_rendered_doc_id_ == 0ULL) return;
         if (!engine_.is_ready() || engine_.device_gen() != last_rendered_dev_gen_) return;
@@ -6408,7 +6518,15 @@ public:
             return PaintVerdict::FallbackStock;
         }
 
-        if (session_fallback_doc_ != 0ULL && session_fallback_doc_ == doc_id) {
+        if (is_playback_req && play_refused_doc_ != 0ULL && play_refused_doc_ == doc_id) {
+            fallback_to_stock(doc_id, presenter, false, this_paint_covers_scope, snap.vp.window_off, out_expect_settle_blit);
+            return PaintVerdict::FallbackStock;
+        }
+        if (fallback_latched(doc_id, is_playback_req, GetTickCount64())) return PaintVerdict::FallbackStock;
+        // Nothing could be shown right now (display driver recovering, DirectComposition backing off): stay on the CPU
+        // instead of rendering a frame that has nowhere to go.
+        if (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::None && !presenter.can_attach_now()) {
+            fallback_to_stock(doc_id, presenter, false, this_paint_covers_scope, snap.vp.window_off, out_expect_settle_blit);
             return PaintVerdict::FallbackStock;
         }
 
@@ -6471,7 +6589,7 @@ public:
             const auto req = current_frame_caps(snap.canvas_w, snap.canvas_h);
             return req.cap_w > cur.cap_w || req.cap_h > cur.cap_h;
         }();
-        if (!ensure_engine_ready(presenter, snap.canvas_w, snap.canvas_h) ||
+        if (!ensure_engine_ready(presenter, snap.canvas_w, snap.canvas_h) || !run_gpu_selftest(presenter) ||
             ((just_armed || need_cap_grow) && !rearm_vram_budget(presenter, snap.canvas_w, snap.canvas_h))) {
             fallback_to_stock(doc_id, presenter);
             return PaintVerdict::FallbackStock;
@@ -6836,6 +6954,49 @@ public:
                 fres.ok = true;
             }
         }
+
+        // Complete frames only. A frame with a tile that is missing, coarser or from another cel is finished now, with a
+        // longer deadline, and if that fails the CPU draws this paint; the overlay keeps the last complete frame up
+        // meanwhile. A late frame is a hitch, a mixed one is a visible glitch.
+        if (complete_frames_cfg_ && !win.empty() && !snap.vp.all_surround && !snap.vp.blank_white && !fres.exact) {
+            stats.gp_incomplete_frames.fetch_add(1, std::memory_order_relaxed);
+            const bool own_scene = (active_scene == &scene_scratch_);
+            bool usable = true;
+            for (uint32_t pass = 0u; usable && pass < kFinishPasses && !fres.exact; ++pass) {
+                if (own_scene && !scene_scratch_.lazy.empty() && (fres.has_stale || last_frame_mat_deferred_ != 0u)) {
+                    bool latch_doc = false;
+                    mat_budget_override_ms_ = kFinishBudgetMs;
+                    usable = materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq, req_mode, pan_input_active, &latch_doc);
+                    mat_budget_override_ms_ = 0u;
+                    if (usable && !scene_scratch_.proxy_fx.empty()) {
+                        bool latch_fx = false;
+                        usable = materialize_proxy_fx_for_paint(snap, win, req_mode, latch_fx);
+                    }
+                    usable = usable && resolve_adjust_for(scene_scratch_);
+                    if (!usable) break;
+                    latest_adjust_h_ = scene_scratch_.adjust_hash;
+                }
+                fres = engine_.render(*active_scene, *active_surfaces, win, tile_src_, kFinishBudgetMs, copt,
+                                      /*generate_mips=*/true, mt_for);
+                if (!fres.ok && (fres.device_lost || engine_.device_lost())) {
+                    presenter.handle_device_lost_hr(engine_.last_device_lost_hr());
+                }
+                usable = fres.ok;
+            }
+            if (!usable || !fres.exact) {
+                stats.gp_incomplete_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                stats.gp_incomplete_last.store((fres.has_stale ? 1u : 0u) | (fres.has_missing_content ? 2u : 0u) |
+                                               (fres.stats.read_failures != 0u ? 4u : 0u) | (last_frame_mat_deferred_ != 0u ? 8u : 0u) |
+                                               (usable ? 0u : 16u), std::memory_order_relaxed);
+                // Twice in a row: this scene cannot be completed right now, stop trying for a while.
+                const bool give_up = (++incomplete_streak_ >= 2u);
+                fallback_to_stock(doc_id, presenter, is_playback_req || give_up, this_paint_covers_scope,
+                                  snap.vp.window_off, out_expect_settle_blit);
+                return PaintVerdict::FallbackStock;
+            }
+            stats.gp_incomplete_finished.fetch_add(1, std::memory_order_relaxed);
+        }
+        incomplete_streak_ = 0u;
 
         // Presentable-surface invariant: NEVER return BypassCpuPaint when try_present_playback_lease()
         // would have no valid canvas SRV (and isn't all_surround / blank_white), otherwise CSP skips
@@ -8459,7 +8620,7 @@ private:
         mc.scene         = &scene_scratch_;
         mc.surfaces      = &surf_scratch_;
         mc.mask_renderer = has_composite_renderer(snap.layer_ren) ? snap.layer_ren : nullptr;
-        const uint32_t budget_ms = compute_lazy_mat_budget_ms(
+        const uint32_t budget_ms = (mat_budget_override_ms_ != 0u) ? mat_budget_override_ms_ : compute_lazy_mat_budget_ms(
             mat_budget_ms_cfg_,
             req_mode == InteractiveMode::PanZoom,
             req_mode == InteractiveMode::Scrub,
@@ -8574,7 +8735,12 @@ private:
         if (pose_salt_bump_pending_) { // key drift / audit mismatch: every current pose key becomes unreachable
             pose_salt_bump_pending_ = false;
             bump_pose_salt();
+            engine_.invalidate_frame_cache();
             invalidate_same_frame_reuse();
+            // The scene built above still names the pose pages just proven wrong: Stock draws this one paint, and the
+            // next one builds fresh keys.
+            if (out_latch_doc) *out_latch_doc = false;
+            return false;
         }
         return true;
     }
@@ -8865,7 +9031,7 @@ private:
         wait_and_cancel_preplan();
         invalidate_same_frame_reuse();
         canon_settle(); // I-CANON-SETTLE: a Stock paint renders every canonical layer fresh
-        if (latch_for_doc) session_fallback_doc_ = doc_id;
+        if (latch_for_doc) latch_fallback(doc_id);
         interactive_mode_.store(0u, std::memory_order_relaxed);
 
         if (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease) {
@@ -8873,6 +9039,8 @@ private:
                 (session_.phase == gp::SessionPhase::SettlePaint ||
                  session_.phase == gp::SessionPhase::SettleBlit);
             if (!already_settling) {
+                const D3D11FlipRect sc_q = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
+                if (!sc_q.empty()) presenter.queue_mirror_sample_16(sc_q); // what the settle is compared against
                 // Issue #111 P0/P1: keep the overlay UP until CSP paints a fresh covering CPU frame
                 // (and EndPaint + GdiFlush + DwmFlush complete), instead of detaching early over stale pixels!
                 stats.frames_fallback.fetch_add(1, std::memory_order_relaxed);
@@ -8928,6 +9096,45 @@ private:
         bool&               out_expect_settle
     ) noexcept {
         fallback_to_stock(doc_id, presenter, latch_for_doc, can_settle_this_paint, settle_off, &out_expect_settle);
+    }
+
+    // Is this document's paint left to the CPU? Playback stays there until it stops. A pan or scrub may try again after
+    // a pause: most reasons for the latch (a driver reset, memory taken by another program, a layer in mid-edit) pass by
+    // themselves.
+    bool fallback_latched(uint64_t doc_id, bool is_playback, uint64_t now_ms) noexcept {
+        if (session_fallback_doc_ == 0ULL || session_fallback_doc_ != doc_id) return false;
+        if (is_playback || fallback_latch_ms_ == 0ULL || now_ms < fallback_latch_ms_ || (now_ms - fallback_latch_ms_) < kFallbackRetryMs) return true;
+        session_fallback_doc_ = 0ULL;
+        return false;
+    }
+
+    void latch_fallback(uint64_t doc_id) noexcept {
+        session_fallback_doc_ = doc_id;
+        fallback_latch_ms_    = GetTickCount64();
+    }
+
+    // One-time proof that this PC's graphics card and driver compute the same pixels as the CPU reference (gp_selftest.hpp).
+    // Repeated only after a device loss: a driver update in mid-session is a different driver.
+    bool run_gpu_selftest(D3D11FlipPresenter& presenter) noexcept {
+        const uint64_t losses = presenter.device_losts_count();
+        const uint32_t retry  = GpuHealth::get().retry_gen();
+        if (selftest_state_ != 0u && selftest_losses_ == losses && selftest_retry_gen_ == retry) return selftest_state_ != 2u;
+        const auto dref = presenter.device_ref();
+        if (!dref.dev || !dref.ctx) return false;
+        const gp::SelfTestResult r = gp::run_gpu_selftest(dref.dev, dref.ctx);
+        invalidate_same_frame_reuse(); // the probe shared our immediate context
+        stats.gp_selftest_us.store(r.elapsed_us, std::memory_order_relaxed);
+        stats.gp_selftest_bad.store(r.bad, std::memory_order_relaxed);
+        stats.gp_selftest_max.store(r.max_diff, std::memory_order_relaxed);
+        // Unavailable (no memory for the probe) says nothing about the pixels: recorded, never held against the card.
+        selftest_state_     = (r.verdict == gp::SelfTestVerdict::Pass) ? 1u : ((r.verdict == gp::SelfTestVerdict::WrongPixels) ? 2u : 3u);
+        selftest_losses_    = losses;
+        selftest_retry_gen_ = retry;
+        stats.gp_selftest_state.store(selftest_state_, std::memory_order_relaxed);
+        if (selftest_state_ != 2u) return true;
+        stats.init_fail_step.store(5u, std::memory_order_relaxed);
+        GpuHealth::get().note(GpuFault::WrongPixels, GetTickCount64());
+        return false;
     }
 
     void note_lowering_telemetry(const gp::FrameScene& sc) noexcept {
@@ -9167,6 +9374,17 @@ private:
     bool                  first_frame_recorded_ = false;
     uint64_t              stop_stamp_ms_        = 0ULL;
     uint64_t              session_fallback_doc_ = 0ULL;
+    static constexpr uint64_t kFallbackRetryMs = 3000ULL;
+    uint64_t              fallback_latch_ms_    = 0ULL; // when session_fallback_doc_ was set
+    uint64_t              play_refused_doc_     = 0ULL; // document whose current playback the play-start check refused
+    static constexpr uint32_t kFinishPasses    = 2u;    // extra tries to complete a frame in the same paint
+    static constexpr uint32_t kFinishBudgetMs  = 250u;  // per try, for uploads and for CSP's own layer rendering
+    bool                  complete_frames_cfg_    = true;
+    uint32_t              mat_budget_override_ms_ = 0u;
+    uint32_t              incomplete_streak_      = 0u;
+    uint32_t              selftest_state_         = 0u; // 0 = not run, 1 = passed, 2 = failed, 3 = could not run
+    uint64_t              selftest_losses_        = 0ULL;
+    uint32_t              selftest_retry_gen_     = 0u;
     uint64_t              light_brush_doc_id_   = 0ULL;
     uint64_t              light_brush_scene_gen_= 0ULL;
     std::atomic<uint32_t> interactive_mode_{0u};
@@ -9386,6 +9604,9 @@ public:
         bool can_settle_this_paint, const void* settle_off, bool& out_expect_settle
     ) noexcept {
         fallback_to_stock(doc_id, presenter, latch_for_doc, can_settle_this_paint, settle_off, out_expect_settle);
+    }
+    bool debug_fallback_latched_for_test(uint64_t doc_id, bool is_playback, uint64_t now_ms) noexcept {
+        return fallback_latched(doc_id, is_playback, now_ms);
     }
     uint64_t debug_stop_stamp_ms() const noexcept { return stop_stamp_ms_; }
     void debug_set_stop_stamp_ms_for_test(uint64_t ts) noexcept { stop_stamp_ms_ = ts; }

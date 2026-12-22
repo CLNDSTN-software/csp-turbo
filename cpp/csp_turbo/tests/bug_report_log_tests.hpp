@@ -1224,7 +1224,7 @@ static int run_bug_report_log_tests() {
         static_assert(sizeof(TurboFeaturesPanel) == 1856u, "Gen-0 ABI: TurboFeaturesPanel size changed");
         static_assert(sizeof(TurboStats) == 3584u && kTurboStatsBugReportSlotOffset == 3584u,
                       "TurboStats unchanged (hot-reload ABI signature); the slot is the first 8 headroom bytes");
-        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size");
+        static_assert(sizeof(TurboConfigExt) == 920u, "TurboConfigExt size");
         chk(TurboFeaturesPanel::test_section_bits_unchanged(), "section_bit_does_not_shift: every existing section keeps its bit");
         PaddedCfg pc;
         TurboConfigExt* ext = init_padded(pc, 0x0C21u);

@@ -34,8 +34,9 @@ enum class GpuFault : uint32_t {
     EngineCrash     = 3,  // an exception inside a GPU engine
     WrongPixels     = 4,  // the self-check drew something else than the CPU reference
     SoftwareAdapter = 5,  // Windows only offers its software renderer (no usable GPU, remote session)
+    PresentFailed   = 6,  // a finished frame could not be put on the screen
 };
-inline constexpr uint32_t kGpuFaultKinds = 6u;
+inline constexpr uint32_t kGpuFaultKinds = 7u;
 
 inline constexpr const char* gpu_fault_name(GpuFault f) noexcept {
     switch (f) {
@@ -44,6 +45,7 @@ inline constexpr const char* gpu_fault_name(GpuFault f) noexcept {
         case GpuFault::EngineCrash:     return "engine-crash";
         case GpuFault::WrongPixels:     return "wrong-pixels";
         case GpuFault::SoftwareAdapter: return "software-adapter";
+        case GpuFault::PresentFailed:   return "present-failed";
         default:                        return "none";
     }
 }
@@ -53,8 +55,9 @@ inline constexpr const wchar_t* gpu_fault_user_text(GpuFault f) noexcept {
     switch (f) {
         case GpuFault::DeviceLost:      return L"Using the CPU for now: the graphics driver kept restarting. Click GPU to try again.";
         case GpuFault::DeviceCreate:    return L"Using the CPU for now: the graphics card could not be started. Click GPU to try again.";
-        case GpuFault::EngineCrash:     return L"Using the CPU for now: GPU drawing kept failing. Click GPU to try again.";
+        case GpuFault::EngineCrash:     return L"Using the CPU for now: GPU drawing ran into an error. Click GPU to try again.";
         case GpuFault::WrongPixels:     return L"Using the CPU for now: this graphics card drew wrong colors in a test. Click GPU to try again.";
+        case GpuFault::PresentFailed:   return L"Using the CPU for now: GPU drawing could not reach the screen. Click GPU to try again.";
         case GpuFault::SoftwareAdapter: return L"Using the CPU for now: Windows reports no graphics card to draw with. Click GPU to try again.";
         default:                        return L"";
     }
@@ -63,7 +66,8 @@ inline constexpr const wchar_t* gpu_fault_user_text(GpuFault f) noexcept {
 class GpuHealth {
 public:
     using LatchFn = void (*)(GpuFault) noexcept;
-    static constexpr uint32_t kMaxTracked = 16u;
+    static constexpr uint32_t kMaxTracked  = 16u;
+    static constexpr uint64_t kSameEventMs = 3000ULL;
 
     static GpuHealth& get() noexcept { static GpuHealth inst; return inst; }
 
@@ -75,18 +79,24 @@ public:
     void set_latch_fn(LatchFn fn) noexcept { latch_fn_.store(fn, std::memory_order_release); }
 
     // Any thread. Returns true when this report switched the session to the CPU.
-    // Proof that the GPU cannot draw here (wrong pixels, software renderer) switches at once; the rest need
-    // max_faults reports inside the window, so one driver update or one sleep/resume never costs the GPU path.
+    // Wrong pixels, a software renderer and a crash inside an engine switch at once (the crash shield turns that engine
+    // off anyway, and this way the panel says so). The rest need max_faults reports inside the window, so one driver
+    // update or one sleep/resume never costs the GPU path.
     bool note(GpuFault f, uint64_t now_ms) noexcept {
         const uint32_t k = static_cast<uint32_t>(f);
         if (k == 0u || k >= kGpuFaultKinds) return false;
         counts_[k].fetch_add(1u, std::memory_order_relaxed);
         if (!auto_fallback_.load(std::memory_order_relaxed)) return false;
-        bool trip = (f == GpuFault::WrongPixels || f == GpuFault::SoftwareAdapter);
+        bool trip = (f == GpuFault::WrongPixels || f == GpuFault::SoftwareAdapter || f == GpuFault::EngineCrash);
         if (!trip) {
             const uint32_t need = max_faults_.load(std::memory_order_relaxed);
             const uint64_t win  = window_ms_.load(std::memory_order_relaxed);
             AcquireSRWLockExclusive(&lock_);
+            // One driver reset hits every device we own: reports a few seconds apart are one event.
+            if (n_ != 0u && now_ms >= at_[n_ - 1u] && now_ms - at_[n_ - 1u] < kSameEventMs) {
+                ReleaseSRWLockExclusive(&lock_);
+                return false;
+            }
             if (n_ < kMaxTracked) {
                 at_[n_++] = now_ms;
             } else {

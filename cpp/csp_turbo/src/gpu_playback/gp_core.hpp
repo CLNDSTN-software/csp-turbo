@@ -3969,11 +3969,13 @@ inline void ref_interpret_tile(
     const TileProgram&          prog,
     std::span<const TileOp>     all_ops,
     CpuPageStore&               store,
-    std::vector<uint32_t>&      out_bgra_256x256
+    std::vector<uint32_t>&      out_bgra_256x256,
+    uint32_t                    step = 1u   // > 1: only every step-th pixel of every step-th row is computed
 ) {
     out_bgra_256x256.assign(65536u, 0x00FFFFFFu);
-    for (uint32_t py = 0u; py < 256u; ++py) {
-        for (uint32_t px = 0u; px < 256u; ++px) {
+    if (step == 0u) step = 1u;
+    for (uint32_t py = 0u; py < 256u; py += step) {
+        for (uint32_t px = 0u; px < 256u; px += step) {
             uint32_t acc = 0x00FFFFFFu;
             uint32_t src = 0u;
             uint32_t mk1 = 255u;
