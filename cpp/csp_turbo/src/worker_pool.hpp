@@ -132,8 +132,8 @@ public:
     }
 
     void shutdown() {
-        if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
-        for (int s = 0; busy_.load(std::memory_order_acquire) && s < 250; ++s) {
+        if (!initialized_.exchange(false, std::memory_order_seq_cst)) return;
+        while (busy_.load(std::memory_order_seq_cst)) {
             Sleep(1);
         }
         stop_.store(true, std::memory_order_release);
@@ -141,7 +141,7 @@ public:
         WakeByAddressAll(&generation_);
         for (uint32_t i = 0; i < worker_count_; ++i) {
             if (threads_[i]) {
-                WaitForSingleObject(threads_[i], 2000);
+                WaitForSingleObject(threads_[i], INFINITE);
                 CloseHandle(threads_[i]);
                 threads_[i] = nullptr;
             }
@@ -153,7 +153,7 @@ public:
     bool dispatch(int32_t count, ParallelForInvokeFn invoke, void* payload, uint32_t max_threads) {
         if (count <= 0 || !invoke) return false;
         if (count == 1 || max_threads <= 1 || g_in_parallel_for ||
-            !initialized_.load(std::memory_order_acquire) || worker_count_ == 0) {
+            !initialized_.load(std::memory_order_acquire)) {
             const bool prev = g_in_parallel_for;
             g_in_parallel_for = true;
             run_range_seh(count, invoke, payload);
@@ -163,7 +163,16 @@ public:
 
         // Non-blocking try-acquire: if another thread already owns the pool, run inline cleanly.
         bool expected = false;
-        if (!busy_.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
+        if (!busy_.compare_exchange_strong(expected, true, std::memory_order_seq_cst)) {
+            const bool prev = g_in_parallel_for;
+            g_in_parallel_for = true;
+            run_range_seh(count, invoke, payload);
+            g_in_parallel_for = prev;
+            return false;
+        }
+        // Dekker seq_cst re-check against concurrent shutdown() so workers can never break on stop_ mid-dispatch.
+        if (!initialized_.load(std::memory_order_seq_cst) || stop_.load(std::memory_order_acquire) || worker_count_ == 0) {
+            busy_.store(false, std::memory_order_release);
             const bool prev = g_in_parallel_for;
             g_in_parallel_for = true;
             run_range_seh(count, invoke, payload);
@@ -360,8 +369,8 @@ public:
     }
 
     void shutdown() {
-        if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
-        for (int s = 0; busy_.load(std::memory_order_acquire) && s < 250; ++s) {
+        if (!initialized_.exchange(false, std::memory_order_seq_cst)) return;
+        while (busy_.load(std::memory_order_seq_cst)) {
             Sleep(1);
         }
         stop_.store(true, std::memory_order_release);
@@ -369,7 +378,7 @@ public:
         WakeByAddressAll(&generation_);
         for (uint32_t i = 0; i < worker_count_; ++i) {
             if (threads_[i]) {
-                WaitForSingleObject(threads_[i], 2000);
+                WaitForSingleObject(threads_[i], INFINITE);
                 CloseHandle(threads_[i]);
                 threads_[i] = nullptr;
             }
@@ -380,7 +389,7 @@ public:
     // Dispatches fn over horizontal strips of `br`. Returns true if executed multi-threaded.
     bool dispatch_strips(const PWBlockRender* br, KernelFn fn, int32_t min_pixels) {
         if (!br || !fn) return false;
-        if (!initialized_.load(std::memory_order_acquire) || worker_count_ == 0) {
+        if (!initialized_.load(std::memory_order_acquire)) {
             call_kernel_seh(fn, const_cast<PWBlockRender*>(br));
             return false;
         }
@@ -394,7 +403,12 @@ public:
 
         // Non-blocking ownership: if another CSP thread is currently using the pool, run inline.
         bool expected = false;
-        if (!busy_.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
+        if (!busy_.compare_exchange_strong(expected, true, std::memory_order_seq_cst)) {
+            call_kernel_seh(fn, const_cast<PWBlockRender*>(br));
+            return false;
+        }
+        if (!initialized_.load(std::memory_order_seq_cst) || stop_.load(std::memory_order_acquire) || worker_count_ == 0) {
+            busy_.store(false, std::memory_order_release);
             call_kernel_seh(fn, const_cast<PWBlockRender*>(br));
             return false;
         }
@@ -628,9 +642,13 @@ public:
     }
 
     void shutdown(bool process_terminating = false) noexcept {
-        if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
+        if (!process_terminating) AcquireSRWLockExclusive(&init_lock_);
+        if (!initialized_.exchange(false, std::memory_order_seq_cst)) {
+            if (!process_terminating) ReleaseSRWLockExclusive(&init_lock_);
+            return;
+        }
         if (!process_terminating) {
-            for (int s = 0; busy_.load(std::memory_order_acquire) && s < 250; ++s) {
+            while (busy_.load(std::memory_order_seq_cst)) {
                 Sleep(1);
             }
         }
@@ -642,13 +660,14 @@ public:
         for (uint32_t i = 0; i < worker_count_; ++i) {
             if (threads_[i]) {
                 if (!process_terminating) {
-                    WaitForSingleObject(threads_[i], 2000);
+                    WaitForSingleObject(threads_[i], INFINITE);
                 }
                 CloseHandle(threads_[i]);
                 threads_[i] = nullptr;
             }
         }
         worker_count_ = 0;
+        if (!process_terminating) ReleaseSRWLockExclusive(&init_lock_);
     }
 
     uint32_t worker_count() const noexcept { return worker_count_; }
@@ -669,7 +688,7 @@ public:
     bool dispatch(int32_t count, ParallelForInvokeFn invoke, void* payload, uint32_t max_threads) noexcept {
         if (count <= 0 || !invoke) return false;
         if (count == 1 || max_threads <= 1 || g_in_parallel_for ||
-            !initialized_.load(std::memory_order_acquire) || worker_count_ == 0) {
+            !initialized_.load(std::memory_order_acquire)) {
             const bool prev = g_in_parallel_for;
             g_in_parallel_for = true;
             run_range_seh(count, invoke, payload);
@@ -703,7 +722,15 @@ public:
         }
 
         bool expected = false;
-        if (!busy_.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
+        if (!busy_.compare_exchange_strong(expected, true, std::memory_order_seq_cst)) {
+            const bool prev = g_in_parallel_for;
+            g_in_parallel_for = true;
+            run_range_seh(count, invoke, payload);
+            g_in_parallel_for = prev;
+            return false;
+        }
+        if (!initialized_.load(std::memory_order_seq_cst) || stop_.load(std::memory_order_acquire) || worker_count_ == 0) {
+            busy_.store(false, std::memory_order_release);
             const bool prev = g_in_parallel_for;
             g_in_parallel_for = true;
             run_range_seh(count, invoke, payload);
@@ -795,13 +822,18 @@ public:
     bool dispatch_leaf(int32_t count, ParallelForInvokeFn invoke, void* payload, uint32_t max_threads) noexcept {
         if (count <= 0 || !invoke) return false;
         if (count == 1 || max_threads <= 1 ||
-            !initialized_.load(std::memory_order_acquire) || worker_count_ == 0) {
+            !initialized_.load(std::memory_order_acquire)) {
             run_range_seh(count, invoke, payload);
             return false;
         }
 
         bool expected = false;
-        if (!busy_.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
+        if (!busy_.compare_exchange_strong(expected, true, std::memory_order_seq_cst)) {
+            run_range_seh(count, invoke, payload);
+            return false;
+        }
+        if (!initialized_.load(std::memory_order_seq_cst) || stop_.load(std::memory_order_acquire) || worker_count_ == 0) {
+            busy_.store(false, std::memory_order_release);
             run_range_seh(count, invoke, payload);
             return false;
         }
