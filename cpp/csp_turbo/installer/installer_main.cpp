@@ -142,9 +142,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
         opt.register_uninstaller = true;
         opt.elevated_child_only = true;
 
-        OperationResult res = (elevated_op == L"install")
-            ? install_payload(hInstance, opt)
-            : uninstall_payload(opt);
+        OperationResult res;
+        if (elevated_op == L"install") {
+            res = install_payload(hInstance, opt);
+        } else if (elevated_op == L"uninstall") {
+            res = uninstall_payload(opt);
+        } else {
+            res.ok = false;
+            res.error_title = L"Invalid operation";
+            res.error_detail = L"Unknown --elevated-op value.";
+        }
         if (!result_file.empty()) write_result_file(result_file, res);
         exit_code = res.ok ? 0 : 1;
     } else if (mode_install || mode_uninstall) {

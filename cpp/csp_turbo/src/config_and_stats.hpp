@@ -366,6 +366,13 @@ struct TurboConfigExt {
     // 0 = Fully collapsed thin bar (state 3, default), 1 = Semi-collapsed icon strip (state 2).
     // Appended strictly at the tail (not in the Gen-0 signature).
     int32_t  double_tap_header_collapse_mode = 0;     // 0=full (state 3), 1=semi-collapsed (state 2)
+    // v1.0.7 Experimental (Performance): master GPU / CPU drawing switch (gpu_health.hpp). 0 keeps every per-engine
+    // choice above but lets none of them draw. Appended strictly at the tail (not in the Gen-0 signature).
+    int32_t  gpu_rendering                   = 1;     // 1=GPU (default), 0=CPU only
+    int32_t  gpu_auto_fallback               = 1;     // 1=switch this session to the CPU after repeated GPU failures
+    int32_t  gpu_fallback_faults             = 3;     // 1..16 failures inside the window below
+    int32_t  gpu_fallback_window_min         = 10;    // 1..240 minutes
+    int32_t  gpu_playback_complete_frames    = 1;     // 1=never show a GPU frame with missing or old tiles, 0=show and sharpen later
 };
 static_assert(offsetof(TurboConfigExt, gpu_playback_memo_share_pct) == 840u,
               "gpu_playback_memo_share_pct must be appended at the TurboConfigExt tail");
@@ -384,7 +391,12 @@ static_assert(offsetof(TurboConfigExt, gpu_playback_idle_pressure_ms) == 884u, "
 static_assert(offsetof(TurboConfigExt, exp_disable_alt_menu) == 888u, "exp_disable_alt_menu must be appended at the TurboConfigExt tail");
 static_assert(offsetof(TurboConfigExt, smart_fill_freehand_dam) == 892u, "smart_fill_freehand_dam must be appended at the TurboConfigExt tail");
 static_assert(offsetof(TurboConfigExt, double_tap_header_collapse_mode) == 896u, "double_tap_header_collapse_mode must be appended at the TurboConfigExt tail");
-static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size unexpected");
+static_assert(offsetof(TurboConfigExt, gpu_rendering) == 900u, "gpu_rendering must be appended at the TurboConfigExt tail");
+static_assert(offsetof(TurboConfigExt, gpu_auto_fallback) == 904u, "gpu_auto_fallback offset unexpected");
+static_assert(offsetof(TurboConfigExt, gpu_fallback_faults) == 908u, "gpu_fallback_faults offset unexpected");
+static_assert(offsetof(TurboConfigExt, gpu_fallback_window_min) == 912u, "gpu_fallback_window_min offset unexpected");
+static_assert(offsetof(TurboConfigExt, gpu_playback_complete_frames) == 916u, "gpu_playback_complete_frames offset unexpected");
+static_assert(sizeof(TurboConfigExt) == 920u, "TurboConfigExt size unexpected");
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
 
@@ -1315,6 +1327,14 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         (GetPrivateProfileIntW(L"csp_turbo", L"exp_disable_alt_menu", 1, ini_path) != 0) ? 1 : 0;
     ext.smart_fill_freehand_dam        =
         (GetPrivateProfileIntW(L"csp_turbo", L"smart_fill_freehand_dam", 1, ini_path) != 0) ? 1 : 0;
+    ext.gpu_rendering                  = (GetPrivateProfileIntW(L"csp_turbo", L"gpu_rendering", 1, ini_path) != 0) ? 1 : 0;
+    ext.gpu_auto_fallback              = (GetPrivateProfileIntW(L"csp_turbo", L"gpu_auto_fallback", 1, ini_path) != 0) ? 1 : 0;
+    ext.gpu_fallback_faults            = std::clamp<int>(static_cast<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_fallback_faults", 3, ini_path)), 1, 16);
+    ext.gpu_fallback_window_min        = std::clamp<int>(static_cast<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_fallback_window_min", 10, ini_path)), 1, 240);
+    ext.gpu_playback_complete_frames   =
+        (GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_complete_frames", 1, ini_path) != 0) ? 1 : 0;
     return ext;
 }
 
@@ -1546,6 +1566,11 @@ inline void serialize_config_kv(const TurboConfig& cfg, const TurboConfigExt* ex
         add_u32 ("double_tap_header_collapse_mode",     static_cast<uint32_t>(std::clamp<int32_t>(ext->double_tap_header_collapse_mode, 0, 1)));
         add_bool("exp_disable_alt_menu",                ext->exp_disable_alt_menu != 0);
         add_bool("smart_fill_freehand_dam",             ext->smart_fill_freehand_dam != 0);
+        add_bool("gpu_rendering",                       ext->gpu_rendering != 0);
+        add_bool("gpu_auto_fallback",                   ext->gpu_auto_fallback != 0);
+        add_u32 ("gpu_fallback_faults",                 static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_fallback_faults, 1, 16)));
+        add_u32 ("gpu_fallback_window_min",             static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_fallback_window_min, 1, 240)));
+        add_bool("gpu_playback_complete_frames",        ext->gpu_playback_complete_frames != 0);
     }
 }
 

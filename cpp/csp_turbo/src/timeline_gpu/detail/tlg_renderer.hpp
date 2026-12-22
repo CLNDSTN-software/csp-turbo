@@ -5,10 +5,10 @@
 //   2. Ruler pass   -> Under   (harvested [bar+0x318], A = 255), scissored to each claim.
 //   3. Playhead     -> Under   (band + line, UNDER the Body), d re-read from the ruler source (no framebuffer fetch).
 //   4. Composite    -> Compose (Load() Under + straight-alpha Body, CSP integer dA == 255 formula, A = 255).
-//   5. Temp Loop    -> Compose (opaque solid prims from temp_loop_prims()).
+//   5. Temp Loop    -> Compose (opaque solid prims from temp_loop_prims()), scissored to each claim.
 //   6. CopyResource Compose -> swapchain backbuffer, Present1(0, 0).
 //
-// Every presented pixel is A == 255 or (0,0,0,0): passes 2..4 are scissored to the claim set, the Compose clear is
+// Every presented pixel is A == 255 or (0,0,0,0): passes 2..5 are scissored to the claim set, the Compose clear is
 // exact zero, and pass 5 is opaque. Resources are keyed to the shared device's device_gen; no raw device / context
 // pointer is ever cached across frames (every call receives them), and the full pipeline state is bound per frame
 // (ClearState before and after) because the immediate context is shared with Engines 72 / 82.
@@ -479,8 +479,7 @@ private:
             TlgCBData cb{};
             cb.solid[0] = colorref_to_rgb(f.loop.p[i].col);
             write_cb(ctx, cb);
-            set_scissor(ctx, r);
-            ctx->Draw(3u, 0u);
+            for_each_clip(f, r, [&](const RECT& c) noexcept { set_scissor(ctx, c); ctx->Draw(3u, 0u); });
         }
     }
 

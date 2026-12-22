@@ -35,6 +35,8 @@
 //      - Zero impact on startup (lazy D3D11 init on first eligible call).
 //      - Cleanly falls back to CPU Engine 81b on unsupported formats (e.g.
 //        4-ch CMYK+A), small unbatched rects, device lost, or VRAM pressure.
+//      - Every new device first draws a known tile and must match the CPU engine
+//        bit for bit (run_self_test_locked); a software renderer is never used.
 //      - `reset_caches()` / `shutdown()` immediately frees all VRAM and RAM on
 //        Stock Mode toggle or hot-reload teardown.
 // ============================================================================
@@ -46,6 +48,9 @@
 #include <dxgi1_3.h>
 #include <d3dcompiler.h>
 #include <immintrin.h>
+
+#include "gpu_health.hpp"
+#include "gpu_vram_exempt.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -62,6 +67,9 @@ namespace csp_turbo {
 // Forward declaration from file_load_turbo.hpp (single source of truth for exact Keys a=-1.0 LUT)
 struct BicubicWeightsRow;
 inline const BicubicWeightsRow* bicubic_weights_lut() noexcept;
+// Forward declaration from file_load_turbo.hpp: what CPU Engine 81b draws for a request over one source tile.
+struct GpuBicubicResampleRequest;
+inline void bicubic_cpu_reference_bgra32(const GpuBicubicResampleRequest& req, const uint8_t* raw_tile, uint32_t* out_bgra);
 
 // ============================================================================
 // Pure-INT32 SM5.0 HLSL Compute Shader (zero FP64, 100.000% bit-exact Keys a=-1.0)
@@ -551,7 +559,19 @@ struct GpuTileEpochTable {
     static constexpr size_t kBuckets = 65536u;
     static constexpr size_t kMask    = kBuckets - 1u;
 
+    struct SeqEntry {
+        std::atomic<uintptr_t> tag{0};
+        std::atomic<uint64_t>  seq{0};
+    };
+    static constexpr size_t kSeqSets = 16384u;
+    static constexpr size_t kSeqMask = kSeqSets - 1u;
+    static constexpr size_t kSeqWays = 4u;
+
     std::atomic<uint64_t> buckets[kBuckets]{};
+    SeqEntry              seq_table[kSeqSets][kSeqWays]{};
+    std::atomic<uint64_t> set_evict_seq[kSeqSets]{};
+    std::atomic<uint64_t> global_write_seq{0};
+    std::atomic<uint64_t> seq_evictions{0};
     std::atomic<bool>     active{false};
     std::atomic<int32_t>  extra_users{0};
 
@@ -569,14 +589,76 @@ struct GpuTileEpochTable {
         return static_cast<size_t>(x) & kMask;
     }
 
-    __forceinline void bump(const void* te) noexcept {
+    __forceinline void bump(const void* te, bool record_write_seq = true) noexcept {
         if ((!active.load(std::memory_order_relaxed) && extra_users.load(std::memory_order_relaxed) <= 0) || !te) return;
-        buckets[hash_ptr(te)].fetch_add(1u, std::memory_order_release);
+        const size_t idx = hash_ptr(te);
+        buckets[idx].fetch_add(1u, std::memory_order_release);
+        if (!record_write_seq) return;
+        const uintptr_t ptr = reinterpret_cast<uintptr_t>(te);
+        const size_t set = idx & kSeqMask;
+        const uint64_t seq = global_write_seq.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+        size_t victim = 0u;
+        uint64_t min_seq = UINT64_MAX;
+        for (size_t w = 0u; w < kSeqWays; ++w) {
+            const uintptr_t t = seq_table[set][w].tag.load(std::memory_order_relaxed);
+            if (t == ptr) {
+                seq_table[set][w].seq.store(seq, std::memory_order_release);
+                return;
+            }
+            if (t == 0u) {
+                victim = w;
+                min_seq = 0ULL;
+            } else if (min_seq != 0ULL) {
+                const uint64_t s = seq_table[set][w].seq.load(std::memory_order_relaxed);
+                if (s < min_seq) {
+                    min_seq = s;
+                    victim = w;
+                }
+            }
+        }
+        if (min_seq != 0ULL) {
+            uint64_t prev_ev = set_evict_seq[set].load(std::memory_order_relaxed);
+            while (min_seq > prev_ev &&
+                   !set_evict_seq[set].compare_exchange_weak(prev_ev, min_seq, std::memory_order_release, std::memory_order_relaxed)) {}
+        }
+        seq_table[set][victim].seq.store(0ULL, std::memory_order_relaxed);
+        seq_table[set][victim].tag.store(ptr, std::memory_order_release);
+        seq_table[set][victim].seq.store(seq, std::memory_order_release);
+        if (min_seq != 0ULL) {
+            seq_evictions.fetch_add(1ULL, std::memory_order_relaxed);
+        }
     }
 
     __forceinline uint64_t read(const void* te) const noexcept {
         if (!te) return 0u;
         return buckets[hash_ptr(te)].load(std::memory_order_acquire);
+    }
+
+    __forceinline uint64_t read_write_seq(const void* te) const noexcept {
+        if (!te) return 0ULL;
+        const uintptr_t ptr = reinterpret_cast<uintptr_t>(te);
+        const size_t set = hash_ptr(te) & kSeqMask;
+        for (size_t w = 0u; w < kSeqWays; ++w) {
+            const uintptr_t t0 = seq_table[set][w].tag.load(std::memory_order_acquire);
+            if (t0 != ptr) continue;
+            const uint64_t s = seq_table[set][w].seq.load(std::memory_order_acquire);
+            const uintptr_t t1 = seq_table[set][w].tag.load(std::memory_order_acquire);
+            if (t1 == ptr && s != 0ULL) return s;
+        }
+        return 0ULL;
+    }
+
+    __forceinline uint64_t read_write_seq_or_evict(const void* te, bool& out_from_evict) const noexcept {
+        out_from_evict = false;
+        const uint64_t exact = read_write_seq(te);
+        if (exact != 0ULL || !te) return exact;
+        const size_t set = hash_ptr(te) & kSeqMask;
+        const uint64_t ev = set_evict_seq[set].load(std::memory_order_acquire);
+        if (ev != 0ULL) {
+            out_from_evict = true;
+            return ev;
+        }
+        return 0ULL;
     }
 };
 
@@ -636,12 +718,42 @@ struct GpuBicubicResampleRequest {
 };
 
 // ============================================================================
+// Pure Testable Adapter / Pool Policy
+// ============================================================================
+struct GpuAdapterInfo {
+    uint32_t vendor_id       = 0u;
+    uint32_t device_id       = 0u;
+    uint32_t flags           = 0u;   // DXGI_ADAPTER_DESC1::Flags
+    uint64_t dedicated_bytes = 0ULL;
+    bool software() const noexcept { return vram_exempt::is_software_adapter(vendor_id, device_id, flags); }
+};
+
+// The configured adapter, else (-1, gone or a software renderer) the hardware one with the most memory of its own.
+// Returns -1 when Windows lists no hardware adapter at all.
+inline int32_t pick_resample_adapter(const GpuAdapterInfo* a, int32_t n, int32_t want_idx) noexcept {
+    if (want_idx >= 0 && want_idx < n && !a[want_idx].software()) return want_idx;
+    int32_t best = -1;
+    for (int32_t i = 0; i < n; ++i) {
+        if (!a[i].software() && (best < 0 || a[i].dedicated_bytes > a[best].dedicated_bytes)) best = i;
+    }
+    return best;
+}
+
+// At most a quarter of a graphics card's own memory. Integrated graphics (little or none) take the pool from system
+// RAM, which CSP needs more, so they get a small fixed one.
+inline int32_t resample_pool_cap_mb(int32_t cfg_mb, uint64_t dedicated_mb) noexcept {
+    if (dedicated_mb < (vram_exempt::kIntegratedMaxDedicated >> 20)) return std::min<int32_t>(cfg_mb, 128);
+    return std::min<int32_t>(cfg_mb, static_cast<int32_t>(std::min<uint64_t>(4096ULL, dedicated_mb / 4ULL)));
+}
+
+// ============================================================================
 // Main Persistent-VRAM D3D11 Compute Engine (Engine 81c)
 // ============================================================================
 class GpuBicubicResampleEngine {
 public:
     // Live telemetry counters (lock-free, exposed to cold_play_bench & stats)
     std::atomic<uint64_t> calls_handled{0};
+    std::atomic<bool>     pixels_in_caches_{false};
     std::atomic<uint64_t> gpu_dispatches{0};
     std::atomic<uint64_t> ring_hits{0};
     std::atomic<uint64_t> tile_vram_hits{0};
@@ -657,6 +769,7 @@ public:
     std::atomic<uint32_t> active_pool_used{0};
     std::atomic<uint32_t> init_fail_step{0};
     std::atomic<uint32_t> init_fail_hr{0};
+    std::atomic<uint32_t> self_test_us{0};   // known-answer check of the current device
 
     GpuTileEpochTable epoch_table;
 
@@ -671,8 +784,14 @@ public:
     }
 
     // Called from detour_tile_unlock_write BEFORE releasing CSP's per-tile lock!
-    __forceinline void on_tile_unlock_write(const void* te) noexcept {
-        epoch_table.bump(te);
+    __forceinline void on_tile_unlock_write(const void* te, bool record_write_seq = true) noexcept {
+        epoch_table.bump(te, record_write_seq);
+    }
+    uint64_t seq_evictions() const noexcept {
+        return epoch_table.seq_evictions.load(std::memory_order_relaxed);
+    }
+    uint64_t ring_hits_count() const noexcept {
+        return ring_hits.load(std::memory_order_relaxed);
     }
 
     void configure(int32_t adapter_idx, int32_t vram_budget_mb) noexcept {
@@ -700,15 +819,26 @@ public:
         }
         if (start_async_prewarm &&
             !initialized_atomic_.load(std::memory_order_acquire) &&
-            !permanently_disabled_.load(std::memory_order_relaxed)) {
+            is_ready_or_uninitialized()) {
             prewarm_async();
         }
+    }
+
+    // The user picked GPU again after a switch to the CPU: give this PC's driver one more try.
+    void allow_device_retry() noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        fault_streak_ = 0u;
+        retry_at_ms_.store(0ULL, std::memory_order_relaxed);
+        init_fail_step.store(0u, std::memory_order_relaxed);
+        init_fail_hr.store(0u, std::memory_order_relaxed);
+        permanently_disabled_.store(false, std::memory_order_release);
+        session_thrash_bypass_.store(false, std::memory_order_release);
     }
 
     // Non-blocking background D3D11 device + HLSL shader warmup (idempotent).
     void prewarm_async() noexcept {
         if (initialized_atomic_.load(std::memory_order_acquire) ||
-            permanently_disabled_.load(std::memory_order_relaxed) ||
+            !is_ready_or_uninitialized() ||
             shutting_down_.load(std::memory_order_acquire)) {
             return;
         }
@@ -749,6 +879,9 @@ public:
     }
 
     // Frees all cached VRAM slots & host ring RAM cleanly (e.g. Stock Mode toggle or reset)
+    // True once since the last call: this engine put GPU-made pixels into finished frames (independent of the stats).
+    bool take_pixels_in_caches() noexcept { return pixels_in_caches_.exchange(false, std::memory_order_acq_rel); }
+
     void reset_caches() noexcept {
         std::lock_guard<std::mutex> lk(mtx_);
         clear_caches_locked();
@@ -788,8 +921,24 @@ public:
     }
 
     bool is_ready_or_uninitialized() const noexcept {
-        return !permanently_disabled_.load(std::memory_order_relaxed);
+        return !permanently_disabled_.load(std::memory_order_relaxed) && !in_retry_backoff();
     }
+
+    // After a driver reset the engine stays on the CPU for kDeviceRetryMs before it creates a new device.
+    bool in_retry_backoff() const noexcept {
+        const uint64_t at = retry_at_ms_.load(std::memory_order_relaxed);
+        return at != 0ULL && GetTickCount64() < at;
+    }
+
+    // ---- test seams (csp_turbo_tests.exe): Microsoft's software renderer in place of a graphics card ----
+    enum class TestAdapter : uint8_t { None = 0, WarpAsHardware, WarpAsIs };
+    void debug_set_adapter(TestAdapter a) noexcept { std::lock_guard<std::mutex> lk(mtx_); test_adapter_ = a; }
+    void debug_corrupt_self_test(bool on) noexcept { std::lock_guard<std::mutex> lk(mtx_); test_corrupt_ = on; }
+    void debug_fail_ring_alloc(bool on) noexcept { std::lock_guard<std::mutex> lk(mtx_); test_fail_ring_alloc_ = on; }
+    bool debug_init() noexcept { std::lock_guard<std::mutex> lk(mtx_); return initialized_ || (!permanently_disabled_.load(std::memory_order_relaxed) && init_d3d_locked()); }
+    void debug_device_error() noexcept { std::lock_guard<std::mutex> lk(mtx_); handle_device_error_locked(DXGI_ERROR_DEVICE_RESET); }
+    void debug_expire_backoff() noexcept { retry_at_ms_.store(1ULL, std::memory_order_relaxed); }
+    bool debug_permanently_disabled() const noexcept { return permanently_disabled_.load(std::memory_order_relaxed); }
 
     bool is_initialized() const noexcept {
         return initialized_atomic_.load(std::memory_order_acquire);
@@ -804,7 +953,7 @@ public:
     }
 
     bool try_resample_rect(const GpuBicubicResampleRequest& req, bool track, bool allow_sync_init = true) noexcept {
-        if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
+        if (!is_ready_or_uninitialized()) return false;
         if (session_thrash_bypass_.load(std::memory_order_acquire)) {
             if (track) bypass_thrash.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -863,7 +1012,15 @@ public:
                 return false;
             }
         }
+        if (!run_request_locked(req, render_rc, track)) return false;
+        fault_streak_ = 0u;
+        return true;
+    }
 
+private:
+    // One request on the live device: ring lookup, tile upload, dispatch, readback, fn_write_dst. false = nothing was
+    // written and the CPU engine must draw it. The self-test runs through here too, so it proves the real path.
+    bool run_request_locked(const GpuBicubicResampleRequest& req, const GpuRect& render_rc, bool track) noexcept {
         const uint64_t fmt_sig = make_fmt_sig(req);
         const LayerKey lkey    = make_layer_key(req, render_rc, fmt_sig);
         last_active_ms_.store(GetTickCount64(), std::memory_order_relaxed);
@@ -877,6 +1034,7 @@ public:
                 ++sess_ring_hits_;
                 req.fn_write_dst(req.cb_ctx, hit->pixels.data(), hit->rect.x0, hit->rect.y0,
                                  hit->rect.width(), hit->rect.height());
+                pixels_in_caches_.store(true, std::memory_order_relaxed);
                 if (track) {
                     calls_handled.fetch_add(1, std::memory_order_relaxed);
                     ring_hits.fetch_add(1, std::memory_order_relaxed);
@@ -954,10 +1112,14 @@ public:
         uint64_t  local_hits = 0, local_uploads = 0, local_evictions = 0;
 
         // Collect ring validation metadata in scratch vector (never evict a ring slot unless we store into it!)
-        const bool store_in_ring = (render_rc.area() > req.clip_rc.area()) && (req.fn_peek != nullptr);
+        bool store_in_ring = (render_rc.area() > req.clip_rc.area()) && (req.fn_peek != nullptr);
         if (store_in_ring) {
             tmp_used_tiles_.clear();
-            tmp_used_tiles_.reserve(static_cast<size_t>(n_grid));
+            try {
+                tmp_used_tiles_.reserve(static_cast<size_t>(n_grid));
+            } catch (...) {
+                store_in_ring = false;   // out of memory: draw this tile only
+            }
         }
 
         for (int32_t ty = ty0; ty <= ty1; ++ty) {
@@ -982,8 +1144,13 @@ public:
                 const int32_t slot = acquire_vram_slot_locked(te, raw, tb_ptr, tb_meta, ep, fmt_sig, current_dispatch_seq_, need_up, did_evict);
                 if (did_evict) ++local_evictions;
                 if (slot < 0) {
-                    // Should not happen since n_grid <= pool_slots_ / 2; cleanly unpin and fall back!
-                    for (int32_t k = n_pinned - 1; k >= 0; --k) req.fn_unpin(req.cb_ctx, pinned[k].te);
+                    // Out of memory (n_grid <= pool_slots_ / 2, so a slot always exists): cleanly unpin and fall back!
+                    // The tiles picked so far were never uploaded: their slots must not pass for resident.
+                    for (int32_t k = n_pinned - 1; k >= 0; --k) {
+                        if (pinned[k].need_upload) slots_[pinned[k].vram_slot].raw = nullptr;
+                        req.fn_unpin(req.cb_ctx, pinned[k].te);
+                    }
+                    if (raw) req.fn_unpin(req.cb_ctx, te);
                     if (track) fallbacks.fetch_add(1, std::memory_order_relaxed);
                     return false;
                 }
@@ -1137,9 +1304,16 @@ public:
 
         // Save whole decoded layer in the 32-slot prefetch ring (for next ~11 tiles!)
         // OR if single-tile rect (not prefetched), write directly from staging with zero extra copy!
-        if (store_in_ring) {
-            DecodedLayerSlot* ring_slot = alloc_ring_slot_locked();
-            ring_slot->pixels.resize(out_px);
+        DecodedLayerSlot* ring_slot = store_in_ring ? alloc_ring_slot_locked() : nullptr;
+        if (ring_slot) {
+            try {
+                if (test_fail_ring_alloc_) throw std::bad_alloc();
+                ring_slot->pixels.resize(out_px);
+            } catch (...) {
+                ring_slot = nullptr;   // out of memory: serve this tile from the readback buffer, cache nothing
+            }
+        }
+        if (ring_slot) {
             std::memcpy(ring_slot->pixels.data(), rms.pData, out_px * sizeof(uint32_t));
             ctx_->Unmap(buf_stage_, 0u);
 
@@ -1176,6 +1350,7 @@ public:
             release_ring_host_ram_locked();
         }
 
+        pixels_in_caches_.store(true, std::memory_order_relaxed);
         if (track) {
             calls_handled.fetch_add(1, std::memory_order_relaxed);
             gpu_dispatches.fetch_add(1, std::memory_order_relaxed);
@@ -1186,11 +1361,12 @@ public:
         return true;
     }
 
-private:
     static constexpr int32_t  kMaxGridTiles     = 512;
     static constexpr int32_t  kUploadBatchTiles = 16;
     static constexpr int32_t  kMaxOutPx         = 1048576; // 1024x1024 = 4 MB staging
     static constexpr int32_t  kRingSlots        = 64;
+    static constexpr uint64_t kDeviceRetryMs    = 5000ULL;
+    static constexpr uint32_t kMaxFaultStreak   = 3u;      // faults without one good request in between
 
     using PFN_CreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
     using PFN_D3DCompileFn       = HRESULT(WINAPI*)(
@@ -1230,6 +1406,9 @@ private:
         GpuRect     render_rc{};
         int32_t     src_clip[4]{};
         uint64_t    bounds_bits[4]{};
+        int32_t     src_grid[4]{};    // source width, height, tiles_x, tiles_y
+        int32_t     lock_rc[4]{};
+        int32_t     valid_rc[4]{};
         uint32_t    flags = 0;
 
         bool operator==(const LayerKey& o) const noexcept {
@@ -1239,6 +1418,9 @@ private:
                    render_rc.x1 == o.render_rc.x1 && render_rc.y1 == o.render_rc.y1 &&
                    std::memcmp(src_clip, o.src_clip, sizeof(src_clip)) == 0 &&
                    std::memcmp(bounds_bits, o.bounds_bits, sizeof(bounds_bits)) == 0 &&
+                   std::memcmp(src_grid, o.src_grid, sizeof(src_grid)) == 0 &&
+                   std::memcmp(lock_rc, o.lock_rc, sizeof(lock_rc)) == 0 &&
+                   std::memcmp(valid_rc, o.valid_rc, sizeof(valid_rc)) == 0 &&
                    flags == o.flags;
         }
     };
@@ -1261,11 +1443,12 @@ private:
     };
 
     static uint64_t make_fmt_sig(const GpuBicubicResampleRequest& r) noexcept {
-        return (static_cast<uint64_t>(static_cast<uint32_t>(r.src_rbpp)) & 0xFFULL) |
-               ((static_cast<uint64_t>(static_cast<uint32_t>(r.eff_num_ch)) & 0xFFULL) << 8) |
-               ((static_cast<uint64_t>(static_cast<uint32_t>(r.src_astr)) & 0xFFFFULL) << 16) |
-               ((static_cast<uint64_t>(static_cast<uint32_t>(r.src_rstr)) & 0xFFFFULL) << 32) |
-               ((static_cast<uint64_t>(static_cast<uint32_t>(r.src_rgb_off)) & 0xFFFFULL) << 48);
+        // rbpp and channels are 0..4; the RGB plane of a 256 px tile starts at 65536 or later (17+ bits).
+        return (static_cast<uint64_t>(static_cast<uint32_t>(r.src_rbpp)) & 0xFULL) |
+               ((static_cast<uint64_t>(static_cast<uint32_t>(r.eff_num_ch)) & 0xFULL) << 4) |
+               ((static_cast<uint64_t>(static_cast<uint32_t>(r.src_astr)) & 0xFFFFULL) << 8) |
+               ((static_cast<uint64_t>(static_cast<uint32_t>(r.src_rstr)) & 0xFFFFULL) << 24) |
+               ((static_cast<uint64_t>(static_cast<uint32_t>(r.src_rgb_off)) & 0xFFFFFFULL) << 40);
     }
 
     static LayerKey make_layer_key(const GpuBicubicResampleRequest& r, const GpuRect& render_rc, uint64_t fmt_sig) noexcept {
@@ -1275,6 +1458,12 @@ private:
         k.render_rc = render_rc;
         std::memcpy(k.src_clip, r.src_clip, sizeof(k.src_clip));
         std::memcpy(k.bounds_bits, r.dst_bounds_d, sizeof(k.bounds_bits));
+        const int32_t grid[4]  = { r.src_off_w, r.src_off_h, r.tiles_x, r.tiles_y };
+        const int32_t lock[4]  = { r.lock_x0, r.lock_y0, r.lock_x1, r.lock_y1 };
+        const int32_t valid[4] = { r.vs_x0, r.vs_y0, r.vs_x1, r.vs_y1 };
+        std::memcpy(k.src_grid, grid, sizeof(k.src_grid));
+        std::memcpy(k.lock_rc, lock, sizeof(k.lock_rc));
+        std::memcpy(k.valid_rc, valid, sizeof(k.valid_rc));
         k.flags = (r.clip_en ? 1u : 0u) |
                   ((r.flip_x != 0 ? 1u : 0u) << 1) |
                   ((r.flip_y != 0 ? 1u : 0u) << 2) |
@@ -1289,6 +1478,10 @@ private:
             // Verify every source tile used by this cached layer is still untouched!
             bool clean = true;
             for (const UsedTileStamp& st : s.used_tiles) {
+                if (st.tx < 0 || st.ty < 0 || st.tx >= req.tiles_x || st.ty >= req.tiles_y) {
+                    clean = false;
+                    break;
+                }
                 const void* cur_te = nullptr;
                 uintptr_t cur_tb = 0, cur_meta = 0;
                 req.fn_peek(req.cb_ctx, st.tx, st.ty, &cur_te, &cur_tb, &cur_meta);
@@ -1406,7 +1599,13 @@ private:
         s.fmt_sig  = fmt_sig;
         s.last_seq = dispatch_seq;
         s.occupied = true;
-        te_to_slot_[te] = idx;
+        try {
+            te_to_slot_[te] = idx;
+        } catch (...) {
+            s = VramTileSlot{};   // still in the pool, only empty
+            lru_push_front_locked(idx);
+            return -1;
+        }
         lru_push_front_locked(idx);
         epoch_table.active.store(true, std::memory_order_release);
         out_need_upload = true;
@@ -1456,80 +1655,222 @@ private:
         }
     }
 
-    void handle_device_error_locked() noexcept {
-        HRESULT rem = dev_ ? dev_->GetDeviceRemovedReason() : E_FAIL;
-        init_fail_hr.store(static_cast<uint32_t>(rem), std::memory_order_relaxed);
+    // Leaves the GPU path alone for kDeviceRetryMs. Three faults without one good request in between end it until the
+    // user picks GPU again (GpuHealth normally gets there first; it can be switched off).
+    void back_off_locked(GpuFault f) noexcept {
+        const uint64_t now = GetTickCount64();
+        retry_at_ms_.store(now + kDeviceRetryMs, std::memory_order_relaxed);
+        if (++fault_streak_ >= kMaxFaultStreak) permanently_disabled_.store(true, std::memory_order_release);
+        GpuHealth::get().note(f, now);
+    }
+
+    // `hr` overrides the device's own answer (tests: a reset without resetting a driver).
+    void handle_device_error_locked(HRESULT hr = S_OK) noexcept {
+        const HRESULT rem = FAILED(hr) ? hr : (dev_ ? dev_->GetDeviceRemovedReason() : S_OK);
+        init_fail_hr.store(static_cast<uint32_t>(FAILED(rem) ? rem : E_FAIL), std::memory_order_relaxed);
         clear_caches_locked();
         release_d3d_locked(false);
+        back_off_locked(FAILED(rem) ? GpuFault::DeviceLost : GpuFault::None);
+    }
+
+    bool fail_init_locked(uint32_t step, HRESULT hr) noexcept {
+        const HRESULT rem = dev_ ? dev_->GetDeviceRemovedReason() : S_OK;
+        init_fail_step.store(step, std::memory_order_relaxed);
+        init_fail_hr.store(static_cast<uint32_t>(FAILED(rem) ? rem : hr), std::memory_order_relaxed);
+        release_d3d_locked(false);
+        if (FAILED(rem))     back_off_locked(GpuFault::DeviceLost);
+        else if (step == 3u) back_off_locked(GpuFault::DeviceCreate);   // a driver still coming back after a reset
+        else                 permanently_disabled_.store(true, std::memory_order_release);
+        return false;
+    }
+
+    bool reject_software_adapter_locked() noexcept {
+        init_fail_step.store(13u, std::memory_order_relaxed);
+        release_d3d_locked(false);
         permanently_disabled_.store(true, std::memory_order_release);
+        GpuHealth::get().note(GpuFault::SoftwareAdapter, GetTickCount64());
+        return false;
+    }
+
+    static bool adapter_info(IDXGIAdapter1* a, GpuAdapterInfo& out, char* name, int name_cap) noexcept {
+        DXGI_ADAPTER_DESC1 d{};
+        if (!a || FAILED(a->GetDesc1(&d))) return false;
+        out = GpuAdapterInfo{ d.VendorId, d.DeviceId, d.Flags, static_cast<uint64_t>(d.DedicatedVideoMemory) };
+        if (name) WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, name_cap, nullptr, nullptr);
+        return true;
+    }
+
+    // Known-answer check: a synthetic 256 x 256 tile through the real upload, dispatch and readback, compared bit for
+    // bit with what CPU Engine 81b draws. A driver or card that computes anything else never touches artwork.
+    enum class SelfTest : uint8_t { Pass, WrongPixels, NoResult };
+    SelfTest run_self_test_locked() noexcept {
+        struct Case { int32_t sx0, sy0, sx1, sy1, dw, dh, flip_x; bool clip_en; uint8_t def_a; };
+        static constexpr Case kCases[] = {
+            {  0,  0, 256, 256, 101,  93, 0, true,  80u },   // downscale
+            { 40, 36, 140, 128, 240, 200, 0, true,   0u },   // upscale of a part of the tile
+            {  0,  0, 256, 256, 150, 130, 1, false,  0u },   // mirrored, soft outer edge
+            { 64, 64, 192, 192, 128, 128, 0, true,   0u },   // 1:1 copy
+        };
+        struct Ctx { const uint8_t* tile; std::vector<uint32_t>* got; } ctx{};
+        LARGE_INTEGER q0{}, q1{}, qf{};
+        QueryPerformanceFrequency(&qf);
+        QueryPerformanceCounter(&q0);
+        SelfTest verdict = SelfTest::Pass;
+        try {
+            std::vector<uint8_t> tile(65536u + 256u * 1024u);
+            for (uint32_t y = 0; y < 256u; ++y) {
+                for (uint32_t x = 0; x < 256u; ++x) {
+                    const uint32_t noise = (x * 2654435761u) ^ (y * 2246822519u) ^ ((x * y) << 7);
+                    uint8_t a = static_cast<uint8_t>(x), px[3] = { static_cast<uint8_t>(noise >> 8), static_cast<uint8_t>(noise >> 16),
+                                                                   static_cast<uint8_t>(noise >> 24) };
+                    if (y >= 192u) {                                    // saturated and dark colours, hard opaque edges
+                        const uint32_t c = (x >> 4) + ((y >> 3) & 7u);
+                        a = (c & 1u) ? 255u : static_cast<uint8_t>(noise >> 11);
+                        px[0] = (c & 2u) ? 255u : 0u; px[1] = (c & 4u) ? 255u : 1u; px[2] = (c & 8u) ? 254u : 3u;
+                    } else if (x >= 96u && x < 160u && y >= 64u && y < 128u) {   // one flat colour (the all-same shortcut)
+                        a = 137u; px[0] = 12u; px[1] = 200u; px[2] = 77u;
+                    } else if (((x >> 5) ^ (y >> 5)) & 1u) {            // empty next to full
+                        a = (noise & 0x100u) ? 0u : 255u;
+                    }
+                    tile[y * 256u + x] = a;
+                    uint8_t* p = tile.data() + 65536u + y * 1024u + x * 4u;
+                    p[0] = px[0]; p[1] = px[1]; p[2] = px[2]; p[3] = static_cast<uint8_t>(noise);
+                }
+            }
+            std::vector<uint32_t> want, got;
+            ctx.tile = tile.data();
+            ctx.got  = &got;
+            for (const Case& c : kCases) {
+                GpuBicubicResampleRequest r{};
+                r.src_off_w = r.src_off_h = 256;
+                r.tiles_x = r.tiles_y = 1;
+                r.dst_off_w = c.dw; r.dst_off_h = c.dh;
+                r.src_clip[0] = c.sx0; r.src_clip[1] = c.sy0; r.src_clip[2] = c.sx1; r.src_clip[3] = c.sy1;
+                r.dst_bounds_d[2] = c.dw; r.dst_bounds_d[3] = c.dh;
+                r.clip_rc = r.layer_rc = GpuRect{ 0, 0, c.dw, c.dh };
+                r.scale_x = static_cast<double>(c.sx1 - c.sx0) / c.dw;
+                r.scale_y = static_cast<double>(c.sy1 - c.sy0) / c.dh;
+                if (c.flip_x) r.scale_x = -r.scale_x;
+                r.off_x = (static_cast<double>(c.flip_x ? c.sx1 : c.sx0) - 0.5) + 0.5 * r.scale_x;
+                r.off_y = (static_cast<double>(c.sy0) - 0.5) + 0.5 * r.scale_y;
+                r.lock_x1 = r.lock_y1 = 256;
+                const int32_t soft = c.clip_en ? 0 : 1;
+                r.vs_x0 = c.sx0 - 2 * soft; r.vs_y0 = c.sy0 - 2 * soft; r.vs_x1 = c.sx1 + soft; r.vs_y1 = c.sy1 + soft;
+                r.def_a = c.def_a; r.clip_en = c.clip_en; r.flip_x = c.flip_x;
+                r.cb_ctx = &ctx;
+                r.fn_pin = [](void* p, int32_t, int32_t, const void** te, uintptr_t* tb, uintptr_t* meta) noexcept -> const uint8_t* {
+                    const uint8_t* t = static_cast<Ctx*>(p)->tile;
+                    *te = t; *tb = reinterpret_cast<uintptr_t>(t); *meta = 0u;
+                    return t;
+                };
+                r.fn_unpin = [](void*, const void*) noexcept {};
+                r.fn_write_dst = [](void* p, const uint32_t* px, int32_t, int32_t, int32_t w, int32_t h) noexcept {
+                    std::memcpy(static_cast<Ctx*>(p)->got->data(), px, static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+                };
+                const size_t n = static_cast<size_t>(c.dw) * static_cast<size_t>(c.dh);
+                want.assign(n, 0u);
+                got.assign(n, 0u);
+                bicubic_cpu_reference_bgra32(r, tile.data(), want.data());
+                if (!run_request_locked(r, r.layer_rc, false)) { verdict = SelfTest::NoResult; break; }
+                if (test_corrupt_) got[n / 2u] ^= 0x00000100u;
+                if (std::memcmp(want.data(), got.data(), n * 4u) != 0) { verdict = SelfTest::WrongPixels; break; }
+            }
+        } catch (...) {
+            verdict = SelfTest::NoResult;
+        }
+        if (dev_) clear_caches_locked();   // the synthetic tile's address may be reused by a real one
+        QueryPerformanceCounter(&q1);
+        self_test_us.store(static_cast<uint32_t>(((q1.QuadPart - q0.QuadPart) * 1000000LL) / qf.QuadPart), std::memory_order_relaxed);
+        return verdict;
     }
 
     bool init_d3d_locked() noexcept {
+        if (in_retry_backoff()) return false;
+        if (!create_d3d_locked()) return false;
+        const SelfTest t = run_self_test_locked();
+        if (t == SelfTest::NoResult) return dev_ ? fail_init_locked(12u, E_FAIL) : false;   // a lost device already backed off
+        if (t == SelfTest::WrongPixels) {
+            init_fail_step.store(12u, std::memory_order_relaxed);
+            release_d3d_locked(false);
+            permanently_disabled_.store(true, std::memory_order_release);
+            GpuHealth::get().note(GpuFault::WrongPixels, GetTickCount64());
+            return false;
+        }
+        init_fail_step.store(0u, std::memory_order_relaxed);
+        init_fail_hr.store(0u, std::memory_order_relaxed);
+        retry_at_ms_.store(0ULL, std::memory_order_relaxed);
+        initialized_ = true;
+        last_active_ms_.store(GetTickCount64(), std::memory_order_relaxed);
+        initialized_atomic_.store(true, std::memory_order_release);
+        active_pool_slots.store(static_cast<uint32_t>(pool_slots_), std::memory_order_relaxed);
+        return true;
+    }
+
+    bool create_d3d_locked() noexcept {
         if (!h_d3d11_)       h_d3d11_       = LoadLibraryW(L"d3d11.dll");
         if (!h_dxgi_)        h_dxgi_        = LoadLibraryW(L"dxgi.dll");
         if (!h_d3dcompiler_) h_d3dcompiler_ = LoadLibraryW(L"d3dcompiler_47.dll");
         if (!h_d3d11_ || !h_dxgi_ || !h_d3dcompiler_) {
-            init_fail_step.store(1u, std::memory_order_relaxed);
-            permanently_disabled_.store(true, std::memory_order_release);
-            return false;
+            return fail_init_locked(1u, E_FAIL);
         }
 
         auto fn_create_dev = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h_d3d11_, "D3D11CreateDevice"));
         auto fn_create_fac = reinterpret_cast<PFN_CreateDXGIFactory1>(GetProcAddress(h_dxgi_, "CreateDXGIFactory1"));
         auto fn_compile    = reinterpret_cast<PFN_D3DCompileFn>(GetProcAddress(h_d3dcompiler_, "D3DCompile"));
         if (!fn_create_dev || !fn_create_fac || !fn_compile) {
-            init_fail_step.store(2u, std::memory_order_relaxed);
-            permanently_disabled_.store(true, std::memory_order_release);
-            return false;
+            return fail_init_locked(2u, E_FAIL);
         }
 
         IDXGIAdapter1* chosen_adapter = nullptr;
-        uint64_t adapter_vram_mb = 2048u;
+        GpuAdapterInfo ad{};
+        ad.dedicated_bytes = 2048ULL << 20;   // unknown adapter
         adapter_name_[0] = '\0';
 
         IDXGIFactory1* fac = nullptr;
-        if (SUCCEEDED(fn_create_fac(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&fac))) && fac) {
-            const int32_t want_idx = cfg_adapter_idx_;
-            for (UINT i = 0; ; ++i) {
-                IDXGIAdapter1* a = nullptr;
-                if (FAILED(fac->EnumAdapters1(i, &a)) || !a) break;
-                DXGI_ADAPTER_DESC1 desc{};
-                a->GetDesc1(&desc);
-                const bool is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u;
-                if (want_idx >= 0) {
-                    if (static_cast<int32_t>(i) == want_idx) {
-                        chosen_adapter = a;
-                        adapter_vram_mb = static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ULL * 1024ULL);
-                        WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, adapter_name_, sizeof(adapter_name_), nullptr, nullptr);
-                        break;
-                    }
-                } else if (!chosen_adapter && !is_sw) {
-                    chosen_adapter = a;
-                    adapter_vram_mb = static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ULL * 1024ULL);
-                    WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, adapter_name_, sizeof(adapter_name_), nullptr, nullptr);
-                    break;
-                }
-                a->Release();
+        if (test_adapter_ == TestAdapter::None &&
+            SUCCEEDED(fn_create_fac(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&fac))) && fac) {
+            static constexpr int32_t kMaxAdapters = 16;
+            IDXGIAdapter1* list[kMaxAdapters]{};
+            GpuAdapterInfo infos[kMaxAdapters]{};
+            int32_t n = 0;
+            while (n < kMaxAdapters && SUCCEEDED(fac->EnumAdapters1(static_cast<UINT>(n), &list[n])) && list[n]) {
+                if (!adapter_info(list[n], infos[n], nullptr, 0)) infos[n].flags = DXGI_ADAPTER_FLAG_SOFTWARE;
+                ++n;
+            }
+            const int32_t pick = pick_resample_adapter(infos, n, cfg_adapter_idx_);
+            for (int32_t i = 0; i < n; ++i) {
+                if (i == pick) chosen_adapter = list[i];
+                else           list[i]->Release();
             }
             fac->Release();
+            // No hardware in the list: the default adapter would be the software renderer.
+            if (!chosen_adapter) return reject_software_adapter_locked();
         }
 
         const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
         D3D_FEATURE_LEVEL out_fl = D3D_FEATURE_LEVEL_11_0;
-        HRESULT hr = fn_create_dev(
-            chosen_adapter,
-            chosen_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
-            nullptr, 0u, levels, 2u, D3D11_SDK_VERSION,
-            &dev_, &out_fl, &ctx_
-        );
+        const D3D_DRIVER_TYPE drv = (test_adapter_ != TestAdapter::None) ? D3D_DRIVER_TYPE_WARP
+                                  : (chosen_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE);
+        HRESULT hr = fn_create_dev(chosen_adapter, drv, nullptr, 0u, levels, 2u, D3D11_SDK_VERSION, &dev_, &out_fl, &ctx_);
         if (chosen_adapter) chosen_adapter->Release();
         if (FAILED(hr) || !dev_ || !ctx_) {
-            init_fail_step.store(3u, std::memory_order_relaxed);
-            init_fail_hr.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            release_d3d_locked(false);
-            permanently_disabled_.store(true, std::memory_order_release);
-            return false;
+            return fail_init_locked(3u, FAILED(hr) ? hr : E_FAIL);
         }
+        // Ask the device itself which adapter it landed on.
+        IDXGIDevice* dxgi_dev = nullptr;
+        if (SUCCEEDED(dev_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev))) && dxgi_dev) {
+            IDXGIAdapter* base = nullptr;
+            IDXGIAdapter1* a1 = nullptr;
+            if (SUCCEEDED(dxgi_dev->GetAdapter(&base)) && base) {
+                if (SUCCEEDED(base->QueryInterface(__uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&a1))) && a1) {
+                    adapter_info(a1, ad, adapter_name_, static_cast<int>(sizeof(adapter_name_)));
+                    a1->Release();
+                }
+                base->Release();
+            }
+            dxgi_dev->Release();
+        }
+        if (ad.software() && test_adapter_ != TestAdapter::WarpAsHardware) return reject_software_adapter_locked();
 
         // Compile pure-INT32 SM5.0 bicubic compute shader
         const char* hlsl = gpu_bicubic_hlsl_source();
@@ -1540,29 +1881,17 @@ private:
         if (err) err->Release();
         if (FAILED(hr) || !blob) {
             if (blob) blob->Release();
-            init_fail_step.store(4u, std::memory_order_relaxed);
-            init_fail_hr.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            release_d3d_locked(false);
-            permanently_disabled_.store(true, std::memory_order_release);
-            return false;
+            return fail_init_locked(4u, hr);
         }
         hr = dev_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs_);
         blob->Release();
         if (FAILED(hr) || !cs_) {
-            init_fail_step.store(5u, std::memory_order_relaxed);
-            init_fail_hr.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            release_d3d_locked(false);
-            permanently_disabled_.store(true, std::memory_order_release);
-            return false;
+            return fail_init_locked(5u, hr);
         }
 
         // Allocate persistent VRAM tile pool (`Texture2DArray<R32_UINT>`, 256 KB per slot)
-        // Automatically cap at <= 25% of dedicated VRAM (and step down if allocation fails).
-        int32_t target_mb = cfg_vram_mb_;
-        if (adapter_vram_mb > 0u) {
-            const int32_t quarter = static_cast<int32_t>(std::min<uint64_t>(4096ULL, std::max<uint64_t>(64ULL, adapter_vram_mb / 4ULL)));
-            if (target_mb > quarter) target_mb = quarter;
-        }
+        // Capped to the adapter's own memory (and stepped down if the allocation fails).
+        const int32_t target_mb = resample_pool_cap_mb(cfg_vram_mb_, ad.dedicated_bytes >> 20);
         // D3D11 Texture2DArray ArraySize hardware limit is 2048 slices per array!
         // 2048 slices * 256 KB = 512 MB per array — fits 15 full 4K layers (15 * 135 = 2025 tiles) in 1 single array!!
         int32_t try_slots = std::min<int32_t>(2048, target_mb * 4);
@@ -1589,11 +1918,7 @@ private:
             try_slots /= 2;
         }
         if (!tex_pool_ || !srv_pool_) {
-            init_fail_step.store(6u, std::memory_order_relaxed);
-            init_fail_hr.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            release_d3d_locked(false);
-            permanently_disabled_.store(true, std::memory_order_release);
-            return false;
+            return fail_init_locked(6u, hr);
         }
 
         // Batched staging upload texture: 256 x (256 * 16) = 4 MB (16 tiles per single Map/Unmap!)
@@ -1609,11 +1934,7 @@ private:
             utd.CPUAccessFlags   = D3D11_CPU_ACCESS_WRITE;
             hr = dev_->CreateTexture2D(&utd, nullptr, &tex_upload_);
             if (FAILED(hr) || !tex_upload_) {
-                init_fail_step.store(7u, std::memory_order_relaxed);
-                init_fail_hr.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-                release_d3d_locked(false);
-                permanently_disabled_.store(true, std::memory_order_release);
-                return false;
+                return fail_init_locked(7u, hr);
             }
         }
 
@@ -1631,11 +1952,7 @@ private:
                 hr = dev_->CreateShaderResourceView(buf_lut_, &lsrv, &srv_lut_);
             }
             if (FAILED(hr) || !srv_lut_) {
-                init_fail_step.store(8u, std::memory_order_relaxed);
-                init_fail_hr.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-                release_d3d_locked(false);
-                permanently_disabled_.store(true, std::memory_order_release);
-                return false;
+                return fail_init_locked(8u, hr);
             }
         }
 
@@ -1652,11 +1969,7 @@ private:
                 hr = dev_->CreateShaderResourceView(buf_grid_, &gsrv, &srv_grid_);
             }
             if (FAILED(hr) || !srv_grid_) {
-                init_fail_step.store(9u, std::memory_order_relaxed);
-                init_fail_hr.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-                release_d3d_locked(false);
-                permanently_disabled_.store(true, std::memory_order_release);
-                return false;
+                return fail_init_locked(9u, hr);
             }
         }
 
@@ -1666,11 +1979,7 @@ private:
                                    D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0u, 0u };
             hr = dev_->CreateBuffer(&cbd, nullptr, &buf_cb_);
             if (FAILED(hr) || !buf_cb_) {
-                init_fail_step.store(10u, std::memory_order_relaxed);
-                init_fail_hr.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-                release_d3d_locked(false);
-                permanently_disabled_.store(true, std::memory_order_release);
-                return false;
+                return fail_init_locked(10u, hr);
             }
         }
 
@@ -1691,23 +2000,19 @@ private:
                 hr = dev_->CreateBuffer(&sbd, nullptr, &buf_stage_);
             }
             if (FAILED(hr) || !uav_out_ || !buf_stage_) {
-                init_fail_step.store(11u, std::memory_order_relaxed);
-                init_fail_hr.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-                release_d3d_locked(false);
-                permanently_disabled_.store(true, std::memory_order_release);
-                return false;
+                return fail_init_locked(11u, hr);
             }
         }
 
-        slots_.assign(static_cast<size_t>(pool_slots_), VramTileSlot{});
-        te_to_slot_.reserve(static_cast<size_t>(pool_slots_));
+        try {
+            slots_.assign(static_cast<size_t>(pool_slots_), VramTileSlot{});
+            te_to_slot_.reserve(static_cast<size_t>(pool_slots_));
+        } catch (...) {
+            return fail_init_locked(14u, E_OUTOFMEMORY);
+        }
         lru_head_ = lru_tail_ = -1;
         free_slot_cursor_ = 0;
-        active_pool_slots.store(static_cast<uint32_t>(pool_slots_), std::memory_order_relaxed);
         active_pool_used.store(0u, std::memory_order_relaxed);
-        initialized_ = true;
-        last_active_ms_.store(GetTickCount64(), std::memory_order_relaxed);
-        initialized_atomic_.store(true, std::memory_order_release);
         return true;
     }
 
@@ -1762,6 +2067,11 @@ private:
     std::atomic<uint64_t>                last_active_ms_{0ULL};
     std::atomic<bool>                    session_thrash_bypass_{false};
     std::atomic<bool>                    permanently_disabled_{false};
+    std::atomic<uint64_t>                retry_at_ms_{0ULL};   // no new device before this tick (0 = any time)
+    uint32_t                             fault_streak_        = 0u;
+    TestAdapter                          test_adapter_        = TestAdapter::None;
+    bool                                 test_corrupt_        = false;
+    bool                                 test_fail_ring_alloc_ = false;
     bool                                 initialized_         = false;
     uint64_t                             sess_dispatches_     = 0;
     uint64_t                             sess_ring_hits_      = 0;

@@ -150,11 +150,20 @@ private:
         alignas(16) uint8_t iter_buf[0x80]{};
 
         fn_lock_ctor_(src_acc, src_sp.ptr);
-        fn_lock_rect_(src_acc, 0, rect);
+        if (!fn_lock_rect_(src_acc, 0, rect)) {
+            fn_lock_dtor_(src_acc);
+            fn_sp_dtor_(&src_sp);
+            return false;
+        }
         const int64_t src_str_bytes = static_cast<int64_t>(fn_alpha_str_(src_acc) >> 1) * 2LL;
 
         fn_lock_ctor_(dst_acc, dst_off_sp->ptr);
-        fn_lock_rect_(dst_acc, 1, rect);
+        if (!fn_lock_rect_(dst_acc, 1, rect)) {
+            fn_lock_dtor_(dst_acc);
+            fn_lock_dtor_(src_acc);
+            fn_sp_dtor_(&src_sp);
+            return false;
+        }
         const int64_t dst_str_bytes = static_cast<int64_t>(fn_alpha_str_(dst_acc));
 
         fn_iter_ctor_(iter_buf, src_acc, 1);
@@ -165,13 +174,21 @@ private:
             const int32_t h = sub[3] - sub[1];
             if (w <= 0 || h <= 0) continue;
 
-            fn_lock_seek_(src_acc, sub[0], sub[1]);
+            if (!fn_lock_seek_(src_acc, sub[0], sub[1]) || !fn_lock_seek_(dst_acc, sub[0], sub[1])) {
+                // R6: Unwind locks and fall back to stock merge (max-blend is idempotent for any prior subrects).
+                fn_lock_dtor_(dst_acc);
+                fn_lock_dtor_(src_acc);
+                fn_sp_dtor_(&src_sp);
+                return false;
+            }
             const uint8_t* sp = fn_alpha_ptr_(src_acc);
-            if (!sp) continue;
-
-            fn_lock_seek_(dst_acc, sub[0], sub[1]);
             uint8_t* dp = fn_alpha_ptr_(dst_acc);
-            if (!dp) continue;
+            if (!sp || !dp) {
+                fn_lock_dtor_(dst_acc);
+                fn_lock_dtor_(src_acc);
+                fn_sp_dtor_(&src_sp);
+                return false;
+            }
 
             for (int32_t y = 0; y < h; ++y) {
                 merge_alpha_15_to_8_row_avx2(

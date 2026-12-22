@@ -131,6 +131,9 @@ public:
                 *reinterpret_cast<void***>(native_view_ptr_) = s_custom_vtable_;
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            native_view_ptr_ = nullptr;
+            native_registered_ = false;
+            clear_state_from_env();
             return;
         }
         register_view_slot(native_view_ptr_, this);
@@ -372,10 +375,17 @@ public:
         }
         fallback_frame_hwnd_ = nullptr;
         child_hwnd_ = nullptr;
+        if (s_frame_cls_reg_ && s_frame_cls_[0]) {
+            if (UnregisterClassW(s_frame_cls_, GetModuleHandleW(nullptr))) {
+                s_frame_cls_reg_ = false;
+            }
+        }
     }
 
 private:
     static constexpr size_t kPWViewVtableSlots = 118;
+    inline static bool      s_frame_cls_reg_   = false;
+    inline static wchar_t   s_frame_cls_[64]{};
     static constexpr int    kFallbackTitleH    = 24;
     static constexpr int    kFallbackBorder    = 1;
     static constexpr int    kFallbackBtnW      = 26;
@@ -481,6 +491,13 @@ private:
         return nullptr;
     }
 
+    void clear_state_from_env() const noexcept {
+        if (!desc_.palette_key || !desc_.palette_key[0]) return;
+        wchar_t env_name[96]{};
+        std::swprintf(env_name, 96, L"_CSPTURBO_NATPAL_%S", desc_.palette_key);
+        SetEnvironmentVariableW(env_name, nullptr);
+    }
+
     void save_state_to_env() const noexcept {
         if (!desc_.palette_key || !desc_.palette_key[0] || !native_view_ptr_ || evt_show_id_ == 0) return;
         wchar_t env_name[96]{};
@@ -510,7 +527,9 @@ private:
 
     static void* __fastcall vfn_view_dtor(void* self, uint32_t flags) noexcept {
         if (auto* h = find_host(self)) {
+            h->clear_state_from_env();
             h->native_view_ptr_ = nullptr;
+            h->native_registered_ = false;
             if (h->child_hwnd_ && IsWindow(h->child_hwnd_)) {
                 DestroyWindow(h->child_hwnd_);
                 h->child_hwnd_ = nullptr;
@@ -1191,10 +1210,8 @@ private:
             return;
         }
 
-        static bool reg = false;
-        static wchar_t kFrameCls[64]{};
-        if (!reg) {
-            std::swprintf(kFrameCls, 64, L"CSPTurboNativeFrame_%p",
+        if (!s_frame_cls_reg_) {
+            std::swprintf(s_frame_cls_, 64, L"CSPTurboNativeFrame_%p",
                           reinterpret_cast<const void*>(&CspNativePaletteHost::fallback_frame_proc));
             WNDCLASSEXW wc{};
             wc.cbSize        = sizeof(wc);
@@ -1202,10 +1219,12 @@ private:
             wc.lpfnWndProc   = &CspNativePaletteHost::fallback_frame_proc;
             wc.hInstance     = GetModuleHandleW(nullptr);
             wc.hCursor       = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
-            wc.lpszClassName = kFrameCls;
-            RegisterClassExW(&wc);
-            reg = true;
+            wc.lpszClassName = s_frame_cls_;
+            const ATOM a = RegisterClassExW(&wc);
+            s_frame_cls_reg_ = (a != 0) || (GetLastError() == ERROR_CLASS_ALREADY_EXISTS);
+            if (!s_frame_cls_reg_) return;
         }
+        const wchar_t* kFrameCls = s_frame_cls_;
 
         auto* fs = new FallbackFrameState();
         fs->host  = this;

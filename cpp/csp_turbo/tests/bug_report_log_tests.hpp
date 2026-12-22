@@ -921,6 +921,13 @@ static int run_bug_report_log_tests() {
         chk(S("open D:\\Art work\\my folder then size=3") == "open <LOCAL_PATH> size=3", "unquoted path with spaces, following key=value survives");
         chk(S("at end E:\\x\\y.txt") == "at end <LOCAL_PATH>\\<REDACTED>.txt", "path at end of line");
         chk(S("ok F:\\Stuff\\csp_turbo_init.log ok") == "ok <LOCAL_PATH>\\csp_turbo_init.log ok", "known CSP-Turbo file name kept");
+        chk(S("ok F:\\Stuff\\csp_7bc7853a.map ok") == "ok <LOCAL_PATH>\\csp_7bc7853a.map ok", "exact 8-hex symbol map kept");
+        chk(S("open F:\\Stuff\\csp_clientname.clip ok") == "open <LOCAL_PATH>\\<REDACTED>.clip ok", "csp_-prefixed artwork filename redacted");
+        chk(S("open \"F:\\Stuff\\csp_projects\" ok") == "open \"<LOCAL_PATH>\" ok", "csp_-prefixed private directory redacted");
+        chk(S("open F:\\Stuff\\CSP-Turbo_secret.clip ok") == "open <LOCAL_PATH>\\<REDACTED>.clip ok", "CSP-Turbo-prefixed artwork filename redacted");
+        chk(S("open F:\\Stuff\\csp_turbo_client.txt ok") == "open <LOCAL_PATH>\\<REDACTED>.txt ok", "unknown csp_turbo_ txt redacted");
+        chk(S("open F:\\Stuff\\csp_secret.map ok") == "open <LOCAL_PATH>\\<REDACTED>.map ok", "non-hex csp_*.map redacted");
+        chk(S("open F:\\Stuff\\CLIPStudio_notes.txt ok") == "open <LOCAL_PATH>\\<REDACTED>.txt ok", "CLIPStudio_-prefixed private txt redacted");
         group("12.3 custom_drive_paths", f0);
 
         f0 = fails;
@@ -1217,7 +1224,7 @@ static int run_bug_report_log_tests() {
         static_assert(sizeof(TurboFeaturesPanel) == 1856u, "Gen-0 ABI: TurboFeaturesPanel size changed");
         static_assert(sizeof(TurboStats) == 3584u && kTurboStatsBugReportSlotOffset == 3584u,
                       "TurboStats unchanged (hot-reload ABI signature); the slot is the first 8 headroom bytes");
-        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size");
+        static_assert(sizeof(TurboConfigExt) == 920u, "TurboConfigExt size");
         chk(TurboFeaturesPanel::test_section_bits_unchanged(), "section_bit_does_not_shift: every existing section keeps its bit");
         PaddedCfg pc;
         TurboConfigExt* ext = init_padded(pc, 0x0C21u);

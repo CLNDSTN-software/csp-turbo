@@ -2588,10 +2588,14 @@ private:
                     if (j) {
                         const bool do_gaps = j->detect_gaps && b->gap_suggestions_enabled_.load(std::memory_order_acquire);
                         ran_gap_detect = do_gaps;
-                        j->result = analyze_pockets_batch(
-                            j->pockets, j->bounds_x, j->bounds_y, {},
-                            j->gap_hint, j->max_gap_px, do_gaps
-                        );
+                        try {
+                            j->result = analyze_pockets_batch(
+                                j->pockets, j->bounds_x, j->bounds_y, {},
+                                j->gap_hint, j->max_gap_px, do_gaps
+                            );
+                        } catch (...) {
+                            j->result = {};
+                        }
                         {
                             std::lock_guard<std::mutex> lk(b->async_mtx_);
                             j->done = true;

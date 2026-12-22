@@ -348,12 +348,15 @@ inline CspLayerKind classify_pw_layer_kind(const uint8_t* layer) noexcept {
     if (!layer) return CspLayerKind::Unknown;
     // Dynamic PWLayer folder_flags offset from CspSymbolTable (0x1C4 on CSP 5.2.1.0)
     const uint32_t folder_flags = *reinterpret_cast<const uint32_t*>(layer + g_csp_structs.pwlayer_folder_flags);
+    const auto* ext_head = *reinterpret_cast<const uint8_t* const*>(layer + 0x68);
     if ((folder_flags & 1u) != 0u) {
+        if (!ext_head) return CspLayerKind::Folder;
         if (pw_layer_has_ext_prop(layer, 0x07D0u)) return CspLayerKind::AnimationFolder;
         if (pw_layer_has_ext_prop(layer, 0x044Cu)) return CspLayerKind::FrameBorder;
         if (pw_layer_has_ext_prop(layer, 0x0A8Cu)) return CspLayerKind::Camera2D;
         return CspLayerKind::Folder;
     }
+    if (!ext_head) return CspLayerKind::Raster;
     if (pw_layer_has_ext_prop(layer, 0x0191u) || pw_layer_has_ext_prop(layer, 0x0190u)) return CspLayerKind::Layer3D;
     if (pw_layer_has_ext_prop(layer, 0x00C8u)) return CspLayerKind::Text;
     if (pw_layer_has_ext_prop(layer, 0x02BCu)) return CspLayerKind::Correction;
@@ -1072,6 +1075,11 @@ public:
             KillTimer(mh, kTimerRetry);
             DestroyWindow(mh);
         }
+        if (s_msg_cls_reg_ && s_msg_cls_[0]) {
+            if (UnregisterClassW(s_msg_cls_, GetModuleHandleW(nullptr))) {
+                s_msg_cls_reg_ = false;
+            }
+        }
         std::lock_guard<std::mutex> lk(mtx_);
         layer_map_.clear();
         kind_map_.clear();
@@ -1098,6 +1106,8 @@ public:
     }
 
 private:
+    inline static bool    s_msg_cls_reg_ = false;
+    inline static wchar_t s_msg_cls_[64]{};
     struct RawSubToolInfo {
         uint8_t uuid16[16]{};
         wchar_t name_buf[256]{};
@@ -1683,21 +1693,20 @@ private:
 
     void ensure_msg_window_on_ui_thread() noexcept {
         if (msg_hwnd_.load(std::memory_order_acquire) != nullptr) return;
-        static bool cls_reg = false;
-        static wchar_t kCls[64]{};
-        if (!cls_reg) {
-            std::swprintf(kCls, 64, L"CSPTurboAutoToolMsgWnd_%p",
+        if (!s_msg_cls_reg_) {
+            std::swprintf(s_msg_cls_, 64, L"CSPTurboAutoToolMsgWnd_%p",
                           reinterpret_cast<const void*>(&AutoToolSwitcher::msg_wnd_proc));
             WNDCLASSEXW wc{};
             wc.cbSize        = sizeof(wc);
             wc.lpfnWndProc   = &AutoToolSwitcher::msg_wnd_proc;
             wc.hInstance     = GetModuleHandleW(nullptr);
-            wc.lpszClassName = kCls;
-            RegisterClassExW(&wc);
-            cls_reg = true;
+            wc.lpszClassName = s_msg_cls_;
+            const ATOM a = RegisterClassExW(&wc);
+            s_msg_cls_reg_ = (a != 0) || (GetLastError() == ERROR_CLASS_ALREADY_EXISTS);
+            if (!s_msg_cls_reg_) return;
         }
         HWND h = CreateWindowExW(
-            0, kCls, L"", 0, 0, 0, 0, 0,
+            0, s_msg_cls_, L"", 0, 0, 0, 0, 0,
             HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), this
         );
         if (h) msg_hwnd_.store(h, std::memory_order_release);

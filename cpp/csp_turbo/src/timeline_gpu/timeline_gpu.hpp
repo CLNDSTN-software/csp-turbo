@@ -33,6 +33,7 @@
 #include "detail/tlg_renderer.hpp"
 #include "detail/tlg_csp_reader.hpp"
 #include "../composition_host.hpp"
+#include "../gpu_health.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -75,6 +76,9 @@ public:
         DWORD    (*ui_tid)(void* ctx) = nullptr;
         bool     (*external_limiter)(void* ctx) = nullptr;                  // true when external Present1 limiter is loaded
         uint32_t (*vis_gates)(void* ctx) = nullptr;                         // optional override for live visibility check (tests)
+        // Tests only: a synthetic Timeline in place of CSP's view tree (sample) and of its cached offscreens (pull).
+        tlg::LiveSample (*sample)(void* ctx, void* view) = nullptr;
+        bool     (*pull)(void* ctx, View which, int32_t& w, int32_t& h, std::vector<uint8_t>& bgra) = nullptr;
         TIMERPROC timer_proc = nullptr;                                     // dllmain proc (enters ScopedPureUiOverlayOp)
     };
     struct Settings {
@@ -120,6 +124,7 @@ public:
         lcfg_.watchdog_ms = settings_.watchdog_ms;
         lcfg_.vram_mb = settings_.vram_mb;
         probe_.configure(settings_.parity_every);
+        sync_retry_gen();
         if (was_on && !settings_.enabled) teardown(/*release_vram=*/true);
     }
     const Settings& settings() const noexcept { return settings_; }
@@ -162,17 +167,21 @@ public:
             pending_scroll_.store(true, std::memory_order_release);
             stats_.notify_scroll.fetch_add(1, std::memory_order_relaxed);
         } else if (what == Change::Model) {
-            uint32_t eff = arg;
-            const bool gesture = deps_.gesture_now && deps_.gesture_now(deps_.ctx);
             if (arg == tlg::kDirtyActiveCelSync) {
                 stats_.dirty_0e.fetch_add(1, std::memory_order_relaxed);
             } else if (arg & tlg::kDirtyBody) {
                 stats_.dirty_other4.fetch_add(1, std::memory_order_relaxed);
             }
-            // During an active scrub/playback gesture, cel-switch notifies (0x04/0x06/0x0E without bit 0x01) do not
-            // change Timeline Body pixels; strip kDirtyBody so the retained GPU Body RT stays hot across frames.
-            if (gesture && (arg & tlg::kDirtyBody) != 0u && (arg & ~tlg::kDirtyScrubCelMask) == 0u) {
-                eff &= ~tlg::kDirtyBody;
+            // A scrub / playback step switches the active cel of every animation folder (0x04/0x06/0x0E without bit
+            // 0x01) and leaves the Timeline Body pixels alone: keep the retained GPU Body RT. The same masks from
+            // anywhere else (expand / collapse, an edit while playing) are real changes.
+            const bool gesture = (arg & tlg::kDirtyBody) != 0u && deps_.gesture_now && deps_.gesture_now(deps_.ctx);
+            const uint32_t eff = tlg::strip_cel_switch(arg, gesture && in_cel_switch());
+            if (eff != arg) {
+                pending_cel_switch_.store(true, std::memory_order_release);
+                stats_.cel_strips.fetch_add(1, std::memory_order_relaxed);
+            } else if (gesture) {
+                stats_.gesture_body_edits.fetch_add(1, std::memory_order_relaxed);
             }
             if (eff != 0u) pending_dirty_.fetch_or(eff, std::memory_order_acq_rel);
             stats_.notify_dirty.fetch_add(1, std::memory_order_relaxed);
@@ -185,6 +194,11 @@ public:
         }
     }
 
+    // PWTimeLine::SetFrame / EmitFrame ran on this thread. CSP switches the active cels right after it returns, in the
+    // same call chain, so the window stays open until this thread takes its next message.
+    void note_set_frame() noexcept { cel_switch_tid_.store(GetCurrentThreadId(), std::memory_order_relaxed); }
+    void note_message_boundary() noexcept { if (in_cel_switch()) cel_switch_tid_.store(0u, std::memory_order_relaxed); }
+
     // True while Engine 83 owns the Timeline draws (Engine 80 overscan + Engine 65 strips are bypassed).
     bool engaged() const noexcept { return st_.phase != tlg::Phase::Stock; }
     tlg::Phase phase() const noexcept { return st_.phase; }
@@ -195,13 +209,21 @@ public:
         if (!inited_ || !view || which == View::Title) return Paint::Run;
         const uint64_t now = GetTickCount64();
         const bool gesture = deps_.gesture_now && deps_.gesture_now(deps_.ctx);
+        sync_retry_gen();
         drain_notifies(now);
         if (st_.phase == tlg::Phase::Stock && !gesture && !tlg::within(now, st_.last_gesture_ms, lcfg_.settle_ms)) {
             pending_harvest_[idx(which)] = false;
             return Paint::Run;   // idle fast path: no sampling at all
         }
         if (deps_.ui_tid && GetCurrentThreadId() != deps_.ui_tid(deps_.ctx)) return Paint::Run;
-        tlg::LiveSample s = tlg::csp::sample(helpers_, view);
+        if (st_.phase != tlg::Phase::Stock && view != (which == View::Ruler ? lease_ruler_ : lease_clip_)) {
+            // Another Timeline window paints while this one is leased: CSP draws it, and its scroll, rects and gates
+            // never reach the lease or the handoff.
+            pending_harvest_[idx(which)] = false;
+            stats_.foreign_draws.fetch_add(1, std::memory_order_relaxed);
+            return Paint::Run;
+        }
+        tlg::LiveSample s = take_sample(view);
         s.gates |= host_gates(s.hwnd);
         tlg::LeaseEvent ev{};
         ev.kind = tlg::EvKind::Draw;
@@ -225,7 +247,7 @@ public:
         if (st_.pan_reversals > rev0) stats_.pan_reversals.fetch_add(st_.pan_reversals - rev0, std::memory_order_relaxed);
         stats_.last_gates.store(a.gates, std::memory_order_relaxed);
         if (s.valid) { last_sample_ = s; has_sample_ = true; }
-        if (a.start_lease) { stats_.leases.fetch_add(1, std::memory_order_relaxed); lease_hwnd_ = s.hwnd; ensure_timer(); }
+        if (a.start_lease) { stats_.leases.fetch_add(1, std::memory_order_relaxed); lease_hwnd_ = s.hwnd; lease_ruler_ = s.ruler; lease_clip_ = s.clip; ensure_timer(); }
         if (a.begin_handoff) do_begin_handoff(now);
         if (a.resume) do_resume();
         pending_harvest_[idx(which)] = a.harvest;
@@ -304,8 +326,9 @@ public:
             return true;
         }
         // A view CSP did not redraw this paint still has a valid cache of its own: harvest it directly.
-        if (has_sample_ && !st_.body_valid && last_sample_.body.cache) harvest(View::Clip, last_sample_.clip);
-        if (has_sample_ && !st_.ruler_valid && last_sample_.ruler_cache) harvest(View::Ruler, last_sample_.ruler);
+        // Not after invalidate_sources(): that cache may be the out-of-date one. The next tick has both views redrawn.
+        if (has_sample_ && !sources_dropped_ && !st_.body_valid && last_sample_.body.cache) harvest(View::Clip, last_sample_.clip);
+        if (has_sample_ && !sources_dropped_ && !st_.ruler_valid && last_sample_.ruler_cache) harvest(View::Ruler, last_sample_.ruler);
         canvas_this_blit_ = b.canvas_presenting;
         const bool ok = st_.phase == tlg::Phase::Leased && render_and_present(now, /*from_overlay=*/false);
         canvas_this_blit_ = false;
@@ -374,6 +397,7 @@ public:
     // ScopedPureUiOverlayOp (the watchdog may synchronously repaint).
     void tick(uint64_t now_ms) noexcept {
         if (!inited_) return;
+        sync_retry_gen();
         drain_notifies(now_ms);
         poll_probe();
         if (pending_handoff_finish_) {
@@ -403,6 +427,10 @@ public:
             if (st_.phase == tlg::Phase::Leased) {
                 if (const uint32_t vis_g = live_visibility_gates(); vis_g != 0u) {
                     teardown_on_hidden(vis_g, now_ms);
+                } else if (sources_dropped_) {
+                    // CSP may repaint only the view it changed; the other one has to be harvested again too.
+                    sources_dropped_ = false;
+                    if (!st_.body_valid || !st_.ruler_valid) invalidate_views();
                 }
             }
             if (st_.phase != tlg::Phase::Stock && lease_started_ && !lease_.valid() && !handoff_.valid()) {
@@ -426,7 +454,8 @@ public:
                     if (a.watchdog) run_watchdog();
                 }
             }
-        } else if (renderer_.has_frame() || renderer_.has_source(tlg::Renderer::Src::Body)) {
+        } else if (renderer_.has_frame() || renderer_.has_source(tlg::Renderer::Src::Body) ||
+                   renderer_.has_source(tlg::Renderer::Src::Ruler)) {
             if (last_use_ms_ != 0ULL && now_ms > last_use_ms_ && (now_ms - last_use_ms_) >= settings_.idle_release_ms &&
                 !pending_rb_.armed) {
                 release_vram();
@@ -436,8 +465,15 @@ public:
         if (st_.phase == tlg::Phase::Stock && !pending_rb_.armed) kill_timer();
     }
 
-    // Body / ruler harvests are no longer trusted (clear caches, theme reload, hot-reload resync).
-    void invalidate_sources() noexcept { st_.body_valid = false; st_.ruler_valid = false; }
+    // Body / ruler harvests are no longer trusted (clear caches, theme reload, hot-reload resync, expand / collapse,
+    // document switch). Off the UI thread the request waits for the next draw / tick.
+    void invalidate_sources() noexcept {
+        if (deps_.ui_tid && GetCurrentThreadId() != deps_.ui_tid(deps_.ctx)) {
+            pending_invalidate_.store(true, std::memory_order_release);
+            return;
+        }
+        drop_sources();
+    }
 
     const TimelineGpuStats& stats() const noexcept { return stats_; }
     TimelineGpuStats&       stats_mut() noexcept { return stats_; }
@@ -452,6 +488,8 @@ public:
     void debug_set_in_render(bool v) noexcept { in_render_.store(v, std::memory_order_release); }
     void debug_set_last_use(uint64_t ms) noexcept { last_use_ms_ = ms; }
     void debug_report_vram() noexcept { report_vram(); }
+    const tlg::LiveSample&  debug_last_sample() const noexcept { return last_sample_; }
+    void debug_clear_backoff() noexcept { backoff_gate_ = 0u; }
     void debug_mark_registered() noexcept { device_user_ok(); }
     bool debug_coord_should_defer(int64_t qpc_now, bool ext_lim, bool canvas_this_blit) const noexcept {
         return coord_should_defer(qpc_now, ext_lim, canvas_this_blit);
@@ -485,6 +523,57 @@ public:
 
 private:
     static uint32_t idx(View v) noexcept { return static_cast<uint32_t>(v) & 3u; }
+    bool in_cel_switch() const noexcept { return cel_switch_tid_.load(std::memory_order_relaxed) == GetCurrentThreadId(); }
+
+    void drop_sources() noexcept {
+        st_.body_valid = false;
+        st_.ruler_valid = false;
+        sources_dropped_ = (st_.phase != tlg::Phase::Stock);
+        // A frame drawn from the old sources and still waiting to be shown is out of date as well.
+        pending_present_ = false;
+        frame_dirty_     = true;
+    }
+    tlg::LiveSample take_sample(void* view) const noexcept {
+        return deps_.sample ? deps_.sample(deps_.ctx, view) : tlg::csp::sample(helpers_, view);
+    }
+    bool pull_cache(View which, const void* cache, int32_t& w, int32_t& h) noexcept {
+        return deps_.pull ? deps_.pull(deps_.ctx, which, w, h, scratch_) : tlg::csp::harvest_seh(helpers_, cache, w, h, scratch_);
+    }
+
+    // A driver that keeps failing here would otherwise be asked again every kBackoffMs for as long as the user
+    // scrubs. Session-long, like a ParityProbe demotion, until the user picks GPU again.
+    void demote_for_faults(const char* why) noexcept {
+        if (st_.demoted) return;
+        st_.demoted = true;
+        stats_.fault_demotions.fetch_add(1, std::memory_order_relaxed);
+        OutputDebugStringA("csp_turbo: Engine 83 demoted the GPU Timeline to Stock for this session: ");
+        OutputDebugStringA(why);
+        OutputDebugStringA("\n");
+    }
+    void sync_retry_gen() noexcept {
+        const uint32_t gen = GpuHealth::get().retry_gen();
+        if (gen == retry_gen_seen_) return;
+        retry_gen_seen_ = gen;
+        st_.demoted = false;
+        probe_.reset_session();
+        fail_streak_ = 0u;
+        watchdog_streak_ = 0u;
+    }
+
+    void on_present_failed(HRESULT hr, uint64_t now) noexcept {
+        stats_.present_fails.fetch_add(1, std::memory_order_relaxed);
+        if (is_device_lost_hr(hr)) {
+            // The presenter behind device_lost reports GpuFault::DeviceLost itself.
+            if (deps_.device_lost) deps_.device_lost(deps_.ctx, hr);
+            else GpuHealth::get().note(GpuFault::DeviceLost, now);
+        } else if (FAILED(hr) && deps_.host) {
+            deps_.host->report_hr(hr);
+        }
+        // Counted before the handoff below: its own flush can fail again and must not reset or outrun the streak.
+        // A window another app composes has its own growing backoff in CompositionHost: not the driver's fault.
+        if (hr != kDcompErrWindowAlreadyComposed && ++fail_streak_ >= kDemoteAfterFails) demote_for_faults("present failures");
+        force_stock_gate(tlg::kGateDevice, now);
+    }
 
     uint32_t live_visibility_gates() const noexcept {
         uint32_t g = deps_.vis_gates ? deps_.vis_gates(deps_.ctx) : 0u;
@@ -516,6 +605,7 @@ private:
     uint32_t host_gates(HWND hwnd) const noexcept {
         uint32_t g = deps_.host_gates ? deps_.host_gates(deps_.ctx) : 0u;
         if (backoff_gate_ != 0u && tlg::within(GetTickCount64(), backoff_ms_, kBackoffMs)) g |= backoff_gate_;
+        if (deps_.sample) return g;
         if (hwnd) g |= tlg::csp::window_gates(hwnd, deps_.main_hwnd ? deps_.main_hwnd(deps_.ctx) : nullptr);
         if (!helpers_.ok()) g |= tlg::kGateGeometry;
         return g;
@@ -524,7 +614,9 @@ private:
     void drain_notifies(uint64_t now) noexcept {
         const bool scroll = pending_scroll_.exchange(false, std::memory_order_acq_rel);
         const uint32_t dirty = pending_dirty_.exchange(0u, std::memory_order_acq_rel);
-        if (!scroll && dirty == 0u) return;
+        const bool cel_switch = pending_cel_switch_.exchange(false, std::memory_order_acq_rel);
+        if (pending_invalidate_.exchange(false, std::memory_order_acq_rel)) drop_sources();
+        if (!scroll && dirty == 0u && !cel_switch) return;
         if (st_.phase != tlg::Phase::Stock && dirty != 0u) {
             stats_.dirty_leased_or.fetch_or(dirty, std::memory_order_relaxed);
             if (dirty & (tlg::kDirtyBody | tlg::kDirtyPlayheadClear)) stats_.inv_dirty.fetch_add(1, std::memory_order_relaxed);
@@ -534,17 +626,18 @@ private:
         ev.now_ms = now;
         ev.scroll = scroll;
         ev.dirty_mask = dirty;
+        ev.cel_switch = cel_switch;
         ev.gesture_now = deps_.gesture_now && deps_.gesture_now(deps_.ctx);
         tlg::lease_step(st_, lcfg_, ev);
     }
 
     void harvest(View which, void* view) noexcept {
-        const tlg::LiveSample s = tlg::csp::sample(helpers_, view);
+        const tlg::LiveSample s = take_sample(view);
         bool ok = false;
         const void* cache = (which == View::Ruler) ? s.ruler_cache : s.body.cache;
         int32_t w = 0, h = 0;
         DeviceRef d{};
-        if (s.valid && cache && tlg::csp::harvest_seh(helpers_, cache, w, h, scratch_) &&
+        if (s.valid && cache && pull_cache(which, cache, w, h) &&
             deps_.device && deps_.device(deps_.ctx, d) && d.dev && d.ctx &&
             renderer_.ensure_pipeline(d.dev, d.gen) && device_user_ok()) {
             ok = renderer_.upload_source(d.dev, d.ctx,
@@ -591,12 +684,13 @@ private:
             ok = renderer_.upload_source(d.dev, d.ctx, ruler ? tlg::Renderer::Src::Ruler : tlg::Renderer::Src::Body,
                                          scratch_.data(), w, h, static_cast<uint32_t>(w) * 4u);
         }
-        if (cache && tlg::csp::clear_slot_seh(helpers_, view, tlg::csp::slot_spec(which).off_slot)) {
+        const bool cleared = cache && tlg::csp::clear_slot_seh(helpers_, view, tlg::csp::slot_spec(which).off_slot);
+        tlg::LiveSample after = s;
+        if (cleared) {               // the slot is empty now: never keep the released pointer in last_sample_
             stats_.ov_slot_clears.fetch_add(1, std::memory_order_relaxed);
+            if (ruler) { after.ruler_cache = nullptr; after.ruler_cw = after.ruler_ch = 0; }
+            else       { after.body.cache = nullptr; after.body.cw = after.body.ch = 0; }
         }
-        tlg::LiveSample after = s;   // the slot is empty now: never keep the released pointer in last_sample_
-        if (ruler) { after.ruler_cache = nullptr; after.ruler_cw = after.ruler_ch = 0; }
-        else       { after.body.cache = nullptr; after.body.cw = after.body.ch = 0; }
         if (after.valid) { last_sample_ = after; has_sample_ = true; }
         if (same_scroll && cache && !dims_ok) {
             // Unexpected device dims for this DPI: viewport-only harvests for this view from now on (Engine 80 rule).
@@ -615,7 +709,7 @@ private:
         ev.sample = &after;
         ev.harvest_ok = true;
         ev.region = &region;
-        ev.cleared_slot = true;
+        ev.cleared_slot = cleared;
         tlg::lease_step(st_, lcfg_, ev);
         report_vram();
         return true;
@@ -698,11 +792,15 @@ private:
         QueryPerformanceCounter(&t0);
         in_render_.store(true, std::memory_order_release);
         IDXGISwapChain1* const prev_sc = renderer_.swap_chain();
+        HRESULT hr = S_OK;
         bool ok = renderer_.ensure_pipeline(d.dev, d.gen) && renderer_.ensure_frame(d.dev, vw, vh, /*want_swapchain=*/true) &&
-                  renderer_.render(d.ctx, f) && SUCCEEDED(renderer_.copy_to_backbuffer(d.ctx));
+                  renderer_.render(d.ctx, f);
+        if (ok) {
+            hr = renderer_.copy_to_backbuffer(d.ctx);
+            ok = SUCCEEDED(hr);
+        }
         const bool sc_changed = (renderer_.swap_chain() != prev_sc);
         QueryPerformanceCounter(&t_c);
-        HRESULT hr = S_OK;
         bool reshaped = false;
         if (ok) {
             if (!lease_.valid() || sc_changed) {
@@ -713,12 +811,16 @@ private:
                                              g.visual, claims, g.claims.n, &ahr, &TimelineGpu::host_invalidate_cb, this);
                 lease_started_ = lease_.valid();
                 ok = lease_started_;
+                if (!ok) hr = FAILED(ahr) ? ahr : E_FAIL;
                 reshaped = ok;
             } else if (!(g == last_geom_)) {
                 RECT claims[8]{};
                 for (uint8_t i = 0; i < g.claims.n; ++i) claims[i] = g.claims.r[i];
-                lease_.reshape(g.visual, claims, g.claims.n);
-                reshaped = true;
+                if (const HRESULT rhr = lease_.reshape(g.visual, claims, g.claims.n); FAILED(rhr)) {
+                    hr = rhr;       // the layer is still at its old place: never show this frame there
+                    ok = false;
+                }
+                reshaped = ok;
             }
         }
         bool busy_skip = false;
@@ -755,10 +857,13 @@ private:
         in_render_.store(false, std::memory_order_release);
         QueryPerformanceCounter(&t1);
         if (!ok) {
-            stats_.present_fails.fetch_add(1, std::memory_order_relaxed);
-            if (FAILED(hr) && is_device_lost_hr(hr) && deps_.device_lost) deps_.device_lost(deps_.ctx, hr);
-            else if (FAILED(hr) && deps_.host) deps_.host->report_hr(hr);
-            force_stock_gate(tlg::kGateDevice, now);
+            // A removed device fails the resource calls above without saying why: ask it.
+            if (!is_device_lost_hr(hr)) {
+                const HRESULT removed = d.dev->GetDeviceRemovedReason();
+                if (FAILED(removed)) hr = removed;
+            }
+            pending_present_ = false; // the back buffer now holds this frame: the hand-over must not show it at the old place
+            on_present_failed(hr, now);
             return false;
         }
         const uint64_t us = qpc_elapsed_us(t0.QuadPart, t1.QuadPart);
@@ -793,6 +898,7 @@ private:
             }
             pending_present_ = false;
             presented_ = true;
+            fail_streak_ = 0u;
             last_key_ = key;
             last_geom_ = g;
             last_cursor_ = last_sample_.cursor;
@@ -875,6 +981,7 @@ private:
             pending_present_ = false;
             frame_dirty_ = false;
             presented_ = true;
+            fail_streak_ = 0u;
             last_key_ = pending_key_;
             last_geom_ = pending_geom_;
             last_cursor_ = pending_cursor_;
@@ -886,10 +993,8 @@ private:
                 stats_.pan_presents.fetch_add(1, std::memory_order_relaxed);
             }
         } else if (phr != DXGI_ERROR_WAS_STILL_DRAWING) {
-            stats_.present_fails.fetch_add(1, std::memory_order_relaxed);
-            if (is_device_lost_hr(phr) && deps_.device_lost) deps_.device_lost(deps_.ctx, phr);
-            else if (deps_.host) deps_.host->report_hr(phr);
-            force_stock_gate(tlg::kGateDevice, now_ms);
+            pending_present_ = false;   // the handoff below would flush the same frame into the same failure
+            on_present_failed(phr, now_ms);
         }
     }
 
@@ -932,9 +1037,11 @@ private:
         lease_started_ = false;
         presented_ = false;
         pending_present_ = false;
+        sources_dropped_ = false;
         st_.phase = tlg::Phase::Stock;
         stats_.handoff_finishes.fetch_add(1, std::memory_order_relaxed);
         if (watchdog) stats_.watchdog_fires.fetch_add(1, std::memory_order_relaxed);
+        else watchdog_streak_ = 0u;
         if (ID3D11Device* dev = renderer_.held_device()) { trim(dev); dev->Release(); }   // P1-16: Trim() on unmount
     }
 
@@ -948,6 +1055,7 @@ private:
         if (st_.phase != tlg::Phase::Stock || handoff_.valid()) finish_handoff(/*watchdog=*/true);
         else stats_.watchdog_fires.fetch_add(1, std::memory_order_relaxed);
         st_.phase = tlg::Phase::Stock;
+        if (++watchdog_streak_ >= kDemoteAfterWatchdogs) demote_for_faults("handoffs that never settled");
     }
 
     static RECT bounds_of(const RectSet8& s) noexcept {
@@ -969,6 +1077,7 @@ private:
         lease_started_ = false;
         presented_ = false;
         pending_present_ = false;
+        sources_dropped_ = false;
         st_.phase = tlg::Phase::Stock;
         st_.body_valid = st_.ruler_valid = false;
         pending_rb_.armed = false;
@@ -1131,6 +1240,8 @@ private:
     }
 
     static constexpr uint32_t kBackoffMs = 1500u;
+    static constexpr uint32_t kDemoteAfterFails     = 3u;   // present failures in a row
+    static constexpr uint32_t kDemoteAfterWatchdogs = 5u;   // watchdog fires without a clean settle between them
 
     Deps              deps_{};
     tlg::csp::Helpers helpers_{};
@@ -1162,6 +1273,10 @@ private:
     tlg::FrameDesc    pending_frame_{};
     CoordModel        model_ = CoordModel::Unknown;
     HWND              lease_hwnd_ = nullptr;
+    const void*       lease_ruler_ = nullptr;          // the views the running lease belongs to (identity only)
+    const void*       lease_clip_ = nullptr;
+    bool              sources_dropped_ = false;        // invalidate_sources() during a lease: repaint both views once
+    uint32_t          fail_streak_ = 0u, watchdog_streak_ = 0u, retry_gen_seen_ = 0u;
     bool              lease_started_ = false;
     bool              presented_ = false;
     bool              pending_present_ = false;
@@ -1195,6 +1310,9 @@ private:
     std::atomic<uint32_t> pending_dirty_{0u};
     std::atomic<bool>     pending_host_{false};
     std::atomic<bool>     in_render_{false};
+    std::atomic<bool>     pending_cel_switch_{false};
+    std::atomic<bool>     pending_invalidate_{false};
+    std::atomic<DWORD>    cel_switch_tid_{0u};
 };
 
 } // namespace csp_turbo

@@ -71,7 +71,8 @@ struct LeaseEvent {
     View              view        = View::Ruler;
     const LiveSample* sample      = nullptr;
     uint64_t          now_ms      = 0ULL;
-    uint32_t          dirty_mask  = 0u;
+    uint32_t          dirty_mask  = 0u;      // Notify: already without cel-switch bits (strip_cel_switch)
+    bool              cel_switch  = false;   // Notify: SetFrame's cel switch emptied CSP's Body slot
     bool              scroll      = false;
     bool              gesture_now = false;   // playback / ruler LMB scrub / canvas Alt-scrub / Temp Loop drag
     uint32_t          host_gates  = 0u;      // StockGate bits the host adds (Stock Mode, E72, floating, ...)
@@ -203,15 +204,12 @@ inline LeaseAction lease_step(LeaseState& st, const LeaseConfig& cfg, const Leas
             if (st.scroll_moves >= 2u || st.phase != Phase::Stock) st.last_gesture_ms = t;
         }
         // 0x01 clears [bar+0x318] (Ruler); 0x04 clears [clip+0x3A8] (Body); 0x08 only updates Select-Cut button (hole).
-        // During an active scrub/playback gesture, CSP fires 0x04/0x06/0x0E (~12x/frame, never bit 0x01) as animation
-        // folders switch their active cel, leaving Timeline Body pixels unchanged (0.000% diff). Real structural edits
-        // either include bit 0x01 (0x05 / 0x105) or occur outside an active playhead gesture (ev.gesture_now == false).
-        if (ev.dirty_mask & kDirtyPlayheadClear) {
-            st.ruler_valid = false;
-            if (ev.dirty_mask & kDirtyBody) st.body_valid = false;
-        } else if ((ev.dirty_mask & kDirtyBody) && !(ev.gesture_now && (ev.dirty_mask & ~kDirtyScrubCelMask) == 0u)) {
-            st.body_valid = false;
-        }
+        // CSP also fires 0x04/0x06/0x0E (~12x/frame, never bit 0x01) as SetFrame switches the active cel of animation
+        // folders, leaving Timeline Body pixels unchanged (0.000% diff). TimelineGpu::notify() drops exactly those and
+        // reports them as cel_switch; every Body bit that arrives here is a real edit, gesture or not.
+        if (ev.dirty_mask & kDirtyPlayheadClear) st.ruler_valid = false;
+        if (ev.dirty_mask & kDirtyBody) st.body_valid = false;
+        if (ev.cel_switch) st.body_key.null_ok = true;
         if (ev.dirty_mask & kDirtyCursorMask) {
             st.cursor_moves = within(ev.now_ms, st.last_cursor_ms, cfg.settle_ms) ? (st.cursor_moves + 1u) : 1u;
             st.last_cursor_ms = ev.now_ms;

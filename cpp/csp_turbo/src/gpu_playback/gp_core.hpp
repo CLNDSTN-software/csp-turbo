@@ -369,8 +369,8 @@ inline void hash_resample_xform(DualHasher128& h, const ResampleJobGpu& jb) noex
     const float f[8] = { jb.inv_m0, jb.inv_m1, jb.inv_m2, jb.inv_m3, jb.inv_m4, jb.inv_m5, jb.inv_m6, jb.inv_m7 };
     for (float v : f) {
         uint32_t b = 0u;
-        const float z = (v == 0.0f) ? 0.0f : v; // -0 == +0
-        std::memcpy(&b, &z, sizeof(b));
+        std::memcpy(&b, &v, sizeof(b));
+        if ((b & 0x7FFFFFFFu) == 0u) b = 0u; // -0 == +0 (optimizer-proof under /O2)
         h.add_u32(b);
     }
 }
@@ -3443,17 +3443,22 @@ struct ScopeEmitter {
             //   Push(copy_backdrop=1); composite children onto backdrop copy; PopSrc; Masks; Blend(Mode 30, opacity)
             if (depth + 1u >= kMaxStack) return;
             const size_t ops_before = tile_ops.size();
+            const DualHasher128 saved_h = scope_h;
+            scope_h.add_u32(0x50534850u); // Opening passthrough boundary prevents [A, P(B)] == [P(A, B)] key collision (G2)
+            scope_h.add_u64(ls.layer_id);
             tile_ops.push_back(TileOp::make(OpCode::Push, 0u, /*copy_backdrop=*/1u));
             emit_range(idx + 1u, sub_end, depth + 1u, scope_h, /*is_root_scope=*/false);
             if (tile_ops.size() == ops_before + 1u) {
                 // No child touched this tile -> Mode 30 lerp of backdrop onto itself is a no-op!
                 tile_ops.resize(ops_before);
+                scope_h = saved_h;
                 return;
             }
             tile_ops.push_back(TileOp::make(OpCode::PopSrc));
             bool any_mk = false;
             if (!emit_masks(ls, scope_h, prio, any_mk)) {
                 tile_ops.resize(ops_before);
+                scope_h = saved_h;
                 return;
             }
             tile_ops.push_back(TileOp::make(OpCode::Blend, 30u, comp_a, 0u, ls.opacity));
@@ -3964,11 +3969,13 @@ inline void ref_interpret_tile(
     const TileProgram&          prog,
     std::span<const TileOp>     all_ops,
     CpuPageStore&               store,
-    std::vector<uint32_t>&      out_bgra_256x256
+    std::vector<uint32_t>&      out_bgra_256x256,
+    uint32_t                    step = 1u   // > 1: only every step-th pixel of every step-th row is computed
 ) {
     out_bgra_256x256.assign(65536u, 0x00FFFFFFu);
-    for (uint32_t py = 0u; py < 256u; ++py) {
-        for (uint32_t px = 0u; px < 256u; ++px) {
+    if (step == 0u) step = 1u;
+    for (uint32_t py = 0u; py < 256u; py += step) {
+        for (uint32_t px = 0u; px < 256u; px += step) {
             uint32_t acc = 0x00FFFFFFu;
             uint32_t src = 0u;
             uint32_t mk1 = 255u;

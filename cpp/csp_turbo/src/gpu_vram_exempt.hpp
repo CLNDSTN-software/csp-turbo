@@ -13,6 +13,7 @@
 //   clamped to IDXGIAdapter3::QueryVideoMemoryInfo(LOCAL).CurrentUsage (never a byte of CPU RAM),
 //   tapered by free physical RAM: < 1536 MB -> 0, 1536..3072 MB -> linear, >= 3072 MB -> full,
 //   and never more than PrivateUsage itself. Stock Mode / hook inactive -> exact passthrough.
+// Integrated graphics have no memory of their own: their "local" segment is system RAM, so nothing is exempted.
 //
 // Output layout of QuerySystemAndProcessMemory(out) (verified from disassembly):
 //   +0x00 ullTotalPhys  +0x08 ullAvailPhys  +0x10 ullTotalVirtual  +0x18 ullAvailVirtual
@@ -21,6 +22,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_3.h>
 #include <dxgi1_4.h>
 
 #include <atomic>
@@ -30,10 +32,34 @@ namespace csp_turbo::vram_exempt {
 
 static constexpr uint64_t kTaperLoBytes   = 1536ULL << 20; // below: exempt nothing (real RAM pressure)
 static constexpr uint64_t kTaperHiBytes   = 3072ULL << 20; // above: full exemption
+static constexpr uint64_t kIntegratedMaxDedicated = 512ULL << 20; // less memory of its own than this: integrated graphics
 static constexpr size_t   kOffAvailPhys   = 0x08u;
 static constexpr size_t   kOffPrivUsage   = 0x20u;
 
 inline uint64_t sat_add(uint64_t a, uint64_t b) noexcept { return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b); }
+
+// Pure: Microsoft's software renderer (Basic Render Driver / WARP). It answers as a normal adapter.
+inline bool is_software_adapter(uint32_t vendor_id, uint32_t device_id, uint32_t desc1_flags) noexcept {
+    return (desc1_flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u || (vendor_id == 0x1414u && device_id == 0x008Cu);
+}
+
+// Pure: does this adapter's video memory come out of system RAM? The driver's own answer when it gives one.
+inline bool is_unified_memory(bool uma_known, bool uma, uint64_t dedicated_bytes) noexcept {
+    return uma_known ? uma : dedicated_bytes < kIntegratedMaxDedicated;
+}
+
+// Pure: four budget polls in a row over the limit Windows gives this process (~1 s at 250 ms) call for giving memory
+// back. One poll is noise: another program starting, or our own upload burst.
+struct BudgetPressure {
+    static constexpr uint32_t kPolls = 4u;
+    uint32_t streak = 0u;
+    bool poll(uint64_t budget, uint64_t usage) noexcept {
+        if (budget == 0ULL || usage <= budget) { streak = 0u; return false; }
+        if (++streak < kPolls) return false;
+        streak = 0u;
+        return true;
+    }
+};
 
 // Pure: dedicated-VRAM bytes the process holds, scaled by the WDDM commit ratio (x1.25) and clamped to the
 // adapter's measured LOCAL segment usage. dxgi_local_usage == 0 (unknown / WARP / no IDXGIAdapter3) -> 0.
@@ -71,6 +97,8 @@ struct State {
     std::atomic<uint64_t> dxgi_local_usage{0ULL};    // last IDXGIAdapter3 LOCAL CurrentUsage
     std::atomic<uint64_t> dxgi_local_budget{0ULL};   // last IDXGIAdapter3 LOCAL Budget
     std::atomic<uint64_t> e83_bytes{0ULL};           // Engine 83 Timeline VRAM (stored on the UI thread)
+    std::atomic<uint32_t> unified{0u};               // 1 = integrated graphics: video memory is system RAM
+    std::atomic<uint64_t> pressure_releases{0ULL};   // Engine 82 pools given back after BudgetPressure
 };
 inline State& state() noexcept { static State s; return s; }
 inline std::atomic<uint64_t>& g_gpu_dedicated_vram_exempt_bytes() noexcept { return state().raw_bytes; }
@@ -88,11 +116,22 @@ inline void note_applied(uint64_t applied) noexcept {
 // Exemption the mem-pressure monitor and the detour both use right now (raw bytes, RAM-tapered later).
 inline uint64_t current_raw() noexcept { return state().raw_bytes.load(std::memory_order_relaxed); }
 
+// Publishes one DXGI LOCAL sample. Integrated graphics report 0 usage: those bytes are RAM and must stay visible to
+// CSP's own memory limit.
+inline void note_local_sample(uint64_t budget, uint64_t usage, bool unified) noexcept {
+    State& s = state();
+    s.dxgi_local_budget.store(budget, std::memory_order_relaxed);
+    s.dxgi_local_usage.store(unified ? 0ULL : usage, std::memory_order_relaxed);
+    s.unified.store(unified ? 1u : 0u, std::memory_order_relaxed);
+}
+
 // IDXGIAdapter3::QueryVideoMemoryInfo(0, LOCAL) on the adapter that owns `dev`. false = unavailable (no
-// IDXGIAdapter3, WARP / software adapter, or the call failed); outputs are then 0.
-inline bool query_local_video_memory(ID3D11Device* dev, uint64_t& out_budget, uint64_t& out_usage) noexcept {
-    out_budget = 0ULL;
-    out_usage  = 0ULL;
+// IDXGIAdapter3, WARP / software adapter, or the call failed); outputs are then 0. out_unified is set for every
+// hardware adapter, whether or not the query itself works.
+inline bool query_local_video_memory(ID3D11Device* dev, uint64_t& out_budget, uint64_t& out_usage, bool& out_unified) noexcept {
+    out_budget  = 0ULL;
+    out_usage   = 0ULL;
+    out_unified = false;
     if (!dev) return false;
     bool ok = false;
     IDXGIDevice* dxgi_dev = nullptr;
@@ -100,7 +139,12 @@ inline bool query_local_video_memory(ID3D11Device* dev, uint64_t& out_budget, ui
         IDXGIAdapter* ad = nullptr;
         if (SUCCEEDED(dxgi_dev->GetAdapter(&ad)) && ad) {
             DXGI_ADAPTER_DESC desc{};
-            const bool software = SUCCEEDED(ad->GetDesc(&desc)) && desc.DedicatedVideoMemory == 0u;
+            const bool software = FAILED(ad->GetDesc(&desc)) || is_software_adapter(desc.VendorId, desc.DeviceId, 0u);
+            if (!software) {
+                D3D11_FEATURE_DATA_D3D11_OPTIONS2 o2{};
+                const bool known = SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &o2, sizeof(o2)));
+                out_unified = is_unified_memory(known, o2.UnifiedMemoryArchitecture != FALSE, desc.DedicatedVideoMemory);
+            }
             IDXGIAdapter3* ad3 = nullptr;
             if (!software && SUCCEEDED(ad->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&ad3))) && ad3) {
                 DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};

@@ -148,11 +148,17 @@ public:
     static constexpr size_t kMaxTrackedHooks       = 256;
     static constexpr size_t kMaxEmergencyCallbacks = 8;
 
-    static const wchar_t* version_trace_path() noexcept { return paths::version_trace_path(); }
+    static constexpr uint64_t kBootGuardHealthyMs    = 15000ULL;
+
+    static const wchar_t* version_trace_path() noexcept {
+        return (s_version_trace_override[0] != L'\0') ? s_version_trace_override : paths::version_trace_path();
+    }
     static const wchar_t* crash_trace_path() noexcept {
         return (s_crash_trace_override[0] != L'\0') ? s_crash_trace_override : paths::crash_trace_path();
     }
-    static const wchar_t* pending_update_path() noexcept { return paths::pending_update_path(); }
+    static const wchar_t* pending_update_path() noexcept {
+        return (s_pending_update_override[0] != L'\0') ? s_pending_update_override : paths::pending_update_path();
+    }
     static const wchar_t* boot_guard_path() noexcept {
         return (s_boot_guard_override[0] != L'\0') ? s_boot_guard_override : paths::boot_guard_path();
     }
@@ -189,13 +195,24 @@ public:
 
     static inline wchar_t                  s_crash_trace_override[MAX_PATH]{};
     static inline wchar_t                  s_boot_guard_override[MAX_PATH]{};
+    static inline wchar_t                  s_version_trace_override[MAX_PATH]{};
+    static inline wchar_t                  s_pending_update_override[MAX_PATH]{};
     static inline std::atomic<bool>        s_minidump_enabled{true};
+    static inline std::atomic<bool>        s_boot_guard_armed{false};
+    static inline uint32_t                 s_core_pe_ts       = 0u;
+    static inline uint32_t                 s_core_img_sz      = 0u;
+    static inline bool                     s_core_id_override = false;
 
     static inline EmergencyCrashCallbackFn s_emergency_cbs[kMaxEmergencyCallbacks]{};
     static inline std::atomic<uint32_t>    s_emergency_cb_count{0};
 
     // Test overrides (isolated child-process tests keep all artifacts in %TEMP%)
-    static void set_crash_trace_path_override(const wchar_t* trace_path, const wchar_t* boot_guard = nullptr) noexcept {
+    static void set_crash_trace_path_override(
+        const wchar_t* trace_path,
+        const wchar_t* boot_guard = nullptr,
+        const wchar_t* version_trace = nullptr,
+        const wchar_t* pending_update = nullptr
+    ) noexcept {
         if (trace_path && trace_path[0]) {
             wcsncpy_s(s_crash_trace_override, trace_path, _TRUNCATE);
         } else {
@@ -205,6 +222,165 @@ public:
             wcsncpy_s(s_boot_guard_override, boot_guard, _TRUNCATE);
         } else {
             s_boot_guard_override[0] = L'\0';
+        }
+        if (version_trace && version_trace[0]) {
+            wcsncpy_s(s_version_trace_override, version_trace, _TRUNCATE);
+        } else {
+            s_version_trace_override[0] = L'\0';
+        }
+        if (pending_update && pending_update[0]) {
+            wcsncpy_s(s_pending_update_override, pending_update, _TRUNCATE);
+        } else {
+            s_pending_update_override[0] = L'\0';
+        }
+    }
+
+    static void set_core_build_id_for_test(bool enable, uint32_t pe_ts = 0u, uint32_t img_sz = 0u) noexcept {
+        s_core_id_override = enable;
+        s_core_pe_ts       = pe_ts;
+        s_core_img_sz      = img_sz;
+    }
+
+    static void set_init_tick_for_test(uint64_t tick_ms) noexcept {
+        s_init_tick_ms = tick_ms;
+    }
+
+    static bool is_boot_guard_armed_for_test() noexcept {
+        return s_boot_guard_armed.load(std::memory_order_acquire);
+    }
+
+    struct BootGuardInfo {
+        char     state[40]{};
+        DWORD    pid          = 0u;
+        uint32_t core_ts      = 0u;
+        uint32_t core_sz      = 0u;
+        bool     has_build_id = false;
+    };
+
+    static void read_self_pe_build_id(uint32_t& out_ts, uint32_t& out_sz) noexcept {
+        out_ts = 0u;
+        out_sz = 0u;
+        if (s_core_id_override) {
+            out_ts = s_core_pe_ts;
+            out_sz = s_core_img_sz;
+            return;
+        }
+        HMODULE hSelf = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&read_self_pe_build_id), &hSelf) || !hSelf) {
+            return;
+        }
+        __try {
+            const auto* base = reinterpret_cast<const uint8_t*>(hSelf);
+            const auto* dos  = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+            if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x10000) return;
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+            if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+            out_ts = nt->FileHeader.TimeDateStamp;
+            out_sz = nt->OptionalHeader.SizeOfImage;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_ts = 0u;
+            out_sz = 0u;
+        }
+    }
+
+    static bool is_other_pid_alive(DWORD pid) noexcept {
+        if (pid == 0u || pid == GetCurrentProcessId()) return false;
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hp) {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        DWORD ec = 0u;
+        const bool alive = (GetExitCodeProcess(hp, &ec) != 0) && (ec == STILL_ACTIVE);
+        CloseHandle(hp);
+        return alive;
+    }
+
+    static void write_boot_guard_file(
+        const char* state,
+        DWORD       pid,
+        uint32_t    pe_ts,
+        uint32_t    img_sz,
+        const char* ver
+    ) noexcept {
+        const wchar_t* bgp = boot_guard_path();
+        ensure_parent_dir_for_file(bgp);
+        HANDLE hg = CreateFileW(
+            bgp, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+        if (hg == INVALID_HANDLE_VALUE) return;
+        char buf[256]{};
+        const int n = std::snprintf(
+            buf, sizeof(buf),
+            "state=%s pid=%lu core_ts=0x%08X core_sz=0x%08X ver=%s\r\n",
+            state ? state : "unknown",
+            static_cast<unsigned long>(pid),
+            pe_ts, img_sz,
+            ver ? ver : "?");
+        if (n > 0) {
+            DWORD wr = 0u;
+            WriteFile(hg, buf, static_cast<DWORD>(n), &wr, nullptr);
+        }
+        FlushFileBuffers(hg);
+        CloseHandle(hg);
+    }
+
+    static bool parse_boot_guard_file(BootGuardInfo& out) noexcept {
+        out = BootGuardInfo{};
+        HANDLE hg = CreateFileW(
+            boot_guard_path(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hg == INVALID_HANDLE_VALUE) return false;
+        char buf[512]{};
+        DWORD rd = 0u;
+        const BOOL ok = ReadFile(hg, buf, sizeof(buf) - 1u, &rd, nullptr);
+        CloseHandle(hg);
+        if (!ok || rd == 0u) return false;
+        buf[rd] = '\0';
+
+        if (const char* p = std::strstr(buf, "state=")) {
+            p += 6;
+            size_t i = 0u;
+            while (i + 1u < sizeof(out.state) && p[i] != '\0' && p[i] != ' ' && p[i] != '\r' && p[i] != '\n') {
+                out.state[i] = p[i];
+                ++i;
+            }
+            out.state[i] = '\0';
+        }
+        if (const char* p = std::strstr(buf, "pid=")) {
+            out.pid = static_cast<DWORD>(std::strtoul(p + 4, nullptr, 10));
+        }
+        bool has_ts = false, has_sz = false;
+        if (const char* p = std::strstr(buf, "core_ts=")) {
+            out.core_ts = static_cast<uint32_t>(std::strtoul(p + 8, nullptr, 0));
+            has_ts = true;
+        }
+        if (const char* p = std::strstr(buf, "core_sz=")) {
+            out.core_sz = static_cast<uint32_t>(std::strtoul(p + 8, nullptr, 0));
+            has_sz = true;
+        }
+        out.has_build_id = has_ts && has_sz;
+        return true;
+    }
+
+    static bool tick_boot_guard_healthy(uint64_t now_ms = 0ULL) noexcept {
+        if (!s_boot_guard_armed.load(std::memory_order_acquire)) return false;
+        if (FatalCrashLatch::is_fatal_crash_cross_gen()) return false;
+        const uint64_t now = (now_ms != 0ULL) ? now_ms : GetTickCount64();
+        if (now < s_init_tick_ms || (now - s_init_tick_ms) < kBootGuardHealthyMs) return false;
+        if (s_boot_guard_armed.exchange(false, std::memory_order_acq_rel)) {
+            DeleteFileW(boot_guard_path());
+            append_trace_line(version_trace_path(), "BOOT_GUARD_CLEARED_HEALTHY");
+            return true;
+        }
+        return false;
+    }
+
+    static void on_clean_exit() noexcept {
+        if (FatalCrashLatch::is_fatal_crash_cross_gen()) return;
+        if (s_boot_guard_armed.exchange(false, std::memory_order_acq_rel)) {
+            DeleteFileW(boot_guard_path());
         }
     }
 
@@ -238,7 +414,11 @@ public:
 
     static void append_trace_line(const wchar_t* path, const char* line) noexcept {
         if (!path || !line) return;
-        paths::ensure_log_dir();
+        if (s_version_trace_override[0] != L'\0' && path == s_version_trace_override) {
+            ensure_parent_dir_for_file(path);
+        } else {
+            paths::ensure_log_dir();
+        }
         HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return;
@@ -503,7 +683,8 @@ public:
     ) noexcept {
         wchar_t host_exe[MAX_PATH]{};
         const DWORD host_len = GetModuleFileNameW(nullptr, host_exe, MAX_PATH);
-        if (host_len == 0 || host_len >= MAX_PATH || !is_csp_host_exe_path(host_exe)) {
+        if (!s_core_id_override &&
+            (host_len == 0 || host_len >= MAX_PATH || !is_csp_host_exe_path(host_exe))) {
             return false;
         }
 
@@ -512,6 +693,8 @@ public:
         }
         s_generation   = generation;
         s_init_tick_ms = GetTickCount64();
+        uint32_t cur_core_ts = 0u, cur_core_sz = 0u;
+        read_self_pe_build_id(cur_core_ts, cur_core_sz);
         load_migration_config(ini_path);
         cache_known_modules(generation);
 
@@ -528,7 +711,7 @@ public:
         s_matched_profile = match_profile(s_host);
 
         // Load Hybrid Self-Healing Symbol & Struct-Offset Map (profiles/csp_<sha8>.map + runtime IAT/RTTI)
-        const bool sym_map_ok = g_sym_table.load_for_host(
+        const bool sym_map_ok = s_core_id_override ? false : g_sym_table.load_for_host(
             reinterpret_cast<uint8_t*>(s_host.image_base),
             s_host.size_of_image,
             s_host.sha_ok ? s_host.sha256_lower : nullptr,
@@ -549,16 +732,41 @@ public:
         );
         append_trace_line(version_trace_path(), line);
 
-        // Boot crash-loop protection (only on cold boot, never blocks hot-reload):
+        // Dead-man's-switch boot crash-loop protection (cold boot only; catches __fastfail/0xC0000409 too):
         if (!is_hot_reload && s_mcfg.crash_loop_guard &&
             GetFileAttributesW(boot_guard_path()) != INVALID_FILE_ATTRIBUTES) {
-            DeleteFileW(boot_guard_path());
-            append_trace_line(version_trace_path(),
-                "SAFE_MODE_GUARD: Previous launch crashed within 15s of boot inside CSP-Turbo; skipping hooks for this session. Inspect csp_turbo_crash_trace.log!");
-            if (log_init_fn) {
-                log_init_fn("[CSP-Turbo] SAFE MODE: Boot crash-loop guard triggered (see csp_turbo_crash_trace.log); hooks skipped for this launch.");
+            BootGuardInfo prev{};
+            const bool parsed = parse_boot_guard_file(prev);
+            const bool prev_pending_alive =
+                parsed && std::strcmp(prev.state, "boot_pending") == 0 &&
+                prev.pid != 0u && is_other_pid_alive(prev.pid);
+            if (!prev_pending_alive) {
+                if (parsed && prev.has_build_id &&
+                    (prev.core_ts != cur_core_ts || prev.core_sz != cur_core_sz)) {
+                    DeleteFileW(boot_guard_path());
+                    append_trace_line(version_trace_path(),
+                        "SAFE_MODE_GUARD_CLEARED_NEW_BUILD: Updated CSP-Turbo build detected; re-enabling hooks.");
+                    if (log_init_fn) {
+                        log_init_fn("[CSP-Turbo] New build detected; cleared previous boot crash guard and re-enabled hooks.");
+                    }
+                } else {
+                    write_boot_guard_file("disabled_after_boot_crash", prev.pid, cur_core_ts, cur_core_sz, s_turbo_ver);
+                    append_trace_line(version_trace_path(),
+                        "SAFE_MODE_GUARD: Previous launch crashed during startup (including fast-fail/0xC0000409); auto-disabling hooks for this build until updated or csp_turbo_boot_crash_guard.flag is removed.");
+                    if (log_init_fn) {
+                        log_init_fn("[CSP-Turbo] SAFE MODE: Previous launch crashed during startup; auto-disabled hooks for this build until updated or csp_turbo_boot_crash_guard.flag is removed.");
+                    }
+                    s_boot_guard_armed.store(false, std::memory_order_release);
+                    return false;
+                }
             }
-            return false;
+        }
+
+        // F23: Arm boot_pending immediately after checking previous crash state (before migration/handlers)
+        // so any fast-fail during remaining startup initialization leaves the dead-man's-switch armed!
+        if (!is_hot_reload && s_mcfg.crash_loop_guard) {
+            write_boot_guard_file("boot_pending", GetCurrentProcessId(), cur_core_ts, cur_core_sz, s_turbo_ver);
+            s_boot_guard_armed.store(true, std::memory_order_release);
         }
 
         const bool host_supported = sym_map_ok || (s_matched_profile != nullptr);
@@ -580,6 +788,9 @@ public:
             if (log_init_fn) log_init_fn(msg);
 
             if (!s_mcfg.allow_unknown_version) {
+                if (s_boot_guard_armed.exchange(false, std::memory_order_acq_rel)) {
+                    DeleteFileW(boot_guard_path());
+                }
                 return false;
             }
             append_trace_line(version_trace_path(),
@@ -588,7 +799,7 @@ public:
             DeleteFileW(pending_update_path());
         }
 
-        if (s_mcfg.enable_crash_tracer) {
+        if (s_mcfg.enable_crash_tracer && !s_core_id_override) {
             install_crash_handlers();
         }
         return true;
@@ -1208,15 +1419,11 @@ private:
         }
 
         const uint64_t uptime_ms = GetTickCount64() - s_init_tick_ms;
-        if (s_mcfg.crash_loop_guard && turbo_involved && uptime_ms < 15000ULL) {
-            const wchar_t* bgp = boot_guard_path();
-            ensure_parent_dir_for_file(bgp);
-            HANDLE hg = CreateFileW(bgp, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (hg != INVALID_HANDLE_VALUE) {
-                append_raw_crash(hg, "boot_crash_detected\r\n");
-                CloseHandle(hg);
-            }
+        if (s_mcfg.crash_loop_guard && turbo_involved && uptime_ms < kBootGuardHealthyMs) {
+            s_boot_guard_armed.store(false, std::memory_order_release);
+            uint32_t cur_core_ts = 0u, cur_core_sz = 0u;
+            read_self_pe_build_id(cur_core_ts, cur_core_sz);
+            write_boot_guard_file("boot_crash_detected", GetCurrentProcessId(), cur_core_ts, cur_core_sz, s_turbo_ver);
         }
 
         s_dump_owner_tid.store(0u, std::memory_order_release);
