@@ -4198,7 +4198,12 @@ public:
 
     // Closes what the three functions above opened. evt_id: the command, 0 for the other two.
     void on_rec_scope_leave(uint32_t evt_id, bool ran) noexcept {
-        if (rec_scope_.depth <= 0 || --rec_scope_.depth > 0) return;
+        if (rec_scope_.depth <= 0) return;
+        try {
+            // The command may have picked a tool without going through SelectSubTool.
+            if (rec_scope_.depth == 1 && ran && rec_scope_.tool_cmd && !rec_scope_.tool_step) rec_check_tool(false);
+        } catch (...) {}
+        if (--rec_scope_.depth > 0) return;
         try {
             const RecScope s = std::move(rec_scope_);
             rec_scope_ = RecScope{};
@@ -4380,7 +4385,7 @@ public:
         static constexpr const char* kGuidCsp = "742DEA58-ED6B-4402-BC11-20DFC6D08040";
         static constexpr const char* kGuidPw  = "E79C2AC5-BC3F-4838-9E87-F49B629F84B5";
         // "toolopacityplus", "toolbrushsize..."; and the per-tool commands CSP registers under other ids.
-        return info.ascii_lower.rfind("tool", 0) == 0 ||
+        return info.ascii_lower.find("tool") != std::string::npos || // also "togglelighttabletool"
                (_stricmp(info.guid.c_str(), kGuidCsp) != 0 && _stricmp(info.guid.c_str(), kGuidPw) != 0);
     }
 
@@ -4470,6 +4475,10 @@ public:
                 const std::wstring nm = tool_prop_display_name(static_cast<uint32_t>(prop_id));
                 log_action_event(L"REC_SKIP", L"tool setting " + std::to_wstring(prop_id) + (nm.empty() ? L"" : (L" (" + nm + L")")) +
                                               L" has a kind of value that cannot be stored");
+                if (toast_enabled_.load(std::memory_order_relaxed) && now - last_rec_skip_toast_ > 2000ULL) {
+                    last_rec_skip_toast_ = now;
+                    show_subtle_toast(L"Rec: " + (nm.empty() ? std::wstring(L"this tool setting") : nm) + L" cannot be recorded");
+                }
                 return;
             }
             if (prop_id == 0x03E8) last_rec_brush_size_tick_ = now;
@@ -6817,6 +6826,13 @@ private:
         if (v == L"pin light")                     return 19;
         if (v == L"hard mix")                      return 20;
         if (v == L"exclusion")                     return 22;
+        if (v == L"erase")                         return 27;
+        if (v == L"background")                    return 29;
+        if (v == L"replace alpha")                 return 31;
+        if (v == L"black burn")                    return 32;
+        if (v == L"white dodge")                   return 33;
+        if (v == L"compare density")               return 34;
+        if (v == L"erase (compare)")               return 35;
         if (!v.empty() && v.size() <= 2 && v.find_first_not_of(L"0123456789") == std::wstring::npos) return std::stoi(v);
         return -1;
     }
@@ -9350,6 +9366,24 @@ private:
         return false;
     }
 
+    // The title Shortcut Settings shows: void*(PWString* out, event id) at 0xF93680. It constructs `out` in every case and
+    // leaves it empty until CSP has built that list (*(exe + 0x5E48E80)).
+    bool find_shortcut_title_seh(uint32_t evt_id, wchar_t* title_out, size_t cap) const noexcept {
+        if (title_out && cap) title_out[0] = L'\0';
+        if (!exe_base_ || !g_sym_table.map_loaded() || !fn_str_dtor_ || evt_id == 0u) return false;
+        __try {
+            if (!*reinterpret_cast<void* const*>(exe_base_ + 0x5E48E80ULL)) return false;
+            alignas(16) uint8_t str[0x30]{};
+            reinterpret_cast<void*(__fastcall*)(void*, uint32_t)>(exe_base_ + 0xF93680ULL)(str, evt_id);
+            size_t len = 0;
+            const bool ok = read_pwstring_pod_seh(str, title_out, cap, len) && len > 0;
+            fn_str_dtor_(str);
+            return ok;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
     static std::wstring clean_menu_display_title(const std::wstring& raw) {
         const size_t tab_pos = raw.find(L'\t');
         const std::wstring s = (tab_pos != std::wstring::npos) ? raw.substr(0, tab_pos) : raw;
@@ -9406,7 +9440,8 @@ private:
         }
 
         wchar_t tbuf[192]{};
-        if (find_menu_title_by_evt_seh(evt_id, tbuf, 192) || find_command_title_seh(evt_id, tbuf, 192)) {
+        if (find_menu_title_by_evt_seh(evt_id, tbuf, 192) || find_command_title_seh(evt_id, tbuf, 192) ||
+            find_shortcut_title_seh(evt_id, tbuf, 192)) {
             info.menu_title = clean_menu_display_title(tbuf);
         }
         info.replay_spec = make_replay_spec(info, ascii);
@@ -14735,6 +14770,7 @@ private:
     std::wstring          rec_tool_uuid_;                // the tool the recording knows about
     bool                  rec_in_tool_select_ = false;
     DWORD                 rec_tid_ = 0u;
+    uint64_t              last_rec_skip_toast_ = 0ULL;
     const RecTestState*   rec_test_ = nullptr;
     std::vector<ToolHistoryEntry>                  tool_history_;
     std::unordered_map<std::wstring, std::wstring> persistent_vars_;
