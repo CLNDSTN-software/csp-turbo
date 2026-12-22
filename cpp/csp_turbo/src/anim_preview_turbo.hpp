@@ -1516,8 +1516,12 @@ public:
             } else if (!csp_dirty_covers) {
                 bypass_reason = 2;
             } else if (!clip_is_valid || !st.last_clip_valid ||
+                       clip_type != SIMPLEREGION ||
                        !EqualRect(&cur_clip_rc, &st.last_clip_rc) ||
                        child_clip_hash != st.last_child_clip_hash) {
+                if (clip_type == COMPLEXREGION) {
+                    complex_clip_bypasses_.fetch_add(1ULL, std::memory_order_relaxed);
+                }
                 bypass_reason = 3;
             } else if (GetForegroundWindow() != hwnd) {
                 bypass_reason = 5;
@@ -1566,7 +1570,7 @@ public:
             const int32_t band_y1 = c->by1[idx];
             const int32_t lock_rc[4] = { c->cx0, band_y0, c->cx1, band_y1 };
 
-            alignas(16) uint8_t acc[0x180]{};
+            alignas(16) uint8_t acc[kTileAccBufBytes]{};
             c->fn_ctor(acc, c->offscreen);
             if (c->fn_lock(acc, 0, lock_rc) == 0) {
                 c->abort_flag.store(1, std::memory_order_relaxed);
@@ -1784,13 +1788,145 @@ public:
         return true;
     }
 
+    static inline bool can_diff_scan_for_clip_type(int clip_type) noexcept {
+        return clip_type == SIMPLEREGION;
+    }
+    uint64_t complex_clip_bypasses() const noexcept {
+        return complex_clip_bypasses_.load(std::memory_order_relaxed);
+    }
+
+    // Zero-allocation SEH 4x4 interior pixel probe (<5 us) on a PWOffscreen using already-bound TileAcc helpers.
+    bool sample_16_seh(
+        void*    offscreen,
+        int32_t  x0,
+        int32_t  y0,
+        int32_t  w,
+        int32_t  h,
+        uint32_t out_bgra[16]
+    ) const noexcept {
+        if (!offscreen || !out_bgra || w <= 0 || h <= 0) return false;
+        if (!fn_get_w_ || !fn_get_h_ || !fn_get_bpc_ || !fn_acc_ctor_ || !fn_acc_dtor_ ||
+            !fn_acc_lock_ || !fn_acc_move_ || !fn_acc_rgb_) {
+            return false;
+        }
+        alignas(16) uint8_t acc[kTileAccBufBytes]{};
+        bool acc_live = false;
+        __try {
+            const int32_t ow = fn_get_w_(offscreen);
+            const int32_t oh = fn_get_h_(offscreen);
+            if (ow <= 0 || oh <= 0 || fn_get_bpc_(offscreen) != 1) return false;
+            int32_t cx0 = (x0 > 0) ? x0 : 0;
+            int32_t cy0 = (y0 > 0) ? y0 : 0;
+            int32_t cx1 = (x0 + w < ow) ? (x0 + w) : ow;
+            int32_t cy1 = (y0 + h < oh) ? (y0 + h) : oh;
+            if (cx1 <= cx0 || cy1 <= cy0) return false;
+            fn_acc_ctor_(acc, offscreen);
+            acc_live = true;
+            const int32_t lrc[4]{ cx0, cy0, cx1, cy1 };
+            if (fn_acc_lock_(acc, 0, lrc) == 0) {
+                acc_live = false;
+                fn_acc_dtor_(acc);
+                return false;
+            }
+            const auto* cur = reinterpret_cast<const PWTileCursorView*>(acc + 0x38);
+            bool ok = true;
+            int idx = 0;
+            for (int r = 0; r < 4 && ok; ++r) {
+                int32_t py = y0 + static_cast<int32_t>((static_cast<int64_t>(h) * (2 * r + 1)) / 8);
+                if (py < cy0) py = cy0;
+                if (py >= cy1) py = cy1 - 1;
+                for (int c = 0; c < 4 && ok; ++c) {
+                    int32_t px = x0 + static_cast<int32_t>((static_cast<int64_t>(w) * (2 * c + 1)) / 8);
+                    if (px < cx0) px = cx0;
+                    if (px >= cx1) px = cx1 - 1;
+                    if (fn_acc_move_(acc, px, py) == 0) {
+                        ok = false;
+                        break;
+                    }
+                    const uint8_t* rgb = fn_acc_rgb_(acc);
+                    if (!rgb || cur->rgb_bpp != 4) {
+                        ok = false;
+                        break;
+                    }
+                    uint32_t px_val = 0u;
+                    std::memcpy(&px_val, rgb, 4u);
+                    out_bgra[idx++] = px_val;
+                }
+            }
+            acc_live = false;
+            fn_acc_dtor_(acc);
+            return ok && idx == 16;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (acc_live) {
+                destroy_acc_seh(acc);
+                probe_seh_dtor_cleanups_.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+            return false;
+        }
+    }
+
+    uint64_t probe_seh_dtor_cleanups() const noexcept {
+        return probe_seh_dtor_cleanups_.load(std::memory_order_relaxed);
+    }
+
+    void debug_bind_probe_accessors_for_test(
+        int32_t(__fastcall* fw)(void*), int32_t(__fastcall* fh)(void*), int32_t(__fastcall* fbpc)(void*),
+        void(__fastcall* fctor)(void*, void*), void(__fastcall* fdtor)(void*),
+        int32_t(__fastcall* flock)(void*, int32_t, const int32_t*),
+        int32_t(__fastcall* fmove)(void*, int32_t, int32_t),
+        uint8_t*(__fastcall* frgb)(void*)
+    ) noexcept {
+        fn_get_w_    = fw;
+        fn_get_h_    = fh;
+        fn_get_bpc_  = fbpc;
+        fn_acc_ctor_ = fctor;
+        fn_acc_dtor_ = fdtor;
+        fn_acc_lock_ = flock;
+        fn_acc_move_ = fmove;
+        fn_acc_rgb_  = frgb;
+    }
+
+    static constexpr size_t kTileAccBufBytes = 0x180u;
+    static_assert(kTileAccBufBytes >= 0x180u, "CSP TileAcc requires >= 0x180 bytes on stack");
+
 private:
+    void destroy_acc_seh(void* acc) const noexcept {
+        __try {
+            if (fn_acc_dtor_) fn_acc_dtor_(acc);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
+    mutable std::atomic<uint64_t> complex_clip_bypasses_{0};
+    mutable std::atomic<uint64_t> probe_seh_dtor_cleanups_{0};
     using OffIntFn  = int32_t(__fastcall*)(void* offscreen);
     using AccCtorFn = void(__fastcall*)(void* acc, void* offscreen);
     using AccDtorFn = void(__fastcall*)(void* acc);
     using AccLockFn = int32_t(__fastcall*)(void* acc, int32_t write_mode, const int32_t* rect);
     using AccMoveFn = int32_t(__fastcall*)(void* acc, int32_t x, int32_t y);
     using AccRgbFn  = uint8_t*(__fastcall*)(void* acc);
+
+public:
+    void bind_test_fns(
+        OffIntFn  get_w,
+        OffIntFn  get_h,
+        OffIntFn  get_bpc,
+        AccCtorFn acc_ctor,
+        AccDtorFn acc_dtor,
+        AccLockFn acc_lock,
+        AccMoveFn acc_move,
+        AccRgbFn  acc_rgb
+    ) noexcept {
+        fn_get_w_    = get_w;
+        fn_get_h_    = get_h;
+        fn_get_bpc_  = get_bpc;
+        fn_acc_ctor_ = acc_ctor;
+        fn_acc_dtor_ = acc_dtor;
+        fn_acc_lock_ = acc_lock;
+        fn_acc_move_ = acc_move;
+        fn_acc_rgb_  = acc_rgb;
+    }
+
+private:
 
     OffIntFn  fn_get_w_      = nullptr;
     OffIntFn  fn_get_h_      = nullptr;

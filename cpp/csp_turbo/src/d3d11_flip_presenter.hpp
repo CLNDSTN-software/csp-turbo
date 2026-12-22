@@ -440,6 +440,21 @@ inline GuideViewDirtyFixup compute_guide_view_dirty_fixup_full(
     return out;
 }
 
+// Post-pan overlay ClearRect expansion guard: expand partial dirty rect to full (0, 0, ow, oh)
+// only during guide-view draw, full-scope settle blit, or an already full-viewport clear.
+inline bool should_expand_dirty_overlay_clear(
+    bool          in_guide_view_draw,
+    bool          expect_settle_blit,
+    const int32_t rect[4],
+    int32_t       ow,
+    int32_t       oh
+) noexcept {
+    if (in_guide_view_draw || expect_settle_blit) return true;
+    return rect && ow > 0 && oh > 0 &&
+           (rect[2] - rect[0]) >= (ow - 64) &&
+           (rect[3] - rect[1]) >= (oh - 64);
+}
+
 // Pure testable 4-strip perimeter splitter for `up \setminus inner`.
 // Returns count of non-empty strips in [0..4].
 inline int compute_d3d11_perimeter_strips(
@@ -1615,11 +1630,90 @@ public:
     uint64_t gpu_vp_uploads_count()  const noexcept { return gpu_vp_uploads_.load(std::memory_order_relaxed); }
     uint64_t gpu_vp_lines_count()    const noexcept { return gpu_vp_lines_total_.load(std::memory_order_relaxed); }
     uint64_t stale_vp_guards_count() const noexcept { return stale_vp_guards_.load(std::memory_order_relaxed); }
-    uint64_t swapchain_creates_count() const noexcept { return swapchain_creates_.load(std::memory_order_relaxed); }
-    uint64_t swapchain_reuses_count()  const noexcept { return swapchain_reuses_.load(std::memory_order_relaxed); }
-    uint64_t ov_drop_slot_count()      const noexcept { return ov_drop_slot_.load(std::memory_order_relaxed); }
-    uint64_t ov_drop_clip_count()      const noexcept { return ov_drop_clip_.load(std::memory_order_relaxed); }
+    uint64_t swapchain_creates_count()     const noexcept { return swapchain_creates_.load(std::memory_order_relaxed); }
+    uint64_t swapchain_reuses_count()      const noexcept { return swapchain_reuses_.load(std::memory_order_relaxed); }
+    uint64_t swapchain_stale_drops_count() const noexcept { return swapchain_stale_drops_.load(std::memory_order_relaxed); }
+    uint64_t first_mount_gpu_waits_count() const noexcept { return first_mount_gpu_waits_.load(std::memory_order_relaxed); }
+    uint64_t ov_drop_slot_count()          const noexcept { return ov_drop_slot_.load(std::memory_order_relaxed); }
+    uint64_t ov_drop_clip_count()          const noexcept { return ov_drop_clip_.load(std::memory_order_relaxed); }
+    static bool should_defer_mounted_lease_reshape(
+        bool is_playback_lease, bool lease_mounted, bool geom_or_size_changed
+    ) noexcept {
+        return is_playback_lease && lease_mounted && geom_or_size_changed;
+    }
+    uint64_t diag_reshape_while_mounted() const noexcept {
+        return diag_reshape_while_mounted_.load(std::memory_order_relaxed);
+    }
+    bool queue_mirror_sample_16(const D3D11FlipRect& /*sc*/) noexcept {
+        if (!dev_ || !ctx_ || !tex_mirror_ || swap_w_ <= 0 || swap_h_ <= 0) return false;
+        if (!bb_stage_) {
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width              = 16u;
+            sd.Height             = 1u;
+            sd.MipLevels          = 1u;
+            sd.ArraySize          = 1u;
+            sd.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.SampleDesc.Count   = 1u;
+            sd.Usage              = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags     = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev_->CreateTexture2D(&sd, nullptr, &bb_stage_)) || !bb_stage_) {
+                bb_stage_ = nullptr;
+                return false;
+            }
+        }
+        int idx = 0;
+        for (int r = 0; r < 4; ++r) {
+            const UINT py = static_cast<UINT>((static_cast<int64_t>(swap_h_) * (2 * r + 1)) / 8);
+            const UINT cy = (py < static_cast<UINT>(swap_h_)) ? py : static_cast<UINT>(swap_h_ - 1);
+            for (int c = 0; c < 4; ++c) {
+                const UINT px = static_cast<UINT>((static_cast<int64_t>(swap_w_) * (2 * c + 1)) / 8);
+                const UINT cx = (px < static_cast<UINT>(swap_w_)) ? px : static_cast<UINT>(swap_w_ - 1);
+                D3D11_BOX box{ cx, cy, 0u, cx + 1u, cy + 1u, 1u };
+                ctx_->CopySubresourceRegion(bb_stage_, 0u, static_cast<UINT>(idx++), 0u, 0u, tex_mirror_, 0u, &box);
+            }
+        }
+        bb_last_valid_   = false;
+        bb_stage_queued_ = true;
+        return true;
+    }
+
+    bool read_mirror_sample_16(uint32_t out_bgra[16], bool wait_gpu = false) noexcept {
+        if (!out_bgra) return false;
+        if (ctx_ && bb_stage_ && bb_stage_queued_) {
+            D3D11_MAPPED_SUBRESOURCE mr{};
+            const UINT flags = wait_gpu ? 0u : D3D11_MAP_FLAG_DO_NOT_WAIT;
+            const HRESULT hr = ctx_->Map(bb_stage_, 0u, D3D11_MAP_READ, flags, &mr);
+            if (FAILED(hr) || !mr.pData) return false;
+            std::memcpy(bb_last_bgra_, mr.pData, 16u * sizeof(uint32_t));
+            ctx_->Unmap(bb_stage_, 0u);
+            bb_stage_queued_ = false;
+            bb_last_valid_   = true;
+            std::memcpy(out_bgra, bb_last_bgra_, 16u * sizeof(uint32_t));
+            return true;
+        }
+        if (!bb_stage_queued_ && bb_last_valid_) {
+            std::memcpy(out_bgra, bb_last_bgra_, 16u * sizeof(uint32_t));
+            return true;
+        }
+        return false;
+    }
+
+    void debug_seed_mirror_sample_for_test(const uint32_t bgra[16]) noexcept {
+        if (!bgra) return;
+        std::memcpy(bb_last_bgra_, bgra, 16u * sizeof(uint32_t));
+        bb_stage_queued_ = false;
+        bb_last_valid_   = true;
+    }
+
+    bool take_s0_sample_16(uint32_t out_bgra[16]) noexcept {
+        if (!out_bgra || !s0_sample_valid_) return false;
+        std::memcpy(out_bgra, s0_sample_bgra_, 16u * sizeof(uint32_t));
+        s0_sample_valid_ = false;
+        return true;
+    }
+
     bool     has_warm_playback_swapchain() const noexcept { return warm_pl_sc_ != nullptr; }
+    void     mark_warm_playback_swapchain_stale() noexcept { if (warm_pl_sc_) warm_pl_stale_ = true; }
 
     enum class AttachOwner : uint8_t {
         None          = 0,
@@ -1713,9 +1807,17 @@ public:
         if (warm_pl_mirror_rtv_)  { warm_pl_mirror_rtv_->Release();  warm_pl_mirror_rtv_  = nullptr; }
         if (warm_pl_mirror_)      { warm_pl_mirror_->Release();      warm_pl_mirror_      = nullptr; }
         if (warm_pl_sc_)          { warm_pl_sc_->Release();          warm_pl_sc_          = nullptr; }
-        warm_pl_hwnd_ = nullptr;
-        warm_pl_w_    = 0;
-        warm_pl_h_    = 0;
+        warm_pl_hwnd_        = nullptr;
+        warm_pl_w_           = 0;
+        warm_pl_h_           = 0;
+        warm_pl_has_state_   = false;
+        warm_pl_stale_       = false;
+        warm_pl_content_gen_ = 0ULL;
+        warm_pl_tile_seq_    = 0ULL;
+        warm_pl_proof_key_   = 0ULL;
+        warm_pl_blank_white_ = false;
+        warm_pl_all_surround_ = false;
+        warm_pl_ov_hash_     = 0ULL;
         if (ctx_) {
             ctx_->ClearState();
             ctx_->Flush();
@@ -1731,18 +1833,38 @@ public:
         HWND old_h = active_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
         attach_owner_.store(AttachOwner::None, std::memory_order_release);
         scope_rc_ = D3D11FlipRect{};
+        pending_lease_reshape_ = false;
+        s0_sample_valid_ = false;
+        bb_stage_queued_ = false;
+        bb_last_valid_   = false;
         last_pl_key_valid_ = false;
+        const bool     had_state    = last_pl_state_valid_;
+        const uint64_t parked_cg    = last_pl_content_gen_;
+        const uint64_t parked_ts    = last_pl_tile_seq_;
+        const uint64_t parked_pk    = last_pl_proof_key_;
+        const bool     parked_bw    = last_pl_blank_white_;
+        const bool     parked_as    = last_pl_all_surround_;
+        const uint64_t parked_ov    = last_pl_ov_hash_;
+        last_pl_state_valid_ = false;
         canvas_lease_.release();
 
         if (warm_pl_sc_ || warm_pl_mirror_) release_warm_playback_swapchain();
         if (swap_chain_ && old_h && IsWindow(old_h)) {
-            warm_pl_sc_          = swap_chain_;      swap_chain_      = nullptr;
-            warm_pl_mirror_      = tex_mirror_;      tex_mirror_      = nullptr;
-            warm_pl_mirror_rtv_  = tex_mirror_rtv_;  tex_mirror_rtv_  = nullptr;
-            warm_pl_mirror_surf_ = tex_mirror_surf_; tex_mirror_surf_ = nullptr;
-            warm_pl_hwnd_        = old_h;
-            warm_pl_w_           = swap_w_;
-            warm_pl_h_           = swap_h_;
+            warm_pl_sc_           = swap_chain_;      swap_chain_      = nullptr;
+            warm_pl_mirror_       = tex_mirror_;      tex_mirror_      = nullptr;
+            warm_pl_mirror_rtv_   = tex_mirror_rtv_;  tex_mirror_rtv_  = nullptr;
+            warm_pl_mirror_surf_  = tex_mirror_surf_; tex_mirror_surf_ = nullptr;
+            warm_pl_hwnd_         = old_h;
+            warm_pl_w_            = swap_w_;
+            warm_pl_h_            = swap_h_;
+            warm_pl_has_state_    = had_state;
+            warm_pl_stale_        = false;
+            warm_pl_content_gen_  = parked_cg;
+            warm_pl_tile_seq_     = parked_ts;
+            warm_pl_proof_key_    = parked_pk;
+            warm_pl_blank_white_  = parked_bw;
+            warm_pl_all_surround_ = parked_as;
+            warm_pl_ov_hash_      = parked_ov;
         } else {
             if (swap_chain_) { swap_chain_->Release(); swap_chain_ = nullptr; }
         }
@@ -1781,7 +1903,12 @@ public:
         const D3D11FlipRect old_scope = scope_rc_;
         attach_owner_.store(AttachOwner::None, std::memory_order_release);
         scope_rc_ = D3D11FlipRect{};
+        pending_lease_reshape_ = false;
+        s0_sample_valid_ = false;
+        bb_stage_queued_ = false;
+        bb_last_valid_   = false;
         last_pl_key_valid_ = false;
+        last_pl_state_valid_ = false;
         // Engine 83 PR 1 (P0-3): unmount ONLY CompositionLayer::Canvas. The shared IDCompositionDevice, every
         // other layer and the shared ID3D11Device stay untouched (the lease is a no-op when already stale).
         canvas_lease_.release();
@@ -1822,31 +1949,17 @@ public:
     // Canvas-scoped DComp presentation for Engine 82 (GPU Playback Renderer) when full-window
     // Engine 72 (`exp_viewport_d3d11_flip`) is OFF! Mounts a DComp visual strictly over `scope_rc`
     // so Timeline, palettes, rulers, and docked panels continue painting natively through GDI.
-    // Identity of one PlaybackLease frame: the canvas pixels (render_seq + SRV + its window), the full ViewMap /
-    // surround / proofing inputs, the scope, and every recorded overlay primitive (field-wise, never padding bytes).
-    // Equal keys => render_gpu_viewport_to_mirror would produce the same mirror pixels.
-    static uint64_t playback_lease_frame_key(
-        HWND hwnd, const D3D11FlipRect& scope_rc, const GpuViewportFrameParams& p, const void* swap_chain,
-        const std::vector<GpuRecordedOverlayLine>& lines, const std::vector<GpuRecordedOverlayRect>& rects,
-        const std::vector<GpuRecordedOverlayText>& texts) noexcept {
+    static uint64_t hash_playback_overlays(
+        const GpuViewportFrameParams& p,
+        const std::vector<GpuRecordedOverlayLine>& lines,
+        const std::vector<GpuRecordedOverlayRect>& rects,
+        const std::vector<GpuRecordedOverlayText>& texts
+    ) noexcept {
         uint64_t h = 14695981039346656037ULL;
-        auto mix = [&h](uint64_t v) noexcept { for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xFFu; h *= 1099511628211ULL; } };
-        auto mixd = [&mix](double d) noexcept { uint64_t b = 0; std::memcpy(&b, &d, sizeof(b)); mix(b); };
+        auto mix  = [&h](uint64_t v) noexcept { for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xFFu; h *= 1099511628211ULL; } };
         auto mixf = [&mix](float f) noexcept { uint32_t b = 0; std::memcpy(&b, &f, sizeof(b)); mix(b); };
         auto mixp = [&mix](const void* q) noexcept { mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q))); };
         auto mixi = [&mix](int64_t v) noexcept { mix(static_cast<uint64_t>(v)); };
-        mixp(hwnd); mixp(swap_chain);
-        mixi(scope_rc.x0); mixi(scope_rc.y0); mixi(scope_rc.x1); mixi(scope_rc.y1);
-        mix(p.render_seq); mix(p.content_gen); mix(p.tile_seq); mixp(p.external_canvas_srv);
-        mixi(p.ext_w); mixi(p.ext_h); mixi(p.ext_org_x); mixi(p.ext_org_y);
-        mixi(p.all_surround ? 1 : 0); mixi(p.blank_white ? 1 : 0);
-        mixi(p.clip_x0); mixi(p.clip_y0); mixi(p.clip_x1); mixi(p.clip_y1);
-        mixi(p.origin_x); mixi(p.origin_y);
-        for (double m : p.matrix6) mixd(m);
-        mixd(p.mip_scale); mixd(p.zoom_scale); mixd(p.dpi_scale); mixd(p.view_bias_x); mixd(p.view_bias_y);
-        mixi(p.half_px_center); mixi(p.checker_sz); mixi(p.lvl0_w); mixi(p.lvl0_h);
-        for (int i = 0; i < 3; ++i) { mixi(p.surround_rgb[i]); mixi(p.checker_a_rgb[i]); mixi(p.checker_b_rgb[i]); }
-        mixp(p.proof_lut_srv); mixi(p.proof_lut_n); mix(p.proof_key);
         const uint32_t n_slots = (p.overlay_slot_count < GpuViewportFrameParams::kMaxOverlayOffs)
             ? p.overlay_slot_count : GpuViewportFrameParams::kMaxOverlayOffs;
         mixi(n_slots);
@@ -1868,6 +1981,54 @@ public:
             mixf(t.x); mixf(t.y); mixi(t.cx0); mixi(t.cy0); mixi(t.cx1); mixi(t.cy1);
             mix(t.rgba); mix(t.sprite_idx); mix(t.sprite_gen); mixp(t.target_off);
         }
+        return h;
+    }
+
+    static bool can_reuse_warm_playback_swapchain(
+        bool     warm_stale,
+        bool     has_parked_state,
+        uint64_t parked_content_gen, uint64_t cur_content_gen,
+        uint64_t parked_tile_seq,    uint64_t cur_tile_seq,
+        uint64_t parked_proof_key,   uint64_t cur_proof_key,
+        bool     parked_blank_white, bool     cur_blank_white,
+        bool     parked_all_surround,bool     cur_all_surround,
+        uint64_t parked_ov_hash,     uint64_t cur_ov_hash
+    ) noexcept {
+        if (warm_stale) return false;
+        if (!has_parked_state) return true;
+        return parked_content_gen == cur_content_gen &&
+               parked_tile_seq == cur_tile_seq &&
+               parked_proof_key == cur_proof_key &&
+               parked_blank_white == cur_blank_white &&
+               parked_all_surround == cur_all_surround &&
+               parked_ov_hash == cur_ov_hash;
+    }
+
+    // Identity of one PlaybackLease frame: the canvas pixels (render_seq + SRV + its window), the full ViewMap /
+    // surround / proofing inputs, the scope, and every recorded overlay primitive (field-wise, never padding bytes).
+    // Equal keys => render_gpu_viewport_to_mirror would produce the same mirror pixels.
+    static uint64_t playback_lease_frame_key(
+        HWND hwnd, const D3D11FlipRect& scope_rc, const GpuViewportFrameParams& p, const void* swap_chain,
+        const std::vector<GpuRecordedOverlayLine>& lines, const std::vector<GpuRecordedOverlayRect>& rects,
+        const std::vector<GpuRecordedOverlayText>& texts) noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&h](uint64_t v) noexcept { for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xFFu; h *= 1099511628211ULL; } };
+        auto mixd = [&mix](double d) noexcept { uint64_t b = 0; std::memcpy(&b, &d, sizeof(b)); mix(b); };
+        auto mixp = [&mix](const void* q) noexcept { mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q))); };
+        auto mixi = [&mix](int64_t v) noexcept { mix(static_cast<uint64_t>(v)); };
+        mixp(hwnd); mixp(swap_chain);
+        mixi(scope_rc.x0); mixi(scope_rc.y0); mixi(scope_rc.x1); mixi(scope_rc.y1);
+        mix(p.render_seq); mix(p.content_gen); mix(p.tile_seq); mixp(p.external_canvas_srv);
+        mixi(p.ext_w); mixi(p.ext_h); mixi(p.ext_org_x); mixi(p.ext_org_y);
+        mixi(p.all_surround ? 1 : 0); mixi(p.blank_white ? 1 : 0);
+        mixi(p.clip_x0); mixi(p.clip_y0); mixi(p.clip_x1); mixi(p.clip_y1);
+        mixi(p.origin_x); mixi(p.origin_y);
+        for (double m : p.matrix6) mixd(m);
+        mixd(p.mip_scale); mixd(p.zoom_scale); mixd(p.dpi_scale); mixd(p.view_bias_x); mixd(p.view_bias_y);
+        mixi(p.half_px_center); mixi(p.checker_sz); mixi(p.lvl0_w); mixi(p.lvl0_h);
+        for (int i = 0; i < 3; ++i) { mixi(p.surround_rgb[i]); mixi(p.checker_a_rgb[i]); mixi(p.checker_b_rgb[i]); }
+        mixp(p.proof_lut_srv); mixi(p.proof_lut_n); mix(p.proof_key);
+        mix(hash_playback_overlays(p, lines, rects, texts));
         return h;
     }
     // Pure gate: the frame already on the swapchain is identical (same render_seq, same key) and redundant presents
@@ -1905,6 +2066,20 @@ public:
         LARGE_INTEGER t0{};
         if (timings) QueryPerformanceCounter(&t0);
 
+        const uint64_t cur_ov_hash = hash_playback_overlays(p, recorded_lines_, recorded_rects_, recorded_texts_);
+        if (warm_pl_sc_ != nullptr &&
+            !can_reuse_warm_playback_swapchain(
+                warm_pl_stale_, warm_pl_has_state_,
+                warm_pl_content_gen_, p.content_gen,
+                warm_pl_tile_seq_,    p.tile_seq,
+                warm_pl_proof_key_,   p.proof_key,
+                warm_pl_blank_white_, p.blank_white,
+                warm_pl_all_surround_, p.all_surround,
+                warm_pl_ov_hash_,     cur_ov_hash)) {
+            release_warm_playback_swapchain();
+            swapchain_stale_drops_.fetch_add(1, std::memory_order_relaxed);
+        }
+
         if (!attach_scoped(hwnd, scope_rc, AttachOwner::PlaybackLease)) {
             detach(AttachOwner::PlaybackLease, true);
             return false;
@@ -1922,7 +2097,8 @@ public:
         // burns a ~16.7 ms limiter slot on the UI thread. The DComp visual keeps showing the identical pixels.
         const uint64_t pl_key = playback_lease_frame_key(hwnd, scope_rc, p, swap_chain_, recorded_lines_, recorded_rects_,
                                                          recorded_texts_);
-        if (can_skip_identical_lease_present(skip_identical, p.render_seq, last_pl_key_valid_, last_pl_key_, pl_key,
+        if (!pending_lease_reshape_ &&
+            can_skip_identical_lease_present(skip_identical, p.render_seq, last_pl_key_valid_, last_pl_key_, pl_key,
                                              canvas_lease_.mounted())) {
             begin_gpu_vp_overlay_capture();
             identical_present_skips_.fetch_add(1, std::memory_order_relaxed);
@@ -1956,19 +2132,39 @@ public:
         back_buf->Release();
 
         const bool first_mount = !canvas_lease_.mounted();
+        const bool need_sync_reshape = pending_lease_reshape_;
+        if (first_mount) {
+            queue_mirror_sample_16(scope_rc);
+        }
+        if (first_mount || need_sync_reshape) {
+            wait_first_mount_gpu_ready();
+        }
+        if (first_mount) {
+            s0_sample_valid_ = read_mirror_sample_16(s0_sample_bgra_, false);
+        }
         DXGI_PRESENT_PARAMETERS pp{};
         HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
-        if (SUCCEEDED(hr_pres) && first_mount && ctx_) {
-            // Ensure GPU draw + CopyResource + Present1 command buffer reaches WDDM before
-            // CompositionHost::mount_slot() AddVisual+Commit exposes the visual to DWM.
+        if (SUCCEEDED(hr_pres) && (first_mount || need_sync_reshape) && ctx_) {
+            // Ensure Present1 reaches WDDM before CompositionHost::mount_slot() AddVisual+Commit exposes it to DWM.
             ctx_->Flush();
         }
         if (!on_canvas_presented(hr_pres)) {
             detach(AttachOwner::PlaybackLease, true);
             return false;
         }
-        last_pl_key_       = pl_key;   // on_canvas_presented cleared it; this frame is now what the swapchain shows
-        last_pl_key_valid_ = true;
+        if (pending_lease_reshape_) {
+            canvas_lease_.reshape(pending_lease_place_, &pending_lease_place_, 1u);
+            pending_lease_reshape_ = false;
+        }
+        last_pl_key_          = pl_key;   // on_canvas_presented cleared it; this frame is now what the swapchain shows
+        last_pl_key_valid_    = true;
+        last_pl_content_gen_  = p.content_gen;
+        last_pl_tile_seq_     = p.tile_seq;
+        last_pl_proof_key_    = p.proof_key;
+        last_pl_blank_white_  = p.blank_white;
+        last_pl_all_surround_ = p.all_surround;
+        last_pl_ov_hash_      = cur_ov_hash;
+        last_pl_state_valid_  = true;
         DXGI_FRAME_STATISTICS fs{};
         HRESULT hr_fs = swap_chain_->GetFrameStatistics(&fs);
         uint64_t sync_qpc = (SUCCEEDED(hr_fs) && fs.SyncQPCTime.QuadPart > 0)
@@ -2038,6 +2234,8 @@ public:
     // Must be called on the UI thread (or during detach after hooks are drained).
     void shutdown(bool repaint_hwnd = false) noexcept {
         detach(AttachOwner::None, repaint_hwnd);
+        if (bb_stage_) { bb_stage_->Release(); bb_stage_ = nullptr; bb_stage_queued_ = false; }
+        bb_last_valid_ = false;
         // Engine 83 PR 1 (P0-3): drop the host's idle DComp device bound to dev_ (keeps it when another layer lives).
         composition_host().release_device_if_idle();
         release_gpu_vp_resources();
@@ -2192,6 +2390,19 @@ public:
     }
     void debug_fail_next_resize_for_test(HRESULT hr) noexcept  { debug_resize_hr_ = hr; }
     void debug_fail_next_present_for_test(HRESULT hr) noexcept { debug_present_hr_ = hr; }
+    void debug_stamp_last_pl_state_for_test(
+        uint64_t content_gen, uint64_t tile_seq, uint64_t proof_key = 0ULL,
+        bool blank_white = false, bool all_surround = false, uint64_t ov_hash = 0ULL
+    ) noexcept {
+        last_pl_content_gen_  = content_gen;
+        last_pl_tile_seq_     = tile_seq;
+        last_pl_proof_key_    = proof_key;
+        last_pl_blank_white_  = blank_white;
+        last_pl_all_surround_ = all_surround;
+        last_pl_ov_hash_      = ov_hash;
+        last_pl_state_valid_  = true;
+    }
+    bool debug_warm_stale_for_test() const noexcept { return warm_pl_stale_; }
 
     // Reclaims idle GPU canvas slots, flushes/trims WDDM PrivateUsage, and when full-window
     // flip is disabled (`!keep_device`) tears down the idle D3D11 device + driver worker threads.
@@ -3614,9 +3825,10 @@ private:
         if (overlay_tex_ps_)   { overlay_tex_ps_->Release();   overlay_tex_ps_   = nullptr; }
         if (overlay_tex_il_)   { overlay_tex_il_->Release();   overlay_tex_il_   = nullptr; }
         if (overlay_tex_vb_)   { overlay_tex_vb_->Release();   overlay_tex_vb_   = nullptr; }
-        if (rs_scissor_)       { rs_scissor_->Release();       rs_scissor_       = nullptr; }
-        if (bs_alpha_)         { bs_alpha_->Release();         bs_alpha_         = nullptr; }
-        if (bs_opaque_)        { bs_opaque_->Release();        bs_opaque_        = nullptr; }
+        if (rs_scissor_)        { rs_scissor_->Release();        rs_scissor_        = nullptr; }
+        if (bs_alpha_)          { bs_alpha_->Release();          bs_alpha_          = nullptr; }
+        if (bs_opaque_)         { bs_opaque_->Release();         bs_opaque_         = nullptr; }
+        if (first_mount_query_) { first_mount_query_->Release(); first_mount_query_ = nullptr; }
         recorded_lines_.clear();
         recorded_rects_.clear();
         recorded_texts_.clear();
@@ -4429,6 +4641,43 @@ private:
         return drawn_lines;
     }
 
+    // Synchronizes Frame 0 GPU draw + CopyResource before Present1 on first mount so DWM never
+    // latches an unrendered back buffer when AddVisual+Commit runs immediately after Present1.
+    void wait_first_mount_gpu_ready() noexcept {
+        if (!dev_ || !ctx_) return;
+        if (!first_mount_query_) {
+            D3D11_QUERY_DESC qd{ D3D11_QUERY_EVENT, 0u };
+            if (FAILED(dev_->CreateQuery(&qd, &first_mount_query_))) {
+                first_mount_query_ = nullptr;
+            }
+        }
+        if (!first_mount_query_) {
+            ctx_->Flush();
+            return;
+        }
+        ctx_->End(first_mount_query_);
+        ctx_->Flush();
+        first_mount_gpu_waits_.fetch_add(1, std::memory_order_relaxed);
+
+        static const int64_t s_freq = []() noexcept {
+            LARGE_INTEGER f{}; QueryPerformanceFrequency(&f);
+            return (f.QuadPart > 0) ? f.QuadPart : 10000000LL;
+        }();
+        LARGE_INTEGER t0{};
+        QueryPerformanceCounter(&t0);
+        for (;;) {
+            const HRESULT hr = ctx_->GetData(first_mount_query_, nullptr, 0u, 0u);
+            if (hr != S_FALSE) break;
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            const int64_t elapsed_us = (now.QuadPart > t0.QuadPart)
+                ? ((now.QuadPart - t0.QuadPart) * 1000000LL) / s_freq : 0LL;
+            if (elapsed_us >= 12000LL) break;
+            if (elapsed_us >= 500LL) ::SwitchToThread();
+            else                     _mm_pause();
+        }
+    }
+
     void release_size_resources() noexcept {
         if (tex_mirror_rtv_)  { tex_mirror_rtv_->Release();  tex_mirror_rtv_  = nullptr; }
         if (tex_mirror_surf_) { tex_mirror_surf_->Release(); tex_mirror_surf_ = nullptr; }
@@ -4546,7 +4795,14 @@ private:
             if (req_w == swap_w_ && req_h == swap_h_ && tex_mirror_ && (!need_gdi_staging || upload_tex_[0])) {
                 if (pos_changed) {
                     scope_rc_ = req_scope;
-                    canvas_lease_.reshape(place, &place, 1u);
+                    last_pl_key_valid_ = false;
+                    if (should_defer_mounted_lease_reshape(owner == AttachOwner::PlaybackLease, canvas_lease_.mounted(), true)) {
+                        pending_lease_reshape_ = true;
+                        pending_lease_place_ = place;
+                        diag_reshape_while_mounted_.fetch_add(1ULL, std::memory_order_relaxed);
+                    } else {
+                        canvas_lease_.reshape(place, &place, 1u);
+                    }
                 }
                 return true;
             }
@@ -4575,7 +4831,14 @@ private:
                 return false;
             }
             scope_rc_ = (owner == AttachOwner::PlaybackLease) ? req_scope : D3D11FlipRect{};
-            canvas_lease_.reshape(place, &place, 1u);
+            last_pl_key_valid_ = false;
+            if (should_defer_mounted_lease_reshape(owner == AttachOwner::PlaybackLease, canvas_lease_.mounted(), true)) {
+                pending_lease_reshape_ = true;
+                pending_lease_place_ = place;
+                diag_reshape_while_mounted_.fetch_add(1ULL, std::memory_order_relaxed);
+            } else {
+                canvas_lease_.reshape(place, &place, 1u);
+            }
             return true;
         }
 
@@ -4601,7 +4864,7 @@ private:
             return false;
         }
 
-        if (owner == AttachOwner::PlaybackLease && warm_pl_sc_ != nullptr && warm_pl_hwnd_ == hwnd) {
+        if (owner == AttachOwner::PlaybackLease && warm_pl_sc_ != nullptr && warm_pl_hwnd_ == hwnd && !warm_pl_stale_) {
             swap_chain_          = warm_pl_sc_;          warm_pl_sc_          = nullptr;
             tex_mirror_          = warm_pl_mirror_;      warm_pl_mirror_      = nullptr;
             tex_mirror_rtv_      = warm_pl_mirror_rtv_;  warm_pl_mirror_rtv_  = nullptr;
@@ -4609,6 +4872,8 @@ private:
             swap_w_              = warm_pl_w_;           warm_pl_w_           = 0;
             swap_h_              = warm_pl_h_;           warm_pl_h_           = 0;
             warm_pl_hwnd_        = nullptr;
+            warm_pl_has_state_   = false;
+            warm_pl_stale_       = false;
             if (req_w == swap_w_ && req_h == swap_h_ && tex_mirror_ && tex_mirror_rtv_) {
                 swapchain_reuses_.fetch_add(1, std::memory_order_relaxed);
             } else {
@@ -4640,6 +4905,9 @@ private:
                 }
             }
         } else {
+            if (owner == AttachOwner::PlaybackLease && warm_pl_sc_ != nullptr && warm_pl_stale_) {
+                swapchain_stale_drops_.fetch_add(1, std::memory_order_relaxed);
+            }
             release_warm_playback_swapchain();
         }
 
@@ -4794,6 +5062,22 @@ private:
     VisualLease          canvas_lease_;
     uint64_t             last_pl_key_       = 0ULL;    // playback_lease_frame_key of the frame last presented
     bool                 last_pl_key_valid_ = false;   // false after detach / any other Canvas Present1
+    bool                 last_pl_state_valid_  = false;
+    uint64_t             last_pl_content_gen_  = 0ULL;
+    uint64_t             last_pl_tile_seq_     = 0ULL;
+    uint64_t             last_pl_proof_key_    = 0ULL;
+    bool                 last_pl_blank_white_  = false;
+    bool                 last_pl_all_surround_ = false;
+    uint64_t             last_pl_ov_hash_      = 0ULL;
+    bool                 warm_pl_has_state_    = false;
+    bool                 warm_pl_stale_        = false;
+    uint64_t             warm_pl_content_gen_  = 0ULL;
+    uint64_t             warm_pl_tile_seq_     = 0ULL;
+    uint64_t             warm_pl_proof_key_    = 0ULL;
+    bool                 warm_pl_blank_white_  = false;
+    bool                 warm_pl_all_surround_ = false;
+    uint64_t             warm_pl_ov_hash_      = 0ULL;
+    ID3D11Query*         first_mount_query_    = nullptr;
     std::atomic<uint64_t> identical_present_skips_{0};
     HRESULT              debug_resize_hr_  = S_OK;   // test seam: forced ResizeBuffers failure
     HRESULT              debug_present_hr_ = S_OK;   // test seam: forced Present1 failure
@@ -4844,6 +5128,15 @@ private:
     bool                 prev_full_canvas_overlay_ = false;
     D3D11FlipRect        last_gpu_vp_up_{};
     D3D11FlipRect        scope_rc_{};
+    bool                 pending_lease_reshape_ = false;
+    RECT                 pending_lease_place_{};
+    ID3D11Texture2D*     bb_stage_              = nullptr;
+    bool                 bb_stage_queued_       = false;
+    bool                 bb_last_valid_         = false;
+    uint32_t             bb_last_bgra_[16]{};
+    bool                 s0_sample_valid_       = false;
+    uint32_t             s0_sample_bgra_[16]{};
+    std::atomic<uint64_t> diag_reshape_while_mounted_{0};
     uint64_t             dedicated_vram_bytes_ = 0ULL;
     uint64_t             last_dump_check_ms_ = 0ULL;
 
@@ -4864,6 +5157,8 @@ private:
     std::atomic<uint64_t> stale_vp_guards_{0};
     std::atomic<uint64_t> swapchain_creates_{0};
     std::atomic<uint64_t> swapchain_reuses_{0};
+    std::atomic<uint64_t> swapchain_stale_drops_{0};
+    std::atomic<uint64_t> first_mount_gpu_waits_{0};
     std::atomic<uint64_t> ov_drop_slot_{0};
     std::atomic<uint64_t> ov_drop_clip_{0};
     std::atomic<uint32_t> last_fail_step_{0};
