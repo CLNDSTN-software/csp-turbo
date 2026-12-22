@@ -347,12 +347,15 @@ inline CspLayerKind classify_pw_layer_kind(const uint8_t* layer) noexcept {
     if (!layer) return CspLayerKind::Unknown;
     // Dynamic PWLayer folder_flags offset from CspSymbolTable (0x1C4 on CSP 5.2.1.0)
     const uint32_t folder_flags = *reinterpret_cast<const uint32_t*>(layer + g_csp_structs.pwlayer_folder_flags);
+    const auto* ext_head = *reinterpret_cast<const uint8_t* const*>(layer + 0x68);
     if ((folder_flags & 1u) != 0u) {
+        if (!ext_head) return CspLayerKind::Folder;
         if (pw_layer_has_ext_prop(layer, 0x07D0u)) return CspLayerKind::AnimationFolder;
         if (pw_layer_has_ext_prop(layer, 0x044Cu)) return CspLayerKind::FrameBorder;
         if (pw_layer_has_ext_prop(layer, 0x0A8Cu)) return CspLayerKind::Camera2D;
         return CspLayerKind::Folder;
     }
+    if (!ext_head) return CspLayerKind::Raster;
     if (pw_layer_has_ext_prop(layer, 0x0191u) || pw_layer_has_ext_prop(layer, 0x0190u)) return CspLayerKind::Layer3D;
     if (pw_layer_has_ext_prop(layer, 0x00C8u)) return CspLayerKind::Text;
     if (pw_layer_has_ext_prop(layer, 0x02BCu)) return CspLayerKind::Correction;
