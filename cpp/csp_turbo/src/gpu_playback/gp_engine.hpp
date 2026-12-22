@@ -3012,9 +3012,17 @@ public:
 
         if (generate_mips && frame_srv_ && (tot_disp > 0u || !mips_valid_win_.contains(win))) {
             const int64_t tm0 = now_qpc();
-            generate_frame_mips(win);
-            mips_valid_win_ = win;
+            if (generate_frame_mips(win)) {
+                mips_valid_win_ = win;
+            } else {
+                mips_valid_win_ = ViewWindow{};
+                gpu_timer_end();
+                res.device_lost = device_lost_ || note_d3d_hr(S_OK);
+                return res;
+            }
             disp_acc_qpc += (now_qpc() - tm0);
+        } else if (tot_disp > 0u) {
+            mips_valid_win_ = ViewWindow{};
         }
 
         gpu_timer_end();
@@ -3271,9 +3279,17 @@ public:
         memo_need_last_ = memo_need_acc_;
         if (generate_mips && frame_srv_ && (tot_disp > 0u || !mips_valid_win_.contains(win))) {
             const int64_t tm0 = now_qpc();
-            generate_frame_mips(win);
-            mips_valid_win_ = win;
+            if (generate_frame_mips(win)) {
+                mips_valid_win_ = win;
+            } else {
+                mips_valid_win_ = ViewWindow{};
+                gpu_timer_end();
+                res.device_lost = device_lost_ || note_d3d_hr(S_OK);
+                return res;
+            }
             disp_acc_qpc += (now_qpc() - tm0);
+        } else if (tot_disp > 0u) {
+            mips_valid_win_ = ViewWindow{};
         }
 
         gpu_timer_end();
@@ -3617,11 +3633,11 @@ private:
     // Edge-clamped mipmap generation over [valid_x0..valid_x1) x [valid_y0..valid_y1) inside frame_tex_
     // so (0,0,0,0) padding beyond canvas_w_lod / canvas_h_lod or partial FrameWindow never bleeds into
     // mips 1..N during zoom-out or rotation. Falls back to GenerateMips if the CS is unavailable.
-    void generate_frame_mips(const ViewWindow& win) noexcept {
-        if (!ctx_ || !frame_srv_) return;
+    bool generate_frame_mips(const ViewWindow& win) noexcept {
+        if (!ctx_ || !frame_srv_) return false;
         if (!cs_edge_mip_ || !edge_mip_cb_ || frame_mip_count_ <= 1u || frame_w_ <= 0 || frame_h_ <= 0) {
             ctx_->GenerateMips(frame_srv_);
-            return;
+            return true;
         }
         const int32_t ox = fw_.org_px_x();
         const int32_t oy = fw_.org_px_y();
@@ -3644,8 +3660,12 @@ private:
 
         ctx_->CSSetShader(cs_edge_mip_, nullptr, 0u);
         ctx_->CSSetConstantBuffers(0u, 1u, &cb);
+        bool all_mips_ok = true;
         for (uint32_t m = 1u; m < frame_mip_count_; ++m) {
-            if (!frame_mip_srvs_[m - 1u] || !frame_mip_uavs_[m]) break;
+            if (!frame_mip_srvs_[m - 1u] || !frame_mip_uavs_[m]) {
+                all_mips_ok = false;
+                break;
+            }
             const uint32_t dw = static_cast<uint32_t>(std::max<int32_t>(1, frame_w_ >> m));
             const uint32_t dh = static_cast<uint32_t>(std::max<int32_t>(1, frame_h_ >> m));
             D3D11_MAPPED_SUBRESOURCE map{};
@@ -3653,6 +3673,7 @@ private:
             if (FAILED(hr_cb) || !map.pData) {
                 if (SUCCEEDED(hr_cb)) ctx_->Unmap(cb, 0u);
                 note_d3d_hr(hr_cb);
+                all_mips_ok = false;
                 break;
             }
             EdgeMipCB data{ vx0, vy0, vx1, vy1, dw, dh, 0u, 0u };
@@ -3672,6 +3693,7 @@ private:
             vy0 = nvy0;
         }
         ctx_->CSSetShader(nullptr, nullptr, 0u);
+        return all_mips_ok;
     }
 
     // Allocation for `win`'s grid: min(reserved capacity, canvas at this LOD) snapped to 1024 px. It only

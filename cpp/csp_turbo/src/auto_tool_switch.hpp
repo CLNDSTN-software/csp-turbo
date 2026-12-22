@@ -1059,6 +1059,11 @@ public:
             KillTimer(mh, kTimerRetry);
             DestroyWindow(mh);
         }
+        if (s_msg_cls_reg_ && s_msg_cls_[0]) {
+            if (UnregisterClassW(s_msg_cls_, GetModuleHandleW(nullptr))) {
+                s_msg_cls_reg_ = false;
+            }
+        }
         std::lock_guard<std::mutex> lk(mtx_);
         layer_map_.clear();
         kind_map_.clear();
@@ -1085,6 +1090,8 @@ public:
     }
 
 private:
+    inline static bool    s_msg_cls_reg_ = false;
+    inline static wchar_t s_msg_cls_[64]{};
     struct RawSubToolInfo {
         uint8_t uuid16[16]{};
         wchar_t name_buf[256]{};
@@ -1670,21 +1677,20 @@ private:
 
     void ensure_msg_window_on_ui_thread() noexcept {
         if (msg_hwnd_.load(std::memory_order_acquire) != nullptr) return;
-        static bool cls_reg = false;
-        static wchar_t kCls[64]{};
-        if (!cls_reg) {
-            std::swprintf(kCls, 64, L"CSPTurboAutoToolMsgWnd_%p",
+        if (!s_msg_cls_reg_) {
+            std::swprintf(s_msg_cls_, 64, L"CSPTurboAutoToolMsgWnd_%p",
                           reinterpret_cast<const void*>(&AutoToolSwitcher::msg_wnd_proc));
             WNDCLASSEXW wc{};
             wc.cbSize        = sizeof(wc);
             wc.lpfnWndProc   = &AutoToolSwitcher::msg_wnd_proc;
             wc.hInstance     = GetModuleHandleW(nullptr);
-            wc.lpszClassName = kCls;
-            RegisterClassExW(&wc);
-            cls_reg = true;
+            wc.lpszClassName = s_msg_cls_;
+            const ATOM a = RegisterClassExW(&wc);
+            s_msg_cls_reg_ = (a != 0) || (GetLastError() == ERROR_CLASS_ALREADY_EXISTS);
+            if (!s_msg_cls_reg_) return;
         }
         HWND h = CreateWindowExW(
-            0, kCls, L"", 0, 0, 0, 0, 0,
+            0, s_msg_cls_, L"", 0, 0, 0, 0, 0,
             HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), this
         );
         if (h) msg_hwnd_.store(h, std::memory_order_release);

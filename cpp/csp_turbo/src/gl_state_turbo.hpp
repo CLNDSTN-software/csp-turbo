@@ -2061,6 +2061,7 @@ public:
         };
         PendingTile pending[512];
         int32_t n_pending = 0;
+        bool skipped_misaligned = false;
 
         for (int32_t ty = ty0; ty <= ty1; ++ty) {
             const int32_t ry0 = std::max(clip_rc[1], ty * 256);
@@ -2075,6 +2076,13 @@ public:
                 const int32_t dx0 = rx0 + off_x;
                 const int32_t dx1 = rx1 + off_x;
                 if (dx0 < 0 || dx1 > dst_w || dx0 >= dx1) continue;
+                // C3 guard: single-seek contiguous tile read/write is only valid when the translated
+                // destination rect stays inside a single 256x256 tile cell.
+                if ((dx0 >> 8) != ((dx1 - 1) >> 8) || (dy0 >> 8) != ((dy1 - 1) >> 8)) {
+                    skipped_misaligned = true;
+                    diag_misaligned_skips_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
 
                 if (is_tile_valid_seh(dst_off, dx0, dy0)) continue;
 
@@ -2094,7 +2102,7 @@ public:
         }
 
         if (n_pending == 0) {
-            if (off_x == 0 && off_y == 0) {
+            if (!skipped_misaligned && off_x == 0 && off_y == 0) {
                 ctx.all_tiles_valid = true;
             }
             return;
@@ -2674,6 +2682,10 @@ private:
     Int1Fn              fn_rgb_bpp_      = nullptr;
     Int1Fn              fn_alpha_bpp_    = nullptr;
     pose3d::PropFns     prop_fns_{};
+    std::atomic<uint64_t> diag_misaligned_skips_{ 0 };
+
+public:
+    uint64_t misaligned_tile_skips() const noexcept { return diag_misaligned_skips_.load(std::memory_order_relaxed); }
 };
 
 } // namespace csp_turbo

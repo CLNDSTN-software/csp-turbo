@@ -4394,13 +4394,16 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     }
 }
 
+using CspTurboHotPreflightFn = int(__cdecl*)(const HotReloadHostContext*);
+
 struct PendingHotReload {
-    HMODULE             mod = nullptr;
-    CspTurboHotAttachFn fn_attach = nullptr;
-    uint32_t            gen = 0;
-    uint64_t            size_bytes = 0;
-    char                sha256_hex[65]{};
-    wchar_t             shadow_path[MAX_PATH]{};
+    HMODULE                mod = nullptr;
+    CspTurboHotAttachFn    fn_attach = nullptr;
+    CspTurboHotPreflightFn fn_preflight = nullptr;
+    uint32_t               gen = 0;
+    uint64_t               size_bytes = 0;
+    char                   sha256_hex[65]{};
+    wchar_t                shadow_path[MAX_PATH]{};
 };
 
 static void request_hot_reload_from_ui() {
@@ -4483,12 +4486,14 @@ static bool stage_and_post_hot_reload(bool manual_trigger) {
         g_hot_reload_in_flight.store(false, std::memory_order_release);
         return false;
     }
+    auto fn_preflight = reinterpret_cast<CspTurboHotPreflightFn>(GetProcAddress(hMod, "CspTurboHotPreflight"));
 
     ++g_next_hot_gen;
     auto* pending = new PendingHotReload{};
-    pending->mod        = hMod;
-    pending->fn_attach  = fn_attach;
-    pending->gen        = gen;
+    pending->mod          = hMod;
+    pending->fn_attach    = fn_attach;
+    pending->fn_preflight = fn_preflight;
+    pending->gen          = gen;
     pending->size_bytes = fsize;
     std::memcpy(pending->sha256_hex, sha, 65);
     wcsncpy_s(pending->shadow_path, shadow_path, _TRUNCATE);
@@ -8899,7 +8904,8 @@ static DWORD WINAPI async_ini_save_proc(LPVOID) {
         ~ScopedAsyncActive() noexcept { g_async_ini_active.fetch_sub(1, std::memory_order_acq_rel); }
     } active_guard;
     install_thread_stack_guarantee(32768u);
-    seh_try_call([]() {
+    bool owns_running = true;
+    seh_try_call([&owns_running]() {
         while (!g_stop_flusher.load(std::memory_order_acquire) &&
                !gp::g_vram_process_detaching.load(std::memory_order_acquire)) {
             Sleep(120); // coalesce rapid checkbox/edit changes
@@ -8909,8 +8915,10 @@ static DWORD WINAPI async_ini_save_proc(LPVOID) {
             }
             if (!g_async_ini_dirty.exchange(false, std::memory_order_acq_rel)) {
                 g_async_ini_running.store(false, std::memory_order_release);
+                owns_running = false;
                 if (!g_async_ini_dirty.load(std::memory_order_acquire)) break;
                 if (g_async_ini_running.exchange(true, std::memory_order_acq_rel)) break;
+                owns_running = true;
                 continue;
             }
             TurboConfig snap{};
@@ -8927,7 +8935,9 @@ static DWORD WINAPI async_ini_save_proc(LPVOID) {
             }
         }
     });
-    g_async_ini_running.store(false, std::memory_order_release);
+    if (owns_running) {
+        g_async_ini_running.store(false, std::memory_order_release);
+    }
     return 0;
 }
 
@@ -10838,6 +10848,7 @@ static void gen_cb_on_deactivate() {
     g_brush_size_lock.shutdown(false);
     g_vertical_panel_dock.shutdown();
     g_dock_header_dbltap.shutdown();
+    unregister_csp_modal_dialog_class();
     g_layer_select_popup.shutdown(false);
     playback_release_all();
     fg_timer_set(false);
@@ -10863,6 +10874,15 @@ static ActiveGenCallbacks make_this_gen_callbacks() noexcept {
     return cb;
 }
 
+static int invoke_hot_preflight_seh(CspTurboHotPreflightFn fn, const HotReloadHostContext* ctx) noexcept {
+    if (!fn) return 1; // Backward-compatible: older child DLL without preflight export
+    __try {
+        return fn(ctx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -998;
+    }
+}
+
 static int invoke_hot_attach_seh(CspTurboHotAttachFn fn, HotReloadHostContext* ctx) noexcept {
     __try {
         return fn(ctx);
@@ -10870,6 +10890,9 @@ static int invoke_hot_attach_seh(CspTurboHotAttachFn fn, HotReloadHostContext* c
         return -999;
     }
 }
+
+static CspTurboHotAttachFn  g_prev_hot_attach_fn = nullptr;
+static HotReloadHostContext g_prev_hot_ctx{};
 
 static constexpr UINT_PTR kTimerHotReloadDefer = 0x7E01u;
 static PendingHotReload*  g_deferred_hot_reload = nullptr;
@@ -10906,11 +10929,6 @@ static void do_hot_reload_on_ui_thread(PendingHotReload* pending) {
     g_deferred_hot_reload_tries = 0u;
     ScopedBusyOp busy_hr(BusyOpBit::HotReload);
 
-    // Pause active generation's pacer & free its local tile cache before swapping hooks
-    if (g_active_gen_cb.on_deactivate) {
-        g_active_gen_cb.on_deactivate();
-    }
-
     HotReloadHostContext ctx{};
     ctx.abi_version           = kHotReloadAbiVersion;
     ctx.generation            = pending->gen;
@@ -10932,9 +10950,24 @@ static void do_hot_reload_on_ui_thread(PendingHotReload* pending) {
     ctx.shared_auto_tool      = g_p_auto_tool;
     ctx.fn_log_init           = &log_init;
 
+    // C2: Run side-effect-free preflight (ABI signature + caps) BEFORE deactivating the live generation!
+    const int pre_rc = invoke_hot_preflight_seh(pending->fn_preflight, &ctx);
+    if (pre_rc <= 0) {
+        play_turbo_sound(TurboSoundId::HotReloadFail);
+        abort_pending_hot_reload(pending, "HOT_PREFLIGHT_FAILED");
+        return;
+    }
+
+    // Pause active generation's pacer & free its local tile cache before swapping hooks
+    if (g_active_gen_cb.on_deactivate) {
+        g_active_gen_cb.on_deactivate();
+    }
+
     const int rc = invoke_hot_attach_seh(pending->fn_attach, &ctx);
     if (rc > 0) {
         g_active_gen_cb = ctx.out_callbacks;
+        g_prev_hot_attach_fn = pending->fn_attach;
+        g_prev_hot_ctx = ctx;
         std::memcpy(g_loaded_core_sha256, pending->sha256_hex, 65);
         g_stats.hot_reload_gen.store(pending->gen, std::memory_order_relaxed);
         g_stats.hot_reload_count.fetch_add(1, std::memory_order_relaxed);
@@ -10953,7 +10986,18 @@ static void do_hot_reload_on_ui_thread(PendingHotReload* pending) {
             write_stats_snapshot(paths::stats_path(), g_stats, g_active_gen_cb.version_str ? g_active_gen_cb.version_str : kTurboVersionStr);
         }
     } else {
-        // Restore previous generation callbacks if Gen N attach failed (old hooks stayed untouched!)
+        // C2: Re-attach previous pinned generation if attach failed after on_deactivate()!
+        bool rolled_back = false;
+        if (g_prev_hot_attach_fn) {
+            HotReloadHostContext rctx = g_prev_hot_ctx;
+            if (invoke_hot_attach_seh(g_prev_hot_attach_fn, &rctx) > 0) {
+                g_active_gen_cb = rctx.out_callbacks;
+                rolled_back = true;
+            }
+        }
+        if (!rolled_back) {
+            g_active_gen_cb = ActiveGenCallbacks{};
+        }
         hot_reload_sec::log_hot_reload_event("HOT_ATTACH_FAILED", pending->gen, pending->size_bytes,
                                              pending->sha256_hex, pending->shadow_path,
                                              static_cast<DWORD>(rc < 0 ? -rc : rc));
@@ -20776,7 +20820,7 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
     return active;
 }
 
-static int hot_attach_impl(HotReloadHostContext* ctx) {
+static int hot_preflight_impl(const HotReloadHostContext* ctx) noexcept {
     if (!ctx || ctx->abi_version != kHotReloadAbiVersion || !ctx->hook_pool || !ctx->exe_base ||
         !ctx->shared_cfg || !ctx->shared_stats || !ctx->shared_live_enabled ||
         !ctx->shared_pool || !ctx->shared_pfor_pool || !ctx->shared_slab_pool ||
@@ -20787,33 +20831,46 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     if (ctx->cfg_cap_bytes < kTurboConfigExtOffset + sizeof(TurboConfigExt) || ctx->stats_cap_bytes < sizeof(TurboStats)) {
         return -2;
     }
-
-    // Systemic Hot-Reload ABI Safety Gate: verify EVERY shared Gen-0 class size matches byte-for-byte
-    // BEFORE dereferencing ANY ctx->shared_* pointer (refuses mismatch cleanly instead of crashing CSP!).
-    {
-        wchar_t cur_sig[256]{};
-        std::swprintf(
-            cur_sig, 256,
-            L"ctx=%zu|cfg=%zu|st=%zu|pl=%zu|pf=%zu|sl=%zu|iv=%zu|fp=%zu|ph=%zu|fh=%zu|at=%zu",
-            sizeof(HotReloadHostContext), sizeof(TurboConfig), sizeof(TurboStats),
-            sizeof(TurboWorkerPool), sizeof(ParallelForPool), sizeof(VirtualTileSlabPool),
-            sizeof(InvalidateRectCoalescer), sizeof(TurboFeaturesPanel), sizeof(CspNativePaletteHost),
-            sizeof(RunningFileHistoryEngine), sizeof(AutoToolSwitcher)
-        );
-        wchar_t gen0_sig[256]{};
-        if (GetEnvironmentVariableW(L"_CSPTURBO_GEN0_ABI_SIZES", gen0_sig, 256) > 0) {
-            if (std::wcscmp(gen0_sig, cur_sig) != 0) {
-                if (ctx->fn_log_init) {
-                    char msg[512]{};
-                    std::snprintf(msg, sizeof(msg),
-                                  "[CSP-Turbo Hot-Reload] REFUSED (ABI layout changed vs Gen 0; restart CSP to apply): gen0=%ls new=%ls",
-                                  gen0_sig, cur_sig);
-                    ctx->fn_log_init(msg);
-                }
-                return -10;
+    wchar_t cur_sig[256]{};
+    std::swprintf(
+        cur_sig, 256,
+        L"ctx=%zu|cfg=%zu|st=%zu|pl=%zu|pf=%zu|sl=%zu|iv=%zu|fp=%zu|ph=%zu|fh=%zu|at=%zu",
+        sizeof(HotReloadHostContext), sizeof(TurboConfig), sizeof(TurboStats),
+        sizeof(TurboWorkerPool), sizeof(ParallelForPool), sizeof(VirtualTileSlabPool),
+        sizeof(InvalidateRectCoalescer), sizeof(TurboFeaturesPanel), sizeof(CspNativePaletteHost),
+        sizeof(RunningFileHistoryEngine), sizeof(AutoToolSwitcher)
+    );
+    wchar_t gen0_sig[256]{};
+    if (GetEnvironmentVariableW(L"_CSPTURBO_GEN0_ABI_SIZES", gen0_sig, 256) > 0) {
+        if (std::wcscmp(gen0_sig, cur_sig) != 0) {
+            if (ctx->fn_log_init) {
+                char msg[512]{};
+                std::snprintf(msg, sizeof(msg),
+                              "[CSP-Turbo Hot-Reload] REFUSED (ABI layout changed vs Gen 0; restart CSP to apply): gen0=%ls new=%ls",
+                              gen0_sig, cur_sig);
+                ctx->fn_log_init(msg);
             }
-        } else {
-            // Live session booted before this guard existed; stamp current layout for subsequent gens.
+            return -10;
+        }
+    }
+    return 1;
+}
+
+static int hot_attach_impl(HotReloadHostContext* ctx) {
+    const int pre_rc = hot_preflight_impl(ctx);
+    if (pre_rc <= 0) return pre_rc;
+    {
+        wchar_t gen0_sig[256]{};
+        if (GetEnvironmentVariableW(L"_CSPTURBO_GEN0_ABI_SIZES", gen0_sig, 256) == 0) {
+            wchar_t cur_sig[256]{};
+            std::swprintf(
+                cur_sig, 256,
+                L"ctx=%zu|cfg=%zu|st=%zu|pl=%zu|pf=%zu|sl=%zu|iv=%zu|fp=%zu|ph=%zu|fh=%zu|at=%zu",
+                sizeof(HotReloadHostContext), sizeof(TurboConfig), sizeof(TurboStats),
+                sizeof(TurboWorkerPool), sizeof(ParallelForPool), sizeof(VirtualTileSlabPool),
+                sizeof(InvalidateRectCoalescer), sizeof(TurboFeaturesPanel), sizeof(CspNativePaletteHost),
+                sizeof(RunningFileHistoryEngine), sizeof(AutoToolSwitcher)
+            );
             SetEnvironmentVariableW(L"_CSPTURBO_GEN0_ABI_SIZES", cur_sig);
         }
     }
@@ -20827,6 +20884,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     );
 
     g_is_hot_child      = true;
+    g_wave_b_deactivated.store(false, std::memory_order_release); // C2: re-arm if re-attaching a previously deactivated gen
     g_my_generation     = ctx->generation;
     g_hot_pool          = ctx->hook_pool;
     g_host_log_init_fn  = ctx->fn_log_init;
@@ -21007,8 +21065,8 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_fn_show_window_tail = g_sym_table.helper_fn<ShowWindowTailFn>("ShowWindowInner::Tail");
     g_fn_lock_seek        = g_sym_table.helper_fn<LockSeekFn>("TileAcc::Seek");
 
-    // v3.5.14 / v3.7.1: Live hot-upgrade of the docked CSP Turbo window's WndProc AND helper symbols!
-    g_features_panel.hot_upgrade_wndproc(&g_cfg, &commit_prefs_from_ui, &request_hot_reload_from_ui);
+    // v3.5.14 / v3.7.1 / C9: Preserve Gen 0's live reload-trigger callback (nullptr) so manual panel Reload works after Gen 1!
+    g_features_panel.hot_upgrade_wndproc(&g_cfg, &commit_prefs_from_ui, nullptr);
     g_auto_tool.hot_upgrade_wndproc(base, &g_orig_select_subtool, &log_init);
     g_expanded_actions.rebind_palette_symbols(base);
     g_file_history.update_config(g_cfg);
@@ -21024,6 +21082,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     VersionAndTraceManager::finish_hook_session_summary(active);
     g_active_engines_count  = active;
     ctx->out_callbacks      = make_this_gen_callbacks();
+    g_active_gen_cb         = ctx->out_callbacks; // C6: populate child gen callbacks so Stock Mode clears gen-local caches!
     ctx->out_active_engines = active;
     g_applied_ui_live_state   = g_live_enabled.load(std::memory_order_acquire);
     g_applied_ui_toggle_count = g_stats.toggle_count.load(std::memory_order_acquire);
@@ -21196,6 +21255,10 @@ static void on_dll_process_detach(bool process_terminating) {
 #undef g_features_panel
 
 } // namespace csp_turbo
+
+extern "C" __declspec(dllexport) int __cdecl CspTurboHotPreflight(const csp_turbo::HotReloadHostContext* ctx) {
+    return csp_turbo::hot_preflight_impl(ctx);
+}
 
 extern "C" __declspec(dllexport) int __cdecl CspTurboHotAttach(csp_turbo::HotReloadHostContext* ctx) {
     return csp_turbo::hot_attach_impl(ctx);
