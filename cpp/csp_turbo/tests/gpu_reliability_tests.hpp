@@ -440,6 +440,17 @@ inline int run_gpu_reliability_tests() {
             chk(s.build(sc) && sc.layers.size() == 1u, "R8 an empty clip base has nothing to clip to");
         }
         {
+            // Cels of an animation folder: only one belongs to this frame.
+            FakeStack s;
+            s.add(true, false, Px::Full);
+            uint8_t* off_frame = s.add(true, false, Px::Full);
+            *reinterpret_cast<uint32_t*>(off_frame + 0x168) |= 0x010000u;
+            uint8_t* clipped = s.add(true, true, Px::Full);
+            chk(!s.build(sc) && sc.ineligible.any() && sc.ineligible.reject_branch == 12u, "R8 this frame's cel clipped to another frame's cel is left to CSP");
+            *reinterpret_cast<uint32_t*>(clipped + 0x168) |= 0x010000u;
+            chk(s.build(sc) && sc.layers.size() == 1u, "R8 ... two cels of other frames are simply not drawn");
+        }
+        {
             FakeStack s;
             s.add(true, true, Px::Full); s.add(true, false, Px::Full);
             chk(s.build(sc) && sc.layers.size() == 2u, "R8 a clipped layer at the bottom of its folder is drawn unclipped, as CSP does");

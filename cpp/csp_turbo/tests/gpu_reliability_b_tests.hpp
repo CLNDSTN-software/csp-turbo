@@ -205,6 +205,16 @@ static int run_gpu_reliability_b_tests() {
         f.tg.invalidate_sources();   // detour_tl_set_track_open_impl
         f.paint();
         chk(f.bodies() == 4u && f.rulers() == 2u, "B1 expand / collapse redraws Body and ruler");
+        f.tg.tick(GetTickCount64());
+        // CSP repaints only the track list before the next tick: the ruler's old cache must not count as current.
+        f.tg.invalidate_sources();
+        f.draw(View::Clip, f.a);
+        (void)f.tg.on_window_blit(f.blit());
+        f.tg.on_window_blit_done(f.blit());
+        chk(f.rulers() == 2u && !f.tg.debug_state().ruler_valid, "B1 an old ruler cache is not taken for the new one");
+        f.tg.tick(GetTickCount64());
+        f.paint();
+        chk(f.rulers() == 3u && f.tg.debug_state().ruler_valid && f.tg.debug_state().body_valid, "B1 ... and the next paint has both");
         // Off the UI thread: a request, applied at the next draw.
         TimelineGpu tg2;
         TimelineGpu::Deps d2{};

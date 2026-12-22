@@ -4557,6 +4557,7 @@ private:
         // CSP draws nothing of a layer clipped to a base that is hidden or has no pixels. A dropped base must take its
         // clipped siblings with it: left in the list they would attach to the next lower layer that survived.
         bool clip_base_dropped = false;
+        bool clip_base_off_frame = false; // ... because it is a cel of another frame
         for (size_t i = 0u; i < n; ++i) {
             const uint8_t* layer = reinterpret_cast<const uint8_t*>(siblings[i].ptr);
             const uintptr_t layer_ctrl = reinterpret_cast<uintptr_t>(siblings[i].ctrl);
@@ -4571,8 +4572,19 @@ private:
             }
 
             const bool clipped_to_below = (lp.clip_flg & 1u) != 0u;
-            if (!clipped_to_below) clip_base_dropped = false;
-            else if (clip_base_dropped) continue;
+            if (!clipped_to_below) {
+                clip_base_dropped = clip_base_off_frame = false;
+            } else if (clip_base_dropped) {
+                if (clip_base_off_frame && (lp.vis & 1u) != 0u && !in_inactive_cel && (lp.flags & 0x310000u) == 0u) {
+                    // This frame's cel is set to clip to a cel that belongs to another frame. Nobody has checked what CSP
+                    // shows then, so CSP draws it.
+                    ws.scene->ineligible.feature_mask |= gp::kIneligUnsupportedMode;
+                    ws.scene->ineligible.first_layer   = reinterpret_cast<uint64_t>(layer);
+                    ws.scene->ineligible.reject_branch = 12u;
+                    return false;
+                }
+                continue;
+            }
             auto drop_layer = [&]() noexcept { if (!clipped_to_below) clip_base_dropped = true; };
 
             if ((lp.vis & 1u) == 0u) { drop_layer(); continue; }
@@ -4598,6 +4610,7 @@ private:
             if (inactive_cel && !ws.census_all_cels) {
                 collect_ahead_candidate(layer, layer_ctrl, lp, anc_kf, ws); // PR 4 (pure: zero CSP calls)
                 drop_layer();
+                if (!clipped_to_below) clip_base_off_frame = true;
                 continue;
             }
 
@@ -5528,6 +5541,8 @@ public:
         }
         ::GdiFlush();
         dwm_flush_safe();
+        if (D3D11FlipPresenter::is_non_primary_monitor_hwnd(h)) (void)presenter.wait_target_monitor_vblank(h);
+        dwm_flush_safe();
     }
 
     // Complete-frame policy (gpu_playback_complete_frames).
@@ -5542,6 +5557,10 @@ public:
         stats.gp_present_fails.fetch_add(1, std::memory_order_relaxed);
         const bool pause = presenter.last_lease_failure_was_gpu() || (++present_fail_streak_ >= 2u);
         const uint64_t doc = session_.doc_id;
+        if (const HWND h = presenter.active_hwnd(); h && (!IsWindow(h) || IsIconic(h))) {
+            // No paint will come that could take the overlay down behind the scenes, and nobody sees it go.
+            presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+        }
         if (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease) {
             fallback_to_stock(doc, presenter, /*latch_for_doc=*/false);
         } else {
@@ -6628,7 +6647,9 @@ public:
             const auto req = current_frame_caps(snap.canvas_w, snap.canvas_h);
             return req.cap_w > cur.cap_w || req.cap_h > cur.cap_h;
         }();
-        if (!ensure_engine_ready(presenter, snap.canvas_w, snap.canvas_h) || !run_gpu_selftest(presenter) ||
+        // The self-test first: its small engine and the real one together may not fit on a small card.
+        if (!presenter.ensure_device() || !run_gpu_selftest(presenter) ||
+            !ensure_engine_ready(presenter, snap.canvas_w, snap.canvas_h) ||
             ((just_armed || need_cap_grow) && !rearm_vram_budget(presenter, snap.canvas_w, snap.canvas_h))) {
             fallback_to_stock(doc_id, presenter);
             return PaintVerdict::FallbackStock;
@@ -7011,11 +7032,14 @@ public:
                                                           fres.stats.resample_jobs == 0u && last_frame_mat_deferred_ == 0u))) {
                     break; // out of time, or the last pass changed nothing
                 }
-                if (own_scene && !scene_scratch_.lazy.empty() && (fres.has_stale || last_frame_mat_deferred_ != 0u)) {
-                    bool latch_doc = false;
-                    mat_budget_override_ms_ = std::max<uint32_t>(fin_left_ms(), 1u);
-                    usable = materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq, req_mode, pan_input_active, &latch_doc);
-                    mat_budget_override_ms_ = 0u;
+                if (own_scene && (!scene_scratch_.lazy.empty() || !scene_scratch_.proxy_fx.empty()) &&
+                    (fres.has_stale || fres.has_missing_content || last_frame_mat_deferred_ != 0u)) {
+                    if (!scene_scratch_.lazy.empty()) {
+                        bool latch_doc = false;
+                        mat_budget_override_ms_ = std::max<uint32_t>(fin_left_ms(), 1u);
+                        usable = materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq, req_mode, pan_input_active, &latch_doc);
+                        mat_budget_override_ms_ = 0u;
+                    }
                     if (usable && !scene_scratch_.proxy_fx.empty()) {
                         bool latch_fx = false;
                         usable = materialize_proxy_fx_for_paint(snap, win, req_mode, latch_fx);

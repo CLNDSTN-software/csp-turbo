@@ -326,8 +326,9 @@ public:
             return true;
         }
         // A view CSP did not redraw this paint still has a valid cache of its own: harvest it directly.
-        if (has_sample_ && !st_.body_valid && last_sample_.body.cache) harvest(View::Clip, last_sample_.clip);
-        if (has_sample_ && !st_.ruler_valid && last_sample_.ruler_cache) harvest(View::Ruler, last_sample_.ruler);
+        // Not after invalidate_sources(): that cache may be the out-of-date one. The next tick has both views redrawn.
+        if (has_sample_ && !sources_dropped_ && !st_.body_valid && last_sample_.body.cache) harvest(View::Clip, last_sample_.clip);
+        if (has_sample_ && !sources_dropped_ && !st_.ruler_valid && last_sample_.ruler_cache) harvest(View::Ruler, last_sample_.ruler);
         canvas_this_blit_ = b.canvas_presenting;
         const bool ok = st_.phase == tlg::Phase::Leased && render_and_present(now, /*from_overlay=*/false);
         canvas_this_blit_ = false;
@@ -1035,6 +1036,7 @@ private:
         lease_started_ = false;
         presented_ = false;
         pending_present_ = false;
+        sources_dropped_ = false;
         st_.phase = tlg::Phase::Stock;
         stats_.handoff_finishes.fetch_add(1, std::memory_order_relaxed);
         if (watchdog) stats_.watchdog_fires.fetch_add(1, std::memory_order_relaxed);
@@ -1074,6 +1076,7 @@ private:
         lease_started_ = false;
         presented_ = false;
         pending_present_ = false;
+        sources_dropped_ = false;
         st_.phase = tlg::Phase::Stock;
         st_.body_valid = st_.ruler_valid = false;
         pending_rb_.armed = false;

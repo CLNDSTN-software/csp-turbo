@@ -1781,6 +1781,7 @@ public:
             } else {
                 create_retry_at_ms_ = GetTickCount64() + kDeviceCreateRetryMs;
                 last_fail_step_.store(16u, std::memory_order_relaxed);
+                GpuHealth::get().note(GpuFault::DeviceCreate, create_now_ms);
                 return false;
             }
         }

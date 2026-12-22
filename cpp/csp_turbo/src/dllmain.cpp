@@ -3313,6 +3313,10 @@ static void gpu_mode_sync_ui() noexcept {
         g_gpu_bicubic.shutdown(false);
     }
     if (allowed != g_gpu_mode_applied) {
+        char buf[160]{};
+        std::snprintf(buf, sizeof(buf), "[CSP-Turbo] Canvas and Timeline drawn with the %s (setting=%d, reason=%s).", allowed ? "GPU" : "CPU",
+                      static_cast<int>(g_cfg_ext.gpu_rendering), gpu_fault_name(GpuHealth::get().reason()));
+        log_init(buf);
         bug_report::record_event(bug_report::EvtSrc::Marker, "GPU rendering %s (setting=%d, reason=%s)",
                                  allowed ? "on" : "off, CPU draws", static_cast<int>(g_cfg_ext.gpu_rendering),
                                  gpu_fault_name(GpuHealth::get().reason()));
@@ -4159,10 +4163,8 @@ static void request_gp_configure_on_ui_thread() noexcept {
 
 // GpuHealth latched (any thread, possibly inside a GPU engine): only ask. The switch itself happens on the UI
 // thread at the next message, when no engine is on the stack.
-static void on_gpu_health_latched(GpuFault f) noexcept {
-    char buf[160]{};
-    std::snprintf(buf, sizeof(buf), "[CSP-Turbo] GPU rendering switched to the CPU for this session (%s).", gpu_fault_name(f));
-    log_init(buf);
+// It can also run inside a crash handler on a used-up stack: no file work here, gpu_mode_sync_ui() writes the log line.
+static void on_gpu_health_latched(GpuFault) noexcept {
     g_pending_ui_gp_reconfig.store(true, std::memory_order_release);
     g_pending_ui_feature_sync.store(true, std::memory_order_release);
     wake_ui_thread_for_pending_sync();
@@ -4207,14 +4209,17 @@ static void apply_live_toggle(bool new_state, bool from_hotkey = false) {
     g_stats.render3d_cache_entries.store(0, std::memory_order_relaxed);
     if (!new_state) {
         if (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
-            // P0-3 teardown order: TimelineGpu.shutdown -> GpuPlayback.release_all -> CompositionHost.unmount_all
-            // -> presenter.shutdown
-            g_timeline_gpu.shutdown();
-            g_gpu_playback.release_all(g_d3d11_presenter, true);
-            g_composition_host.unmount_all(false);
-        }
-        if (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
-            g_d3d11_presenter.shutdown(true);
+            if (tl_e82_in_paint_depth == 0) {
+                // P0-3 teardown order: TimelineGpu.shutdown -> GpuPlayback.release_all -> CompositionHost.unmount_all
+                // -> presenter.shutdown
+                g_timeline_gpu.shutdown();
+                g_gpu_playback.release_all(g_d3d11_presenter, true);
+                g_composition_host.unmount_all(false);
+                g_d3d11_presenter.shutdown(true);
+            } else {
+                // A paint above us still uses them: the next message takes the overlay down and frees the tile pools.
+                g_pending_ui_gp_reconfig.store(true, std::memory_order_release);
+            }
             fps_hud_release_resources(); // Stock Mode: readout fonts + glyph runs (UI thread)
         } else if (HWND dh = g_d3d11_presenter.active_hwnd(); dh && IsWindow(dh)) {
             InvalidateRect(dh, nullptr, FALSE);
@@ -4406,6 +4411,7 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     const bool prev_gpu_timeline     = g_cfg_ext.exp_gpu_timeline;
     const bool prev_gpu_resample     = g_cfg_ext.exp_gpu_bicubic_resample;
     const int32_t prev_gpu_rendering = g_cfg_ext.gpu_rendering;
+    const auto prev_gpu_complete     = g_cfg_ext.gpu_playback_complete_frames;
     const bool prev_vdock            = g_cfg_ext.exp_vertical_panel_dock;
     const uint32_t prev_dbltap       = g_cfg_ext.exp_double_tap_header_collapse;
     const int32_t  prev_dbltap_mode  = g_cfg_ext.double_tap_header_collapse_mode;
@@ -4422,7 +4428,8 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     gpu_health_apply_config();
     if (prev_gpu_rendering == 0 && g_cfg_ext.gpu_rendering != 0) GpuHealth::get().retry();
     if (prev_gpu_playback != g_cfg_ext.exp_gpu_playback || prev_gpu_timeline != g_cfg_ext.exp_gpu_timeline ||
-        prev_gpu_resample != g_cfg_ext.exp_gpu_bicubic_resample || prev_gpu_rendering != g_cfg_ext.gpu_rendering) {
+        prev_gpu_resample != g_cfg_ext.exp_gpu_bicubic_resample || prev_gpu_rendering != g_cfg_ext.gpu_rendering ||
+        prev_gpu_complete != g_cfg_ext.gpu_playback_complete_frames) {
         request_gp_configure_on_ui_thread();
         g_pending_ui_feature_sync.store(true, std::memory_order_release); // the panel shows the switch
     }
@@ -7587,7 +7594,7 @@ static void __fastcall detour_screen_blit(
             g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
         }
     }
-    if (live && gpu_viewport_flip_wanted(g_cfg_ext) && g_cfg.accel_screen_blit_mt &&
+    if (live && gpu_viewport_flip_wanted(g_cfg_ext) && g_cfg.accel_screen_blit_mt && !g_gpu_playback.in_timeout_redraw() &&
         dc_wrapper && dst_pt && offscreen && src_pt && size_wh && blit_hwnd &&
         (is_large_canvas_blit || is_tracked_canvas_hwnd || g_d3d11_presenter.is_attached_to(blit_hwnd)) &&
         GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
@@ -13657,6 +13664,7 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
         active_pan_zoom_rot &&
         !tl_gpu_vp.active &&
         gpu_ready &&
+        !g_gpu_playback.in_timeout_redraw() && // a CPU picture was asked for, behind the overlay
         no_pb_or_brush;
 
     if (eligible) {
@@ -14108,6 +14116,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                             g_wm_timer_guard.note_urgent_send_dispatched();
                             SendMessageW(canvas_h_cur, WM_TIMER, 1, 0);
                         }
+                        g_timeline_gpu.note_message_boundary(); // the user's own message below is not that timer's cel switch
                     }
                 }
             }
