@@ -202,7 +202,7 @@ static int run_alt_menu_tests() {
     // C1-C4: config default ON, ABI tail placement, INI round-trip, repo INI default.
     {
         static_assert(offsetof(TurboConfigExt, exp_disable_alt_menu) == 888u, "exp_disable_alt_menu must be appended at the tail!");
-        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size unexpected!");
+        static_assert(sizeof(TurboConfigExt) == 920u, "TurboConfigExt size unexpected!");
         static_assert(sizeof(TurboStats) == 3584u, "TurboStats size must not change");
         static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "inside PaddedTurboConfig headroom");
         TurboConfig    def_cfg{};

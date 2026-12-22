@@ -68,6 +68,7 @@
 #include "fuzz_edge_tests.hpp"
 #include "e82_canon3d_tests.hpp" // E82 canonical 3D + pose hygiene + duplicate paints (C1-C15, G1-G7, Z1-Z10, D1-D4)
 #include "bug_report_log_tests.hpp" // v1.0.3 Bug Reports & Logs (recorder, slicing, report, privacy, files, COM, panel)
+#include "gpu_reliability_tests.hpp" // GPU / CPU drawing switch, GPU health, self-test, scene walk (R1-R9)
 #include "alt_menu_tests.hpp" // Experimental: Disable Alt Menu Activation (filter, Stock Mode, config, panel)
 #include "panel_space_pan_tests.hpp" // Hold Space to Scroll in CSP-Turbo panels and popups (S/G/H/L/C/F/K + ABI lock)
 #include "smart_fill_freehand_tests.hpp" // Experimental: Smart Fill free-draw gap dam line (F1-F22)
@@ -13816,7 +13817,7 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size unexpected!"); // + double_tap_header_collapse_mode (896)
+            static_assert(sizeof(TurboConfigExt) == 920u, "TurboConfigExt size unexpected!"); // + double_tap_header_collapse_mode (896)
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -22616,7 +22617,7 @@ static int run_gpu_bicubic_resample_tests() {
         std::printf("  [FAIL] reset_caches left active_pool_used=%u\n", gpu.active_pool_used.load());
         ++fails;
     } else {
-        std::printf("  [PASS] reset_caches() cleanly released VRAM slots & ring\n");
+        std::printf("  [PASS] reset_caches() cleanly released VRAM slots & ring (device self-test took %u us)\n", gpu.self_test_us.load());
     }
     gpu.shutdown(false);
     return fails;
@@ -22704,6 +22705,17 @@ static void e82_occ_set(gp::SurfaceDesc& sd, int32_t idx) {
     });
 }
 // FrameWindow capacity for headless engines (no LUT reserve) so the arenas keep their PR 1A sizes.
+// Software rendering by default, so a test run never competes with the graphics card someone is drawing on.
+// CSP_TURBO_TEST_HW=1 runs the same suites on the real card.
+static D3D_DRIVER_TYPE e82_test_driver_type() {
+    static const D3D_DRIVER_TYPE type = []() {
+        char   buf[8]{};
+        size_t n = 0;
+        getenv_s(&n, buf, sizeof(buf), "CSP_TURBO_TEST_HW");
+        return (n != 0 && buf[0] == '1') ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_WARP;
+    }();
+    return type;
+}
 static gp::EngineVramConfig e82_test_vram(int32_t cap = 2048) {
     gp::EngineVramConfig c{};
     c.caps   = gp::FrameWindowCaps{ cap, cap };
@@ -22933,7 +22945,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
         if (fn_create) {
             const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
             D3D_FEATURE_LEVEL got_fl = D3D_FEATURE_LEVEL_11_0;
-            if (SUCCEEDED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2u, D3D11_SDK_VERSION, &dev, &got_fl, &ctx)) && dev && ctx) {
+            if (SUCCEEDED(fn_create(nullptr, e82_test_driver_type(), nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2u, D3D11_SDK_VERSION, &dev, &got_fl, &ctx)) && dev && ctx) {
                 using_hw = true;
             } else {
                 fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2u, D3D11_SDK_VERSION, &dev, &got_fl, &ctx);
@@ -23317,6 +23329,62 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             if (exact) {
                 std::printf("  [PASS] E82 Nested Passthrough <100%% (PushCopy + Mode 30: GPU == CPU 0 diff, px=0x%08X vs full=0x%08X)\n",
                             sample_px, full_mul);
+            }
+
+            // G2 Regression: [A, P50(B)] vs [P50(A, B)] must produce distinct root_key hashes!
+            {
+                gp::SurfaceTable st_g2{};
+                gp::SurfaceDesc da = *surf_tbl.get(sid_base); da.stable_key = 1001ULL;
+                gp::SurfaceDesc db = *surf_tbl.get(sid_base); db.stable_key = 1002ULL;
+                const gp::SurfaceId sid_a = st_g2.upsert(da);
+                const gp::SurfaceId sid_b = st_g2.upsert(db);
+                struct G2Res final : gp::PageResolver {
+                    gp::TilePageFacts resolve_color(gp::SurfaceId s, gp::Lod, gp::TileXY) const noexcept override {
+                        gp::TilePageFacts f{};
+                        f.ref = gp::PageRef::make_src(0u, 0u, static_cast<uint16_t>(s.v & 0xFFFFu), 0u);
+                        f.pixel_hash = s.v * 0x9E3779B97F4A7C15ULL;
+                        return f;
+                    }
+                    gp::TilePageFacts resolve_mask(gp::SurfaceId, gp::Lod, gp::TileXY) const noexcept override { return {}; }
+                    gp::PageRef find_memo(gp::ContentKey) const noexcept override { return gp::PageRef::transparent(); }
+                    gp::PageRef reserve_memo(gp::ContentKey) noexcept override { return gp::PageRef::transparent(); }
+                    bool frame_tile_matches(gp::TileXY, gp::Lod, gp::ContentKey) const noexcept override { return false; }
+                } g2_res;
+
+                auto make_layer = [](uint64_t lid, gp::SurfaceId sid) {
+                    gp::LayerState l{};
+                    l.kind = gp::NodeKind::Raster; l.layer_id = lid; l.color = sid;
+                    l.opacity = 256u; l.blend = 0u; l.subtree_end = 0u;
+                    return l;
+                };
+                gp::LayerState p_base{};
+                p_base.kind = gp::NodeKind::Paper; p_base.opacity = 256u; p_base.paper_bgr = 0x00202020u; p_base.layer_id = 1ULL;
+                gp::LayerState pf50{};
+                pf50.kind = gp::NodeKind::FolderPassthrough; pf50.opacity = 128u; pf50.layer_id = 50ULL;
+
+                // Scene 1: [Paper, A, P50(B)]
+                gp::FrameScene s1{};
+                s1.canvas_w = 256; s1.canvas_h = 256; s1.doc_id = 501ULL;
+                gp::LayerState pf1 = pf50; pf1.subtree_end = 4u;
+                gp::LayerState la1 = make_layer(10ULL, sid_a); la1.subtree_end = 2u;
+                gp::LayerState lb1 = make_layer(20ULL, sid_b); lb1.subtree_end = 4u;
+                s1.layers = { p_base, la1, pf1, lb1 };
+
+                // Scene 2: [Paper, P50(A, B)]
+                gp::FrameScene s2{};
+                s2.canvas_w = 256; s2.canvas_h = 256; s2.doc_id = 501ULL;
+                gp::LayerState pf2 = pf50; pf2.subtree_end = 4u;
+                gp::LayerState la2 = make_layer(10ULL, sid_a); la2.subtree_end = 3u;
+                gp::LayerState lb2 = make_layer(20ULL, sid_b); lb2.subtree_end = 4u;
+                s2.layers = { p_base, pf2, la2, lb2 };
+
+                gp::MemoHistory mh1{}, mh2{};
+                gp::FramePlan pl1{}, pl2{};
+                gp::compile_frame(s1, st_g2, win, g2_res, mh1, o_off, pl1);
+                gp::compile_frame(s2, st_g2, win, g2_res, mh2, o_off, pl2);
+                const bool distinct_keys = (pl1.programs.size() == 1u && pl2.programs.size() == 1u &&
+                                            !(pl1.programs[0].root_key == pl2.programs[0].root_key));
+                chk(distinct_keys, "E82 G2 Passthrough opening boundary distinguishes [A, P50(B)] vs [P50(A, B)]");
             }
             eng_pf.release_all();
         }
@@ -24622,7 +24690,7 @@ static int run_e82_pr1c_tests() {
         if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
             const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
             D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
+            if (FAILED(fn_create(nullptr, e82_test_driver_type(), nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
                 fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
             }
         }
@@ -25954,7 +26022,7 @@ static int run_e82_pr1b_tests() {
         if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
             const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
             D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &ctx)) || !dev) {
+            if (FAILED(fn_create(nullptr, e82_test_driver_type(), nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &ctx)) || !dev) {
                 fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &ctx);
             }
         }
@@ -26554,7 +26622,7 @@ static int run_e82_pr1d_tests() {
         if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
             const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
             D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
+            if (FAILED(fn_create(nullptr, e82_test_driver_type(), nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
                 fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
             }
         }
@@ -27014,7 +27082,7 @@ static int run_e82_pr1e_tests() {
         if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
             const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
             D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
+            if (FAILED(fn_create(nullptr, e82_test_driver_type(), nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
                 fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
             }
         }
@@ -28030,7 +28098,7 @@ static int run_e82_pr2a_tests() {
         if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
             const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
             D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
+            if (FAILED(fn_create(nullptr, e82_test_driver_type(), nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
                 fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
             }
         }
@@ -31607,8 +31675,7 @@ static Rendered build_frame(const tlg::LiveSample& ls, bool with_loop, int32_t i
 }
 
 // CPU reference of CSP's paint order (Gate G-TL / audit P0-1): ruler (opaque) -> playhead band + line -> Body
-// (mode-2 dA == 255 blend) -> Temp Loop (opaque, HDC overlay). Pixels outside the claims are holes (0,0,0,0)
-// unless a Temp Loop primitive covers them.
+// (mode-2 dA == 255 blend) -> Temp Loop (opaque, HDC overlay). Pixels outside the claims are holes (0,0,0,0).
 static void cpu_reference(const Rendered& r, std::vector<uint8_t>& out) {
     const tlg::FrameDesc& f = r.f;
     out.assign(static_cast<size_t>(f.w) * f.h * 4u, 0u);
@@ -31643,7 +31710,7 @@ static void cpu_reference(const Rendered& r, std::vector<uint8_t>& out) {
             o[0] = static_cast<uint8_t>(c[0]); o[1] = static_cast<uint8_t>(c[1]); o[2] = static_cast<uint8_t>(c[2]); o[3] = 255u;
         }
         const RECT lim = tlg::rc_intersect(f.loop.clip, RECT{ 0, 0, f.w, f.h });
-        for (uint8_t i = 0; i < f.loop.n; ++i) {
+        for (uint8_t i = 0; claimed && i < f.loop.n; ++i) {
             if (in_rect(tlg::rc_intersect(f.loop.p[i].rc, lim), x, y)) {
                 const COLORREF col = f.loop.p[i].col;
                 o[0] = GetBValue(col); o[1] = GetGValue(col); o[2] = GetRValue(col); o[3] = 255u;
@@ -31945,14 +32012,14 @@ static int run_e83_pr2_timeline_gpu_tests() {
         one_change("dirty bit 0x01 (Ruler clear)", [](tlg::LiveSample&) {}, 0x01u, 1u);
         one_change("dirty bit 0x05 (Ruler + Body edit)", [](tlg::LiveSample&) {}, 0x05u, 2u);
         one_change("dirty bit 0x0E outside gesture (layer select)", [](tlg::LiveSample&) {}, 0x0Eu, 1u);
-        // Active-cel / layer-visibility sync (0x04 / 0x06 / 0x0E without bit 0x01) during an active scrub gesture
+        // SetFrame's active-cel switch (0x04 / 0x06 / 0x0E without bit 0x01), as TimelineGpu::notify() reports it
         // (even when CSP drops [clip+0x3A8] to nullptr) must NOT invalidate the retained GPU Body or Ruler RT.
         for (uint32_t cm : { 0x04u, 0x06u, tlg::kDirtyActiveCelSync }) {
             tlg::LeaseState s2 = st;
             tlg::LiveSample l2 = ls;
             l2.body.cache = nullptr; l2.body.cw = 0; l2.body.ch = 0;
             now += 8;
-            tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.dirty_mask = cm; n.gesture_now = true;
+            tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.dirty_mask = tlg::strip_cel_switch(cm, true); n.cel_switch = true; n.gesture_now = true;
             tlg::lease_step(s2, cfg, n);
             uint32_t h0 = 0, sk0 = 0;
             for (View v : { View::Ruler, View::Clip }) {
@@ -32379,7 +32446,7 @@ static FrameResult pan_frame(tlg::LeaseState& st, const tlg::LeaseConfig& cfg, t
                              bool scroll = true) {
     FrameResult r{};
     if (scroll) { tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.scroll = true; tlg::lease_step(st, cfg, n); }
-    ls.body.cache = nullptr; ls.body.cw = ls.body.ch = 0;
+    if (scroll) { ls.body.cache = nullptr; ls.body.cw = ls.body.ch = 0; }   // ScrollImpl / SetFrameWidth empty the slot
     for (View v : { View::Ruler, View::Clip }) {
         tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = v; d.sample = &ls; d.now_ms = now;
         const tlg::LeaseAction a = tlg::lease_step(st, cfg, d);
@@ -32391,6 +32458,9 @@ static FrameResult pan_frame(tlg::LeaseState& st, const tlg::LeaseConfig& cfg, t
             r.zoom += (a.why == tlg::HarvestWhy::Zoom) ? 1u : 0u;
             r.last_plan = a.plan;
             harvest_sim(st, cfg, ls, v, a);
+            if (v == View::Clip && !a.plan.any()) {   // a viewport-only harvest leaves CSP's own cache in the slot
+                ls.body.cache = st.body_key.cache; ls.body.cw = st.body_key.cw; ls.body.ch = st.body_key.ch;
+            }
         }
     }
     return r;
@@ -36862,7 +36932,7 @@ static int run_double_tap_header_collapse_tests() {
                       "exp_double_tap_header_collapse must be appended at the tail!");
         static_assert(offsetof(TurboConfigExt, double_tap_header_collapse_mode) == 896u,
                       "double_tap_header_collapse_mode must be appended at the tail!");
-        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size unexpected!");
+        static_assert(sizeof(TurboConfigExt) == 920u, "TurboConfigExt size unexpected!");
         TurboConfig def_cfg{};
         TurboConfigExt def_ext{};
         chk(def_ext.exp_double_tap_header_collapse == 1u, "T10 experimental setting defaults ON");
@@ -38344,7 +38414,7 @@ static int run_e82_pose3d_tests() {
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset");
-        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size"); // + double_tap_header_collapse_mode (896)
+        static_assert(sizeof(TurboConfigExt) == 920u, "TurboConfigExt size"); // + double_tap_header_collapse_mode (896)
         TurboConfigExt def{};
         chk(def.exp_gpu_playback_pose3d == 1 && def.gpu_playback_pose3d_vram_pct == 50 && def.gpu_playback_pose3d_max_poses == 2048 &&
             def.gpu_playback_pose3d_audit_every == 0, "S2 defaults: experimental ON, 50%, 2048 poses, audit 0");
@@ -39706,6 +39776,7 @@ static int run_light_table_select_layer_tests() {
 #include "e82_gpu_cpu_opt_tests.hpp" // E82 CPU-bottleneck / VRAM pass (V1-V7, --gpu-cpu-opt)
 #include "cel_flip_flicker_tests.hpp" // Cel-flip PlaybackLease / settle / preplan regression (F1-F6, --cel-flip-flicker)
 #include "crash_hardening_tests.hpp" // CrashShield, FatalCrashLatch, .ctem + child crash suite (T1-T8, C1-C6)
+#include "gpu_reliability_b_tests.hpp" // Timeline lease, keyframe-transform and video-memory reliability (B1-B10, --gpu-rel-b)
 
 int main(int argc, char** argv) {
     {
@@ -39799,6 +39870,13 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return fsf == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--gpu-reliability") == 0) { // GPU reliability + GPU / CPU switch suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fgr = report_suite_fails("run_gpu_reliability_tests", gpu_reliability_tests::run_gpu_reliability_tests());
+            std::printf(fgr == 0 ? "ALL GPU RELIABILITY TESTS PASSED\n" : "GPU RELIABILITY: %d failures\n", fgr);
+            pool.shutdown();
+            return fgr == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--alt-menu") == 0) { // Disable Alt Menu Activation suite alone
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int fam = report_suite_fails("run_alt_menu_tests", run_alt_menu_tests());
@@ -39832,6 +39910,13 @@ int main(int argc, char** argv) {
             const int fbl = report_suite_fails("run_bug_report_log_tests", run_bug_report_log_tests());
             pool.shutdown();
             return fbl == 0 ? 0 : 1;
+        }
+        if (std::strcmp(argv[i], "--gpu-rel-b") == 0) { // GPU reliability part B suite alone (WARP only)
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int frb = report_suite_fails("run_gpu_reliability_b_tests", run_gpu_reliability_b_tests());
+            std::printf(frb == 0 ? "ALL GPU RELIABILITY B TESTS PASSED\n" : "GPU RELIABILITY B: %d failures\n", frb);
+            pool.shutdown();
+            return frb == 0 ? 0 : 1;
         }
         if (std::strcmp(argv[i], "--gpu-cpu-opt") == 0) { // E82 CPU-bottleneck / VRAM / E83 alignment suite alone
             std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -39943,11 +40028,13 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_bug_report_log_tests", run_bug_report_log_tests());
     fails += report_suite_fails("run_panel_space_pan_tests", run_panel_space_pan_tests());
     fails += report_suite_fails("run_e82_gpu_cpu_opt_tests", run_e82_gpu_cpu_opt_tests());
+    fails += report_suite_fails("run_gpu_reliability_b_tests", run_gpu_reliability_b_tests());
     fails += report_suite_fails("run_e51v4_pose3d_e82_memo_tests", run_e51v4_pose3d_e82_memo_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     fails += report_suite_fails("run_double_tap_header_collapse_tests", run_double_tap_header_collapse_tests());
     fails += report_suite_fails("run_alt_menu_tests", run_alt_menu_tests());
+    fails += report_suite_fails("run_gpu_reliability_tests", gpu_reliability_tests::run_gpu_reliability_tests());
     fails += report_suite_fails("run_smart_fill_freehand_tests", smart_fill_freehand_tests::run_smart_fill_freehand_tests(false));
     fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());
     fails += report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());

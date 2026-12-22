@@ -539,12 +539,14 @@ public:
     bool     has_dcomp_device() const noexcept { return has_dcomp_device_; }
     uint64_t device_gen() const noexcept { return device_gen_.load(std::memory_order_acquire); }
     bool     permanently_disabled() const noexcept { return permanently_disabled_; }
+    void     allow_retry() noexcept { permanently_disabled_ = false; backoff_ms_ = 0ULL; backoff_until_ms_ = 0ULL; }
     bool     in_backoff() const noexcept {
         return backoff_until_ms_ != 0ULL && backend_->now_ms() < backoff_until_ms_;
     }
     uint64_t backoff_until_ms() const noexcept { return backoff_until_ms_; }
     uint64_t transient_failures() const noexcept { return transient_failures_; }
     uint64_t device_losts() const noexcept { return device_losts_; }
+    uint64_t hard_resets() const noexcept { return hard_resets_; }
     uint64_t commits() const noexcept { return commits_; }
     uint64_t target_creates() const noexcept { return target_creates_; }
     uint64_t target_releases() const noexcept { return target_releases_; }
@@ -861,11 +863,21 @@ private:
         return true;
     }
 
-    void do_commit() noexcept {
-        if (process_detaching_ || !has_dcomp_device_) return;
+    HRESULT do_commit() noexcept {
+        if (process_detaching_ || !has_dcomp_device_) return S_OK;
         const HRESULT hr = backend_->commit();
         ++commits_;
         if (is_device_lost_hr(hr)) on_device_lost();
+        return hr;
+    }
+
+    // Windows refused to take a layer down (RemoveVisual or Commit failed without a device loss). Our bookkeeping says
+    // the layer is gone, so it would float over the window with its last picture until the program closes. Releasing
+    // the targets and the DComp device is the one removal that needs no further successful Commit.
+    void drop_everything_after_failed_removal() noexcept {
+        ++hard_resets_;
+        unmount_all_impl(/*invoke_cb=*/true, /*do_commit=*/false);
+        release_dcomp_device();
     }
 
     void note_transient_failure() noexcept {
@@ -919,9 +931,11 @@ private:
         const RECT place = s.place;
         const InvalidateFn cb = s.cb;
         void* const cb_ctx = s.cb_ctx;
+        const bool was_mounted = s.mounted;
+        HRESULT    rm_hr = S_OK;
         if (ti < kMaxTargets) {
             Target& t = targets_[ti];
-            if (s.mounted && t.root && s.visual) backend_->remove_visual(t.root, s.visual);
+            if (s.mounted && t.root && s.visual) rm_hr = backend_->remove_visual(t.root, s.visual);
             t.layer_mask &= ~composition_layer_bit(l);
         }
         if (s.visual) backend_->release_visual(s.visual);
@@ -931,7 +945,10 @@ private:
         if (release_empty_target && ti < kMaxTargets && targets_[ti].target && targets_[ti].layer_mask == 0u) {
             release_target_slot(ti, /*do_commit=*/false);
         }
-        if (commit_now) do_commit();
+        if (commit_now) {
+            const HRESULT hr = do_commit();
+            if (was_mounted && (FAILED(rm_hr) || FAILED(hr)) && !is_device_lost_hr(hr)) drop_everything_after_failed_removal();
+        }
         if (invoke_cb && cb && hwnd) cb(cb_ctx, hwnd, place);
     }
 
@@ -993,12 +1010,15 @@ private:
         s.has_pending = true;
         if (place_changed) {
             const HRESULT hr = backend_->set_offset(s.visual, static_cast<float>(place.left), static_cast<float>(place.top));
-            s.place = place;
             if (FAILED(hr)) {
                 if (is_device_lost_hr(hr)) on_device_lost();
-                return hr;
+                return hr;                     // s.place keeps the position that is really on screen
             }
-            if (s.mounted) do_commit();
+            s.place = place;
+            if (s.mounted) {
+                const HRESULT chr = do_commit();
+                if (FAILED(chr)) return chr;   // the caller takes the layer down: it is not where we say it is
+            }
         }
         return S_OK;
     }
@@ -1044,6 +1064,7 @@ private:
     uint64_t              backoff_until_ms_ = 0ULL;
     uint64_t              transient_failures_ = 0ULL;
     uint64_t              device_losts_     = 0ULL;
+    uint64_t              hard_resets_      = 0ULL;
     uint64_t              commits_          = 0ULL;
     uint64_t              target_creates_   = 0ULL;
     uint64_t              target_releases_  = 0ULL;

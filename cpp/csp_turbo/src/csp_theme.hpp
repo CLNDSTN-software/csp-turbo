@@ -460,6 +460,24 @@ inline void draw_csp_ownerdraw_button(
 // crisp vector icon badge, optional path readout box, up to 3 flat CSP buttons.
 // Returns 1, 2, or 3 for btn1/btn2/btn3, or 0 if closed via X / Esc.
 // ============================================================================
+inline bool& csp_modal_dlg_cls_reg() noexcept {
+    static bool reg = false;
+    return reg;
+}
+inline wchar_t (&csp_modal_dlg_cls_name() noexcept)[64] {
+    static wchar_t cls[64]{};
+    return cls;
+}
+inline void unregister_csp_modal_dialog_class() noexcept {
+    bool& reg = csp_modal_dlg_cls_reg();
+    wchar_t (&cls)[64] = csp_modal_dlg_cls_name();
+    if (reg && cls[0]) {
+        if (UnregisterClassW(cls, GetModuleHandleW(nullptr))) {
+            reg = false;
+        }
+    }
+}
+
 enum class CspDialogIcon : uint8_t {
     Info    = 0,
     Success = 1,
@@ -575,8 +593,8 @@ inline int show_csp_modal_dialog(
         rx = st->rc_btns[i].left - 8;
     }
 
-    static bool s_reg = false;
-    static wchar_t s_cls[64]{};
+    static bool& s_reg = csp_modal_dlg_cls_reg();
+    static wchar_t (&s_cls)[64] = csp_modal_dlg_cls_name();
     static LRESULT(CALLBACK* s_dlg_proc)(HWND, UINT, WPARAM, LPARAM) = [](HWND h, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
         if (m == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
@@ -843,8 +861,17 @@ inline int show_csp_modal_dialog(
         wc.hCursor       = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
         wc.lpszClassName = s_cls;
         wc.lpfnWndProc   = s_dlg_proc;
-        RegisterClassExW(&wc);
-        s_reg = true;
+        const ATOM a = RegisterClassExW(&wc);
+        s_reg = (a != 0) || (GetLastError() == ERROR_CLASS_ALREADY_EXISTS);
+        if (!s_reg) {
+            if (st->font_title) DeleteObject(st->font_title);
+            if (st->font_head)  DeleteObject(st->font_head);
+            if (st->font_body)  DeleteObject(st->font_body);
+            if (st->font_path)  DeleteObject(st->font_path);
+            if (st->font_bold)  DeleteObject(st->font_bold);
+            delete st;
+            return 0;
+        }
     }
 
     HWND root_owner = (owner_hwnd && IsWindow(owner_hwnd)) ? GetAncestor(owner_hwnd, GA_ROOT) : GetActiveWindow();
@@ -892,7 +919,16 @@ inline int show_csp_modal_dialog(
     SetFocus(h);
 
     MSG msg{};
-    while (!st->done && IsWindow(h) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    bool saw_wm_quit = false;
+    WPARAM quit_wparam = 0;
+    while (!st->done && IsWindow(h)) {
+        const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            saw_wm_quit = true;
+            quit_wparam = msg.wParam;
+            break;
+        }
+        if (gm < 0) break;
         if (msg.hwnd == h && (msg.message == WM_KEYDOWN) && (msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE)) {
             DispatchMessageW(&msg);
             continue;
@@ -902,6 +938,11 @@ inline int show_csp_modal_dialog(
     }
 
     const int res = st->result;
+    // R5: Always detach GWLP_USERDATA and destroy popup before freeing `st`, even if loop exited via WM_QUIT / error.
+    if (IsWindow(h)) {
+        SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+        DestroyWindow(h);
+    }
     if (was_enabled && IsWindow(root_owner)) {
         EnableWindow(root_owner, TRUE);
         SetForegroundWindow(root_owner);
@@ -912,6 +953,9 @@ inline int show_csp_modal_dialog(
     if (st->font_path)  DeleteObject(st->font_path);
     if (st->font_bold)  DeleteObject(st->font_bold);
     delete st;
+    if (saw_wm_quit) {
+        PostQuitMessage(static_cast<int>(quit_wparam));
+    }
     return res;
 }
 

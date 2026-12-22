@@ -269,6 +269,7 @@ inline LiveSample sample(const Helpers& h, void* any_view) noexcept {
         s.body.sx        = rd<int32_t>(clip, kClipSx);
         s.body.sy        = rd<int32_t>(clip, kClipSy);
         s.body.drag_mode = rd<int32_t>(clip, kClipDragMode);
+        s.body.reader    = rd_ptr(clip, kClipReader);
         const int32_t* cr = reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(clip) + 0xB0u);
         s.body.lw = cr[2] - cr[0];
         s.body.lh = cr[3] - cr[1];
@@ -287,6 +288,7 @@ inline LiveSample sample(const Helpers& h, void* any_view) noexcept {
         if (s.ruler_cache) { s.ruler_cw = rd<int32_t>(s.ruler_cache, kOffW); s.ruler_ch = rd<int32_t>(s.ruler_cache, kOffH); }
         void* reader = rd_ptr(ruler, kRulerReader);
         if (!reader) return LiveSample{};
+        s.ruler_key.reader      = reader;
         s.cursor.frame          = h.cur_frame(reader);
         s.cursor.indicator_mode = h.indicator_mode(reader);
         s.ruler_key.start       = h.start_frame(reader);
@@ -323,6 +325,7 @@ inline LiveSample sample(const Helpers& h, void* any_view) noexcept {
     uint32_t theme[6]{};
     if (theme_colors_seh(h, theme)) {
         s.ruler_key.theme_sig = theme_signature(theme, 6u);
+        s.body.theme_sig = s.ruler_key.theme_sig;
         s.cursor.band_rgb = theme[4];
         s.cursor.line_rgb = theme[5];
     } else {
