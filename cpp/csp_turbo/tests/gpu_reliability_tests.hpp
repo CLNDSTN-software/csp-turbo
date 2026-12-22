@@ -232,7 +232,10 @@ inline int run_gpu_reliability_tests() {
         chk(!gh.cpu_forced() && panel->test_gpu_switch(320, &pc.val).gpu_selected, "R3 clicking GPU after an automatic switch is a real retry");
         (void)gh.note(GpuFault::WrongPixels, 10);
         panel->test_set_gpu_rendering(false);
-        chk(ext->gpu_rendering == 1 && gh.cpu_forced(), "R3 clicking the button that is already selected does nothing");
+        t = panel->test_gpu_switch(320, &pc.val);
+        chk(ext->gpu_rendering == 0 && t.cpu_selected, "R3 clicking CPU after an automatic switch keeps the CPU for the next start");
+        panel->test_set_gpu_rendering(true);
+        chk(ext->gpu_rendering == 1 && !gh.cpu_forced() && panel->test_gpu_switch(320, &pc.val).gpu_selected, "R3 ... and GPU brings it back");
         fresh();
         // Optional picture for a look at the layout: CSP_TURBO_PANEL_BMP=<folder> writes gpu.bmp, cpu.bmp and auto.bmp.
         char   dir[MAX_PATH]{};
@@ -278,6 +281,7 @@ inline int run_gpu_reliability_tests() {
     chk(dev && ctx, "R4 WARP device at feature level 11_0");
     if (dev && ctx) {
         const gp::SelfTestResult ok = gp::run_gpu_selftest(dev, ctx);
+        chk(ok.elapsed_us > 0u, "R4 time recorded");
         chk(ok.verdict == gp::SelfTestVerdict::Pass && ok.bad == 0u && ok.max_diff == 0u && ok.samples == 36u * 256u, "R4 WARP is bit-exact with the CPU reference in every tile");
         const gp::SelfTestResult bad = gp::run_gpu_selftest(dev, ctx, /*corrupt_for_test=*/true);
         chk(bad.verdict == gp::SelfTestVerdict::WrongPixels && bad.worst_tile == 0u && bad.bad > 0u, "R4 one wrong tile out of 36 is caught and named");
@@ -285,9 +289,9 @@ inline int run_gpu_reliability_tests() {
                     static_cast<unsigned>(ok.verdict), ok.step, ok.samples, ok.bad, ok.worst_tile, ok.max_diff, ok.elapsed_us);
     }
     {
-        chk(D3D11FlipPresenter::is_software_adapter(0x1414u, 0x008Cu, 0u) && D3D11FlipPresenter::is_software_adapter(0x10DEu, 1u, DXGI_ADAPTER_FLAG_SOFTWARE) &&
-            !D3D11FlipPresenter::is_software_adapter(0x10DEu, 0x2D04u, 0u) && !D3D11FlipPresenter::is_software_adapter(0x8086u, 0x46A6u, 0u) &&
-            !D3D11FlipPresenter::is_software_adapter(0x1002u, 0x73DFu, 0u), "R6 only Microsoft's software renderer counts as software");
+        chk(vram_exempt::is_software_adapter(0x1414u, 0x008Cu, 0u) && vram_exempt::is_software_adapter(0x10DEu, 1u, DXGI_ADAPTER_FLAG_SOFTWARE) &&
+            !vram_exempt::is_software_adapter(0x10DEu, 0x2D04u, 0u) && !vram_exempt::is_software_adapter(0x8086u, 0x46A6u, 0u) &&
+            !vram_exempt::is_software_adapter(0x1002u, 0x73DFu, 0u), "R6 only Microsoft's software renderer counts as software");
     }
     if (dev && ctx) {
         HWND h = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, -32000, -32000, 320, 320, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -318,9 +322,15 @@ inline int run_gpu_reliability_tests() {
             pres.debug_fail_next_viewport_map_for_test(E_OUTOFMEMORY);
             chk(!pres.try_present_playback_lease(h, scope, vp) && pres.gpu_vp_presents_count() == presents &&
                 pres.attach_owner() == D3D11FlipPresenter::AttachOwner::None, "R6 failed render: nothing presented, overlay down");
-            chk(gh.count(GpuFault::PresentFailed) == pf0 + 1u, "R6 ... and reported as a present failure");
+            chk(gh.count(GpuFault::PresentFailed) == pf0 + 1u && pres.last_lease_failure_was_gpu(), "R6 ... and reported as a present failure");
+            // While a failed swapchain waits for its next try, no caller may build another one.
+            const uint64_t sc0 = pres.swapchain_creates_count();
+            pres.release_warm_playback_swapchain();
+            pres.debug_hold_attach_for_test(GetTickCount64() + 60000ULL);
+            chk(!pres.can_attach_now() && !pres.try_present_playback_lease(h, scope, vp) && pres.swapchain_creates_count() == sc0, "R6 back-off holds for every caller");
+            pres.debug_hold_attach_for_test(0ULL);
             // A refused move: same treatment.
-            chk(pres.try_present_playback_lease(h, scope, vp), "R6 shown again");
+            chk(pres.try_present_playback_lease(h, scope, vp) && !pres.last_lease_failure_was_gpu(), "R6 shown again");
             fb.offset_hr = E_FAIL;
             const D3D11FlipRect moved{ 32, 16, 288, 272 };
             vp.clip_x0 = 32; vp.clip_y0 = 16; vp.clip_x1 = 288; vp.clip_y1 = 272;
@@ -329,7 +339,8 @@ inline int run_gpu_reliability_tests() {
             // A minimised / too small window is not the graphics card's fault.
             const uint32_t pf1 = gh.count(GpuFault::PresentFailed);
             const D3D11FlipRect outside{ 0, 0, 4096, 4096 };
-            chk(!pres.try_present_playback_lease(h, outside, vp) && gh.count(GpuFault::PresentFailed) == pf1, "R6 a scope outside the window is refused without blaming the GPU");
+            chk(!pres.try_present_playback_lease(h, outside, vp) && gh.count(GpuFault::PresentFailed) == pf1 && !pres.last_lease_failure_was_gpu(),
+                "R6 a scope outside the window is refused without blaming the GPU");
             pres.detach(D3D11FlipPresenter::AttachOwner::None, false);
             pres.debug_unborrow_device();
             fresh();
@@ -375,16 +386,35 @@ inline int run_gpu_reliability_tests() {
         D3D11FlipPresenter pres;
         pres.set_composition_host(&host);
         GpuPlaybackController ctrl;
-        ctrl.debug_seed_playing_session_for_test(0xD0C7ULL, D3D11FlipRect{ 0, 0, 100, 100 });
-        ctrl.note_lease_present_failed(pres);
+        const D3D11FlipRect sc{ 0, 0, 100, 100 };
+        const auto fail_once = [&](uint64_t doc) { ctrl.debug_seed_playing_session_for_test(doc, sc); ctrl.note_lease_present_failed(pres); };
+        fail_once(0xD0C7ULL);
+        uint64_t now = GetTickCount64();
         chk(ctrl.phase() == gp::SessionPhase::Idle && !ctrl.is_playing_or_armed() && !ctrl.has_interactive_lease() &&
             ctrl.stats.gp_present_fails.load(std::memory_order_relaxed) == 1u, "R7 a frame nobody could show ends GPU mode");
-        const uint64_t now = GetTickCount64();
+        chk(!ctrl.debug_fallback_latched_for_test(0xD0C7ULL, false, now), "R7 one frame lost to a moving window costs nothing more");
+        ctrl.note_lease_presented();
+        fail_once(0xD0C7ULL);
+        chk(!ctrl.debug_fallback_latched_for_test(0xD0C7ULL, false, GetTickCount64()), "R7 ... nor does another one after a good frame");
+        fail_once(0xD0C7ULL);
+        now = GetTickCount64();
         chk(ctrl.debug_fallback_latched_for_test(0xD0C7ULL, false, now) && ctrl.debug_fallback_latched_for_test(0xD0C7ULL, true, now),
-            "R7 ... so the next paints of that document are CPU paints");
+            "R7 two in a row: the next paints of that document are CPU paints");
         chk(!ctrl.debug_fallback_latched_for_test(0xD0C8ULL, false, now), "R7 another document is not affected");
+        // The hand-over that follows ends in the idle tick; it must not give the same gesture back to the GPU.
+        (void)ctrl.flush_pending_settle_detach(pres, now, false);
+        (void)ctrl.on_interactive_idle_tick(now, true, pres, nullptr);
+        chk(ctrl.debug_fallback_latched_for_test(0xD0C7ULL, false, now), "R7 a finished hand-over does not end the pause");
         chk(ctrl.debug_fallback_latched_for_test(0xD0C7ULL, true, now + 60000ULL), "R7 playback stays on the CPU until it stops");
-        chk(!ctrl.debug_fallback_latched_for_test(0xD0C7ULL, false, now + 60000ULL), "R7 a later pan or scrub tries the GPU again");
+        chk(!ctrl.debug_fallback_latched_for_test(0xD0C7ULL, false, now + 3500ULL), "R7 a pan or scrub three seconds later tries the GPU again");
+        fail_once(0xD0C7ULL);
+        now = GetTickCount64();
+        chk(ctrl.debug_fallback_latched_for_test(0xD0C7ULL, false, now + 3500ULL) && !ctrl.debug_fallback_latched_for_test(0xD0C7ULL, false, now + 6500ULL),
+            "R7 the pause doubles while it keeps failing");
+        fail_once(0xD0C8ULL);
+        now = GetTickCount64();
+        chk(ctrl.debug_fallback_latched_for_test(0xD0C8ULL, false, now) && !ctrl.debug_fallback_latched_for_test(0xD0C8ULL, false, now + 3500ULL),
+            "R7 another document starts with the short pause");
     }
 
     // R8

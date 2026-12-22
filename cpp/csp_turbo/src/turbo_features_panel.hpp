@@ -621,7 +621,12 @@ public:
 
     void sync_from_live_cfg() noexcept {
         if (!live_cfg_ptr_) return;
-        const bool changed = (cfg_.enabled != live_cfg_ptr_->enabled);
+        // The GPU rows and the status line follow the state, which also changes without a click (automatic switch).
+        static uint32_t s_gpu_ui_state = UINT32_MAX;
+        const uint32_t gpu_ui_state = (gpu_rendering_allowed(live_ext()) ? 1u : 0u) | (live_ext().gpu_rendering != 0 ? 2u : 0u) |
+                                      (static_cast<uint32_t>(GpuHealth::get().reason()) << 2);
+        const bool changed = (cfg_.enabled != live_cfg_ptr_->enabled) || gpu_ui_state != s_gpu_ui_state;
+        s_gpu_ui_state = gpu_ui_state;
         cfg_.enabled = live_cfg_ptr_->enabled;
         if (panel_hwnd_ && IsWindow(panel_hwnd_)) {
             if (changed) {
@@ -2012,7 +2017,8 @@ private:
     void set_gpu_rendering(bool gpu) {
         auto* e = live_ext_mut();
         if (!e) return;
-        if (gpu == gpu_rendering_allowed(*e)) return;
+        // CPU is compared with the stored choice: after an automatic switch, clicking CPU keeps it for the next start.
+        if (gpu ? gpu_rendering_allowed(*e) : e->gpu_rendering == 0) return;
         if (gpu) GpuHealth::get().retry();
         e->gpu_rendering = gpu ? 1 : 0;
         commit_live(false);

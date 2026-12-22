@@ -3264,8 +3264,15 @@ static bool     g_gpu_resample_applied = true;
 static uint32_t g_gpu_retry_applied    = 0u;
 static std::atomic<bool> g_drop_precache_once{false}; // next Play re-renders CSP's pre-rendered frames
 
-// UI thread, never while a canvas paint is on the stack.
+static thread_local int  tl_e82_in_paint_depth = 0; // canvas paints on this thread's stack
+
+// UI thread. While a canvas paint is on the stack (a message loop inside a paint) the switch waits for the next message:
+// the paint above still uses the device and textures this would release.
 static void gpu_mode_sync_ui() noexcept {
+    if (tl_e82_in_paint_depth > 0) {
+        g_pending_ui_gp_reconfig.store(true, std::memory_order_release);
+        return;
+    }
     const bool turbo_on = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
     const bool allowed  = gpu_rendering_allowed(g_cfg_ext);
     const uint32_t retry_gen = GpuHealth::get().retry_gen();
@@ -3277,13 +3284,9 @@ static void gpu_mode_sync_ui() noexcept {
             CrashShieldRegistry::get().reset_engine(e);
         }
     }
-    gp_apply_config(turbo_on);          // off: detaches the canvas overlay, repaints it and frees the GPU tile pools
-    e83_sync_settings();                // off: the Timeline goes back to CPU drawing and frees its textures
-    if (!turbo_on || !g_cfg_ext.exp_bicubic_resample_avx2 || !gpu_resample_wanted(g_cfg_ext)) {
-        g_gpu_bicubic.reset_caches();
-    }
+    // First, because switching off repaints the canvas from these caches.
     const bool resample_on = turbo_on && gpu_resample_wanted(g_cfg_ext);
-    if (g_gpu_resample_applied && !resample_on && g_gpu_bicubic.calls_handled.load(std::memory_order_relaxed) != 0ULL) {
+    if (g_gpu_resample_applied && !resample_on && g_gpu_bicubic.take_pixels_in_caches()) {
         // GPU keyframe transforms end up in finished frames: ours, and the ones CSP renders before playback. Someone who
         // turns the GPU off because they look wrong must not keep seeing them.
         g_comp_cache.clear();
@@ -3292,6 +3295,11 @@ static void gpu_mode_sync_ui() noexcept {
         g_drop_precache_once.store(true, std::memory_order_release);
     }
     g_gpu_resample_applied = resample_on;
+    gp_apply_config(turbo_on);          // off: detaches the canvas overlay, repaints it and frees the GPU tile pools
+    e83_sync_settings();                // off: the Timeline goes back to CPU drawing and frees its textures
+    if (!turbo_on || !g_cfg_ext.exp_bicubic_resample_avx2 || !gpu_resample_wanted(g_cfg_ext)) {
+        g_gpu_bicubic.reset_caches();
+    }
     GlStateShadowTurbo::update_config(
         gl_tweaks_wanted() && g_cfg.accel_gl_state_shadow, gl_tweaks_wanted() && g_cfg.accel_gl_readpixels_flush,
         g_cfg.enable_stats
@@ -3639,7 +3647,6 @@ static bool e82_invalidate_pw_window_seh(HWND h, const RECT* rc) noexcept {
     return ok;
 }
 
-static thread_local int  tl_e82_in_paint_depth = 0;
 static thread_local bool tl_in_e82_settle_inv  = false;
 struct ScopedE82InPaint {
     ScopedE82InPaint() noexcept { ++tl_e82_in_paint_depth; }
@@ -7301,8 +7308,7 @@ static void __fastcall detour_screen_blit(
                 s_last.scr     = tl_bb_e82_scr;
                 s_last.has_scr = tl_bb_e82_has_m6;
                 s_last.sc[0] = sc.x0; s_last.sc[1] = sc.y0; s_last.sc[2] = sc.x1; s_last.sc[3] = sc.y1;
-                s_last.valid = g_d3d11_presenter.read_mirror_sample_16(s_last.bgra, false) ||
-                               g_d3d11_presenter.read_mirror_sample_16(s_last.bgra, true);
+                s_last.valid = g_d3d11_presenter.read_mirror_sample_16_bounded(s_last.bgra);
 
                 w_post.ts_ms  = s_last.ts_ms;
                 w_post.cgen   = g_gpu_scene_gen.load(std::memory_order_acquire);
@@ -7329,8 +7335,7 @@ static void __fastcall detour_screen_blit(
                     s_last.has_m6 = tl_bb_e82_has_m6;
                     if (s_last.has_m6) std::memcpy(s_last.m6, tl_bb_e82_m6, sizeof(s_last.m6));
                     s_last.sc[0] = sc.x0; s_last.sc[1] = sc.y0; s_last.sc[2] = sc.x1; s_last.sc[3] = sc.y1;
-                    s_last.valid = g_d3d11_presenter.read_mirror_sample_16(s_last.bgra, false) ||
-                               g_d3d11_presenter.read_mirror_sample_16(s_last.bgra, true);
+                    s_last.valid = g_d3d11_presenter.read_mirror_sample_16_bounded(s_last.bgra);
                     w_post.ts_ms  = s_last.ts_ms;
                     w_post.cgen   = g_gpu_scene_gen.load(std::memory_order_acquire);
                     w_post.tseq   = g_gpu_tile_write_seq.load(std::memory_order_acquire);
@@ -7414,6 +7419,7 @@ static void __fastcall detour_screen_blit(
                 tl_gpu_vp.active = false;
                 tl_gpu_vp.is_playback_lease = false;
                 if (gp_pres) {
+                    g_gpu_playback.note_lease_presented();
                     if (tl_bb_pending_s0_meta) {
                         BbSample16 s0{};
                         if (g_d3d11_presenter.take_s0_sample_16(s0.bgra)) {
@@ -7576,7 +7582,7 @@ static void __fastcall detour_screen_blit(
             (!live || !gpu_viewport_flip_wanted(g_cfg_ext) || !g_cfg.accel_screen_blit_mt)) {
             g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::ViewportFlip, true);
         } else if (cur_owner == D3D11FlipPresenter::AttachOwner::PlaybackLease && !g_gpu_playback.in_timeout_redraw() &&
-            (!live || !gpu_playback_wanted(g_cfg_ext))) {
+            !g_gpu_playback.is_enabled()) { // switched off but not yet: the message loop paints the CPU picture first
             g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
             g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
         }
@@ -7662,6 +7668,12 @@ static void __fastcall detour_screen_blit(
             gpu_vp_mat_hash = h;
         }
         tl_gpu_vp.active = false;
+        if (!presented && was_gpu_vp) {
+            // CSP skipped its own paint for this frame and nothing reached the screen: have the CPU paint the whole view.
+            GpuHealth::get().note(GpuFault::PresentFailed, GetTickCount64());
+            g_gpu_vp_need_cpu_settle.store(true, std::memory_order_release);
+            e82_invalidate_main_window(blit_hwnd, nullptr);
+        }
         if (presented) {
             paint_notify.skip_gdi_overlays = true;
             paint_notify.td.path       = was_gpu_vp ? 3u : 2u;
@@ -14031,13 +14043,18 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 const bool live_now = g_live_enabled.load(std::memory_order_relaxed);
                 if (g_gpu_playback.in_timeout_redraw() && !invalid_win) {
                     // a CPU repaint is running behind the overlay: its caller takes the overlay down
-                } else if (invalid_win || !live_now) {
-                    g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::None, !invalid_win);
+                } else if (invalid_win) {
+                    g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::None, false);
+                } else if (tl_e82_in_paint_depth > 0) {
+                    // a paint is still using it: next message
+                } else if (!live_now) {
+                    g_gpu_playback.paint_cpu_behind_overlay(g_d3d11_presenter);
+                    g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::None, true);
                 } else if (cur_owner == D3D11FlipPresenter::AttachOwner::ViewportFlip &&
                            (!gpu_viewport_flip_wanted(g_cfg_ext) || !g_cfg.accel_screen_blit_mt)) {
                     g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::ViewportFlip, true);
-                } else if (cur_owner == D3D11FlipPresenter::AttachOwner::PlaybackLease &&
-                           !gpu_playback_wanted(g_cfg_ext)) {
+                } else if (cur_owner == D3D11FlipPresenter::AttachOwner::PlaybackLease && !g_gpu_playback.is_enabled()) {
+                    // The setting alone is not enough: gpu_mode_sync_ui() paints the CPU picture first, then takes it down.
                     g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
                 }
             }
@@ -14560,14 +14577,14 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             if (g_pending_ui_clear_caches.exchange(false, std::memory_order_acq_rel)) {
                 if (g_active_gen_cb.on_clear_caches) g_active_gen_cb.on_clear_caches();
             }
-            if (tl_e82_in_paint_depth == 0 && g_pending_ui_gp_reconfig.exchange(false, std::memory_order_acq_rel)) {
-                gpu_mode_sync_ui();
-            }
-            const bool     live_now = g_live_enabled.load(std::memory_order_acquire);
-            const uint64_t tog_now  = g_stats.toggle_count.load(std::memory_order_acquire);
-            const bool     ui_sync  = g_pending_ui_feature_sync.exchange(false, std::memory_order_acq_rel);
-            if (ui_sync || live_now != g_applied_ui_live_state || tog_now != g_applied_ui_toggle_count) {
-                sync_all_ui_features_for_state_on_ui_thread(live_now, false);
+            if (tl_e82_in_paint_depth == 0) { // else the next message: this ends in gpu_mode_sync_ui() as well
+                if (g_pending_ui_gp_reconfig.exchange(false, std::memory_order_acq_rel)) gpu_mode_sync_ui();
+                const bool     live_now = g_live_enabled.load(std::memory_order_acquire);
+                const uint64_t tog_now  = g_stats.toggle_count.load(std::memory_order_acquire);
+                const bool     ui_sync  = g_pending_ui_feature_sync.exchange(false, std::memory_order_acq_rel);
+                if (ui_sync || live_now != g_applied_ui_live_state || tog_now != g_applied_ui_toggle_count) {
+                    sync_all_ui_features_for_state_on_ui_thread(live_now, false);
+                }
             }
         }
         // v3.7.6: Advance per-HWND InvalidateRectCoalescer epoch on EVERY WM_PAINT so neither GDI nor D2D

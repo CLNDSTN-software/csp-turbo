@@ -753,6 +753,7 @@ class GpuBicubicResampleEngine {
 public:
     // Live telemetry counters (lock-free, exposed to cold_play_bench & stats)
     std::atomic<uint64_t> calls_handled{0};
+    std::atomic<bool>     pixels_in_caches_{false};
     std::atomic<uint64_t> gpu_dispatches{0};
     std::atomic<uint64_t> ring_hits{0};
     std::atomic<uint64_t> tile_vram_hits{0};
@@ -878,6 +879,9 @@ public:
     }
 
     // Frees all cached VRAM slots & host ring RAM cleanly (e.g. Stock Mode toggle or reset)
+    // True once since the last call: this engine put GPU-made pixels into finished frames (independent of the stats).
+    bool take_pixels_in_caches() noexcept { return pixels_in_caches_.exchange(false, std::memory_order_acq_rel); }
+
     void reset_caches() noexcept {
         std::lock_guard<std::mutex> lk(mtx_);
         clear_caches_locked();
@@ -1030,6 +1034,7 @@ private:
                 ++sess_ring_hits_;
                 req.fn_write_dst(req.cb_ctx, hit->pixels.data(), hit->rect.x0, hit->rect.y0,
                                  hit->rect.width(), hit->rect.height());
+                pixels_in_caches_.store(true, std::memory_order_relaxed);
                 if (track) {
                     calls_handled.fetch_add(1, std::memory_order_relaxed);
                     ring_hits.fetch_add(1, std::memory_order_relaxed);
@@ -1345,6 +1350,7 @@ private:
             release_ring_host_ram_locked();
         }
 
+        pixels_in_caches_.store(true, std::memory_order_relaxed);
         if (track) {
             calls_handled.fetch_add(1, std::memory_order_relaxed);
             gpu_dispatches.fetch_add(1, std::memory_order_relaxed);

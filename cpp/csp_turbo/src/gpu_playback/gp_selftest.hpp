@@ -133,12 +133,9 @@ inline uint32_t selftest_channel_diff(uint32_t a, uint32_t b) noexcept {
 
 // UI thread, between frames. Uses its own small engine on the shared device, so nothing of the real one is touched.
 // `corrupt_for_test` flips one tile of the readback: the unit tests prove with it that a wrong picture is caught.
-inline SelfTestResult run_gpu_selftest(ID3D11Device* dev, ID3D11DeviceContext* ctx, bool corrupt_for_test = false) noexcept {
+inline SelfTestResult run_gpu_selftest_untimed(ID3D11Device* dev, ID3D11DeviceContext* ctx, bool corrupt_for_test) noexcept {
     SelfTestResult out{};
     if (!dev || !ctx) return out;
-    LARGE_INTEGER f{}, q0{}, q1{};
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&q0);
     try {
         EngineVramConfig vcfg{};
         vcfg.caps   = FrameWindowCaps{ 2048, 2048 };
@@ -299,6 +296,14 @@ inline SelfTestResult run_gpu_selftest(ID3D11Device* dev, ID3D11DeviceContext* c
     } catch (...) {
         out.verdict = SelfTestVerdict::Unavailable;
     }
+    return out;
+}
+
+inline SelfTestResult run_gpu_selftest(ID3D11Device* dev, ID3D11DeviceContext* ctx, bool corrupt_for_test = false) noexcept {
+    LARGE_INTEGER f{}, q0{}, q1{};
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&q0);
+    SelfTestResult out = run_gpu_selftest_untimed(dev, ctx, corrupt_for_test);
     QueryPerformanceCounter(&q1);
     if (f.QuadPart > 0) out.elapsed_us = static_cast<uint32_t>(((q1.QuadPart - q0.QuadPart) * 1000000LL) / f.QuadPart);
     return out;

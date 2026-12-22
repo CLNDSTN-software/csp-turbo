@@ -3640,6 +3640,7 @@ private:
             out_cnt = 0;
             const uint8_t* cur = *reinterpret_cast<const uint8_t* const*>(head);
             uint64_t seen = 0;
+            int steps = 256; // at most 16 keys: a longer walk is a list being changed under us
             while (cur && cur != head && seen < cnt) {
                 keys[out_cnt++] = *reinterpret_cast<const int32_t*>(cur + 0x1C);
                 ++seen;
@@ -3647,10 +3648,11 @@ private:
                 if (right && right[0x19] == 0) {
                     cur = right;
                     const auto* left = *reinterpret_cast<const uint8_t* const*>(cur);
-                    while (left && left[0x19] == 0) { cur = left; left = *reinterpret_cast<const uint8_t* const*>(cur); }
+                    while (left && left[0x19] == 0) { if (--steps < 0) return false; cur = left; left = *reinterpret_cast<const uint8_t* const*>(cur); }
                 } else {
                     const auto* par = *reinterpret_cast<const uint8_t* const*>(cur + 0x08);
                     while (par && par[0x19] == 0 && cur == *reinterpret_cast<const uint8_t* const*>(par + 0x10)) {
+                        if (--steps < 0) return false;
                         cur = par; par = *reinterpret_cast<const uint8_t* const*>(par + 0x08);
                     }
                     cur = par;
@@ -5513,9 +5515,17 @@ public:
         wait_and_cancel_preplan();
         canon_settle();
         ScopedTlsBool redraw_guard(in_timeout_redraw_, true);
-        invalidate_canvas_window(h, sc);
         const RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
-        ::RedrawWindow(h, &r, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+        // CSP can answer a repaint without redrawing the canvas (an empty dirty list, a paint already queued): check that
+        // it really painted and copied the whole overlay area, and ask once more if not.
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            timeout_redraw_saw_paint_ = false;
+            timeout_redraw_saw_blit_  = false;
+            invalidate_canvas_window(h, sc);
+            ::RedrawWindow(h, &r, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+            if (timeout_redraw_saw_paint_ && timeout_redraw_saw_blit_) break;
+            stats.diag_settle_to_no_paint.fetch_add(1ULL, std::memory_order_relaxed);
+        }
         ::GdiFlush();
         dwm_flush_safe();
     }
@@ -5526,8 +5536,11 @@ public:
     // Blit side: this paint skipped the CPU for a GPU frame that could not be shown. The window buffer is therefore
     // out of date. Leave GPU mode so the repaint the caller just queued is a CPU paint; without this the next paint
     // skips the CPU again and the canvas stays frozen for the rest of the gesture.
+    // A single failure on the window's side (just resized, minimized) costs this frame only; a second one in a row, or
+    // one on the GPU's side, leaves the document to the CPU for a while.
     void note_lease_present_failed(D3D11FlipPresenter& presenter) noexcept {
         stats.gp_present_fails.fetch_add(1, std::memory_order_relaxed);
+        const bool pause = presenter.last_lease_failure_was_gpu() || (++present_fail_streak_ >= 2u);
         const uint64_t doc = session_.doc_id;
         if (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease) {
             fallback_to_stock(doc, presenter, /*latch_for_doc=*/false);
@@ -5540,7 +5553,13 @@ public:
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
             interactive_mode_.store(0u, std::memory_order_relaxed);
         }
-        latch_fallback(doc);
+        if (pause) latch_fallback(doc, /*hitched=*/true);
+    }
+
+    // Blit side: the frame is on the screen.
+    void note_lease_presented() noexcept {
+        present_fail_streak_ = 0u;
+        fallback_retry_ms_   = kFallbackRetryMs; // the next trouble starts with a short pause again
     }
 
     // E82 pose-keyed 3D cache settings (any thread). Applied on the UI thread at the next paint / pre-plan kick
@@ -5632,7 +5651,6 @@ public:
             gp::SessionEffects eff{};
             session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-            session_fallback_doc_ = 0ULL;
             canon_settle();
             clear_lazy_session_state();
             return false;
@@ -5734,7 +5752,6 @@ public:
         gp::SessionEffects eff{};
         session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-        session_fallback_doc_ = 0ULL;
         canon_settle();             // I-CANON-SETTLE: lease release
         clear_lazy_session_state(); // I-TEARDOWN (UI thread)
 
@@ -5778,7 +5795,6 @@ public:
                 gp::SessionEffects eff{};
                 session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
                 stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-                session_fallback_doc_         = 0ULL;
                 force_settle_reinv_sent_      = false;
                 expected_settle_off_          = nullptr;
                 pending_settle_from_fallback_ = false;
@@ -5839,7 +5855,6 @@ public:
                 gp::SessionEffects eff{};
                 session_ = gp::reduce_session(session_, gp::SessionEvent::SettleTimeout, eff);
                 stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-                session_fallback_doc_         = 0ULL;
                 interactive_mode_.store(0u, std::memory_order_relaxed);
                 force_settle_reinv_sent_      = false;
                 expected_settle_off_          = nullptr;
@@ -6092,7 +6107,7 @@ public:
                 stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
             }
             // on_canvas_paint(Playback) must not re-arm & thrash VRAM during this refused playback. Kept apart from
-            // session_fallback_doc_, which the settle above clears; on_play_stop / the next start clear this one.
+            // session_fallback_doc_, which on_play_stop above clears; the next stop / start clears this one.
             play_refused_doc_ = reinterpret_cast<uint64_t>(model);
             return guard;
         }
@@ -6430,7 +6445,6 @@ public:
                 gp::SessionEffects eff{};
                 session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
                 stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-                session_fallback_doc_         = 0ULL;
                 clear_pending_settle_latch(/*count_cancel=*/false);
                 pending_settle_from_fallback_ = false;
                 force_settle_reinv_sent_      = false;
@@ -6541,7 +6555,13 @@ public:
             fallback_to_stock(doc_id, presenter, false, this_paint_covers_scope, snap.vp.window_off, out_expect_settle_blit);
             return PaintVerdict::FallbackStock;
         }
-        if (fallback_latched(doc_id, is_playback_req, GetTickCount64())) return PaintVerdict::FallbackStock;
+        if (fallback_latched(doc_id, is_playback_req, GetTickCount64())) {
+            // An overlay that is still up shows the last GPU frame: this CPU paint is what takes it down.
+            if (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease) {
+                fallback_to_stock(doc_id, presenter, false, this_paint_covers_scope, snap.vp.window_off, out_expect_settle_blit);
+            }
+            return PaintVerdict::FallbackStock;
+        }
         // Nothing could be shown right now (display driver recovering, DirectComposition backing off): stay on the CPU
         // instead of rendering a frame that has nowhere to go.
         if (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::None && !presenter.can_attach_now()) {
@@ -6599,7 +6619,7 @@ public:
             if (just_armed) pose_arm_pending_ = true; // E82 pose cache: session arm
         } else if (session_.doc_id != 0ULL && session_.doc_id != doc_id) {
             clear_lazy_session_state();
-            fallback_to_stock(doc_id, presenter);
+            fallback_to_stock(doc_id, presenter, false, this_paint_covers_scope, snap.vp.window_off, out_expect_settle_blit);
             return PaintVerdict::FallbackStock;
         }
 
@@ -6981,10 +7001,19 @@ public:
             stats.gp_incomplete_frames.fetch_add(1, std::memory_order_relaxed);
             const bool own_scene = (active_scene == &scene_scratch_);
             bool usable = true;
+            const uint64_t fin_t0 = GetTickCount64();
+            const auto fin_left_ms = [&]() noexcept -> uint32_t { // one deadline for all passes together
+                const uint64_t used = GetTickCount64() - fin_t0;
+                return used >= kFinishBudgetMs ? 0u : static_cast<uint32_t>(kFinishBudgetMs - used);
+            };
             for (uint32_t pass = 0u; usable && pass < kFinishPasses && !fres.exact; ++pass) {
+                if (pass != 0u && (fin_left_ms() < 5u || (fres.stats.tiles_uploaded == 0u && fres.stats.tiles_dispatched == 0u &&
+                                                          fres.stats.resample_jobs == 0u && last_frame_mat_deferred_ == 0u))) {
+                    break; // out of time, or the last pass changed nothing
+                }
                 if (own_scene && !scene_scratch_.lazy.empty() && (fres.has_stale || last_frame_mat_deferred_ != 0u)) {
                     bool latch_doc = false;
-                    mat_budget_override_ms_ = kFinishBudgetMs;
+                    mat_budget_override_ms_ = std::max<uint32_t>(fin_left_ms(), 1u);
                     usable = materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq, req_mode, pan_input_active, &latch_doc);
                     mat_budget_override_ms_ = 0u;
                     if (usable && !scene_scratch_.proxy_fx.empty()) {
@@ -6995,7 +7024,7 @@ public:
                     if (!usable) break;
                     latest_adjust_h_ = scene_scratch_.adjust_hash;
                 }
-                fres = engine_.render(*active_scene, *active_surfaces, win, tile_src_, kFinishBudgetMs, copt,
+                fres = engine_.render(*active_scene, *active_surfaces, win, tile_src_, std::max<uint32_t>(fin_left_ms(), 1u), copt,
                                       /*generate_mips=*/true, mt_for);
                 if (!fres.ok && (fres.device_lost || engine_.device_lost())) {
                     presenter.handle_device_lost_hr(engine_.last_device_lost_hr());
@@ -7007,10 +7036,12 @@ public:
                 stats.gp_incomplete_last.store((fres.has_stale ? 1u : 0u) | (fres.has_missing_content ? 2u : 0u) |
                                                (fres.stats.read_failures != 0u ? 4u : 0u) | (last_frame_mat_deferred_ != 0u ? 8u : 0u) |
                                                (usable ? 0u : 16u), std::memory_order_relaxed);
-                // Twice in a row: this scene cannot be completed right now, stop trying for a while.
-                const bool give_up = (++incomplete_streak_ >= 2u);
-                fallback_to_stock(doc_id, presenter, is_playback_req || give_up, this_paint_covers_scope,
+                // Several in a row: this scene cannot be completed right now, stop trying for a while. A single one only
+                // costs this paint, also during playback, where CSP skipped its own pre-render because of us.
+                const bool give_up = (++incomplete_streak_ >= kIncompleteGiveUp);
+                fallback_to_stock(doc_id, presenter, false, this_paint_covers_scope,
                                   snap.vp.window_off, out_expect_settle_blit);
+                if (give_up) latch_fallback(doc_id, /*hitched=*/true);
                 return PaintVerdict::FallbackStock;
             }
             stats.gp_incomplete_finished.fetch_add(1, std::memory_order_relaxed);
@@ -9147,13 +9178,21 @@ private:
     // themselves.
     bool fallback_latched(uint64_t doc_id, bool is_playback, uint64_t now_ms) noexcept {
         if (session_fallback_doc_ == 0ULL || session_fallback_doc_ != doc_id) return false;
-        if (is_playback || fallback_latch_ms_ == 0ULL || now_ms < fallback_latch_ms_ || (now_ms - fallback_latch_ms_) < kFallbackRetryMs) return true;
+        if (is_playback || fallback_latch_ms_ == 0ULL || now_ms < fallback_latch_ms_ || (now_ms - fallback_latch_ms_) < fallback_retry_ms_) return true;
         session_fallback_doc_ = 0ULL;
+        // Where a failed try is a visible hitch the pause doubles until a frame reaches the screen. A scene the GPU path
+        // refuses is refused in well under a millisecond, so it stays at the short pause.
+        if (fallback_hitched_) fallback_retry_ms_ = std::min<uint64_t>(fallback_retry_ms_ * 2ULL, kFallbackRetryMaxMs);
         return false;
     }
 
-    void latch_fallback(uint64_t doc_id) noexcept {
+    void latch_fallback(uint64_t doc_id, bool hitched = false) noexcept {
+        if (doc_id != fallback_retry_doc_) {
+            fallback_retry_doc_ = doc_id;
+            fallback_retry_ms_  = kFallbackRetryMs;
+        }
         session_fallback_doc_ = doc_id;
+        fallback_hitched_     = hitched;
         fallback_latch_ms_    = GetTickCount64();
     }
 
@@ -9162,7 +9201,13 @@ private:
     bool run_gpu_selftest(D3D11FlipPresenter& presenter) noexcept {
         const uint64_t losses = presenter.device_losts_count();
         const uint32_t retry  = GpuHealth::get().retry_gen();
-        if (selftest_state_ != 0u && selftest_losses_ == losses && selftest_retry_gen_ == retry) return selftest_state_ != 2u;
+        const bool same_card = (selftest_losses_ == losses && selftest_retry_gen_ == retry);
+        if (!same_card) selftest_tries_ = 0u;
+        if (selftest_state_ != 0u && same_card) {
+            // "Could not run" (short of memory at that moment) gets a few more tries, well apart.
+            const bool again = selftest_state_ == 3u && selftest_tries_ < kSelfTestTries && GetTickCount64() >= selftest_again_ms_;
+            if (!again) return selftest_state_ != 2u;
+        }
         const auto dref = presenter.device_ref();
         if (!dref.dev || !dref.ctx) return false;
         const gp::SelfTestResult r = gp::run_gpu_selftest(dref.dev, dref.ctx);
@@ -9174,6 +9219,8 @@ private:
         selftest_state_     = (r.verdict == gp::SelfTestVerdict::Pass) ? 1u : ((r.verdict == gp::SelfTestVerdict::WrongPixels) ? 2u : 3u);
         selftest_losses_    = losses;
         selftest_retry_gen_ = retry;
+        selftest_again_ms_  = GetTickCount64() + kSelfTestAgainMs;
+        ++selftest_tries_;
         stats.gp_selftest_state.store(selftest_state_, std::memory_order_relaxed);
         if (selftest_state_ != 2u) return true;
         stats.init_fail_step.store(5u, std::memory_order_relaxed);
@@ -9420,11 +9467,21 @@ private:
     bool                  first_frame_recorded_ = false;
     uint64_t              stop_stamp_ms_        = 0ULL;
     uint64_t              session_fallback_doc_ = 0ULL;
-    static constexpr uint64_t kFallbackRetryMs = 3000ULL;
+    static constexpr uint64_t kFallbackRetryMs    = 3000ULL;
+    static constexpr uint64_t kFallbackRetryMaxMs = 60000ULL;
+    static constexpr uint32_t kIncompleteGiveUp   = 3u;
+    uint64_t              fallback_retry_ms_    = kFallbackRetryMs;
+    uint64_t              fallback_retry_doc_   = 0ULL;   // the document fallback_retry_ms_ grew for
+    bool                  fallback_hitched_     = false;
+    uint32_t              present_fail_streak_  = 0u;     // frames in a row that never reached the screen
     uint64_t              fallback_latch_ms_    = 0ULL; // when session_fallback_doc_ was set
     uint64_t              play_refused_doc_     = 0ULL; // document whose current playback the play-start check refused
+    static constexpr uint32_t kSelfTestTries   = 4u;
+    static constexpr uint64_t kSelfTestAgainMs = 30000ULL;
+    uint32_t              selftest_tries_       = 0u;
+    uint64_t              selftest_again_ms_    = 0ULL;
     static constexpr uint32_t kFinishPasses    = 2u;    // extra tries to complete a frame in the same paint
-    static constexpr uint32_t kFinishBudgetMs  = 250u;  // per try, for uploads and for CSP's own layer rendering
+    static constexpr uint32_t kFinishBudgetMs  = 250u;  // all tries together: uploads and CSP's own layer rendering
     bool                  complete_frames_cfg_    = true;
     uint32_t              mat_budget_override_ms_ = 0u;
     uint32_t              incomplete_streak_      = 0u;

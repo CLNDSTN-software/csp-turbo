@@ -528,6 +528,9 @@ private:
         st_.body_valid = false;
         st_.ruler_valid = false;
         sources_dropped_ = (st_.phase != tlg::Phase::Stock);
+        // A frame drawn from the old sources and still waiting to be shown is out of date as well.
+        pending_present_ = false;
+        frame_dirty_     = true;
     }
     tlg::LiveSample take_sample(void* view) const noexcept {
         return deps_.sample ? deps_.sample(deps_.ctx, view) : tlg::csp::sample(helpers_, view);
@@ -812,8 +815,11 @@ private:
             } else if (!(g == last_geom_)) {
                 RECT claims[8]{};
                 for (uint8_t i = 0; i < g.claims.n; ++i) claims[i] = g.claims.r[i];
-                lease_.reshape(g.visual, claims, g.claims.n);
-                reshaped = true;
+                if (const HRESULT rhr = lease_.reshape(g.visual, claims, g.claims.n); FAILED(rhr)) {
+                    hr = rhr;       // the layer is still at its old place: never show this frame there
+                    ok = false;
+                }
+                reshaped = ok;
             }
         }
         bool busy_skip = false;

@@ -19,6 +19,7 @@
 #include "anim_preview_turbo.hpp"
 #include "composition_host.hpp"
 #include "gpu_health.hpp"
+#include "gpu_vram_exempt.hpp"
 #include "canvas_mt_turbo.hpp"
 #include "csp_symbol_table.hpp"
 #include "topdown_frame_tracer.hpp"
@@ -1701,6 +1702,19 @@ public:
         return false;
     }
 
+    // UI thread, inside WM_PAINT: a busy or hung driver must not hold the canvas for the sake of a comparison sample.
+    bool read_mirror_sample_16_bounded(uint32_t out_bgra[16], uint32_t max_us = 2000u) noexcept {
+        LARGE_INTEGER f{}, t0{}, t1{};
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&t0);
+        for (;;) {
+            if (read_mirror_sample_16(out_bgra, false)) return true;
+            if (!bb_stage_queued_) return false;
+            QueryPerformanceCounter(&t1);
+            if (f.QuadPart <= 0 || (t1.QuadPart - t0.QuadPart) * 1000000LL / f.QuadPart >= static_cast<int64_t>(max_us)) return false;
+            ::SwitchToThread();
+        }
+    }
     void debug_seed_mirror_sample_for_test(const uint32_t bgra[16]) noexcept {
         if (!bgra) return;
         std::memcpy(bb_last_bgra_, bgra, 16u * sizeof(uint32_t));
@@ -1751,12 +1765,6 @@ public:
         create_retry_at_ms_ = 0ULL;
         attach_retry_at_ms_ = 0ULL;
         composition_host().allow_retry();
-    }
-
-    // Microsoft's software renderer (no graphics driver, some remote sessions and VMs) answers as a "hardware"
-    // device. Drawing on it is slower than the CPU engines and eats their cores, so it counts as "no GPU".
-    static bool is_software_adapter(uint32_t vendor_id, uint32_t device_id, uint32_t desc1_flags) noexcept {
-        return (desc1_flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u || (vendor_id == 0x1414u && device_id == 0x008Cu);
     }
 
     bool ensure_device() noexcept {
@@ -1819,12 +1827,12 @@ public:
                 DXGI_ADAPTER_DESC ad{};
                 if (SUCCEEDED(adapter->GetDesc(&ad))) {
                     dedicated_vram_bytes_ = static_cast<uint64_t>(ad.DedicatedVideoMemory);
-                    software = is_software_adapter(ad.VendorId, ad.DeviceId, 0u);
+                    software = vram_exempt::is_software_adapter(ad.VendorId, ad.DeviceId, 0u);
                 }
                 IDXGIAdapter1* adapter1 = nullptr;
                 if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adapter1))) && adapter1) {
                     DXGI_ADAPTER_DESC1 ad1{};
-                    if (SUCCEEDED(adapter1->GetDesc1(&ad1))) software = is_software_adapter(ad1.VendorId, ad1.DeviceId, ad1.Flags);
+                    if (SUCCEEDED(adapter1->GetDesc1(&ad1))) software = vram_exempt::is_software_adapter(ad1.VendorId, ad1.DeviceId, ad1.Flags);
                     adapter1->Release();
                 }
                 adapter->Release();
@@ -1832,6 +1840,8 @@ public:
             dxgi_dev->Release();
         }
         if (software) {
+            // Answers as a "hardware" device where Windows has no graphics driver (some remote sessions and VMs). Drawing
+            // on it is slower than the CPU engines and eats their cores.
             last_fail_step_.store(15u, std::memory_order_relaxed);
             if (ctx_) { ctx_->Release(); ctx_ = nullptr; }
             if (dev_) { dev_->Release(); dev_ = nullptr; }
@@ -2107,13 +2117,20 @@ public:
     ) noexcept {
         lease_fail_hard_ = false;
         const uint64_t losses = device_losts_.load(std::memory_order_relaxed);
-        if (present_playback_lease_impl(hwnd, scope_rc, p, timings, skip_identical)) return true;
+        if (present_playback_lease_impl(hwnd, scope_rc, p, timings, skip_identical)) {
+            lease_fail_hard_ = false;
+            return true;
+        }
         // Device losses are counted where they are detected; a DirectComposition back-off is someone else's window.
         if (lease_fail_hard_ && losses == device_losts_.load(std::memory_order_relaxed) && !composition_host().in_backoff()) {
             GpuHealth::get().note(GpuFault::PresentFailed, GetTickCount64());
         }
         return false;
     }
+
+    void debug_hold_attach_for_test(uint64_t until_ms) noexcept { attach_retry_at_ms_ = until_ms; }
+    // The last try_present_playback_lease() failed on the GPU's side (not a window that was just resized or hidden).
+    bool last_lease_failure_was_gpu() const noexcept { return lease_fail_hard_; }
 
 private:
     bool present_playback_lease_impl(
@@ -4965,6 +4982,7 @@ private:
             last_fail_hr_.store(static_cast<uint32_t>(kDcompErrWindowAlreadyComposed), std::memory_order_relaxed);
             return false;
         }
+        if (attach_retry_at_ms_ != 0ULL && GetTickCount64() < attach_retry_at_ms_) return false;
         if (!ensure_device()) {
             return false;
         }
@@ -5077,7 +5095,10 @@ private:
 
             if (!create_size_resources(req_w, req_h, need_gdi_staging)) {
                 const HRESULT csr_hr = static_cast<HRESULT>(last_fail_hr_.load(std::memory_order_relaxed));
-                if (!handle_device_lost_hr(csr_hr)) detach(AttachOwner::None, false);
+                if (!handle_device_lost_hr(csr_hr)) {
+                    attach_retry_at_ms_ = GetTickCount64() + kDeviceCreateRetryMs;
+                    detach(AttachOwner::None, false);
+                }
                 return false;
             }
         }
