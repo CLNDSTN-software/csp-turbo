@@ -645,6 +645,17 @@ def main() -> None:
         off = pe.rva_to_off(int(rva_s, 16))
         assert off is not None and pe.data[off : off + 8] == bytes(int(x, 16) for x in body.split(",")), f"Pen dynamics entry {name} mismatch at {rva_s}"
 
+    # The brush stroke guard reads two globals of CSP; it trusts their addresses only while these code sites match.
+    guard_src = (repo_root / "cpp" / "csp_turbo" / "src" / "brush_stroke_guard.hpp").read_text(encoding="utf-8")
+    sites = re.findall(r"\{ (0x[0-9A-F]+)u,\s+(\d+), \{ ([^}]+) \} \}", guard_src)
+    assert len(sites) == 9, f"Expected 9 brush stroke guard sites, found {len(sites)}"
+    for rva_s, n_s, body in sites:
+        expected = bytes(int(x, 16) for x in body.split(","))
+        off = pe.rva_to_off(int(rva_s, 16))
+        assert len(expected) == int(n_s) and off is not None and pe.data[off : off + len(expected)] == expected, (
+            f"Brush stroke guard site mismatch at {rva_s}"
+        )
+
     # Verify profiles/csp_<sha8>.map matches live PE byte-for-byte
     map_path = repo_root / "profiles" / f"csp_{sha[:8]}.map"
     assert map_path.exists(), f"Missing symbol map: {map_path}"

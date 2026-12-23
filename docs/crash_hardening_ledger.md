@@ -21,6 +21,7 @@
 
 - **VEH-assisted UEF (`version_and_trace.hpp`)**: `AddVectoredExceptionHandler(0, ...)` re-asserts `SetUnhandledExceptionFilter` right before OS unwind so host/CRT filter overwrites cannot suppress crash reporting, handles non-recoverable `STATUS_STACK_OVERFLOW` and `STATUS_HEAP_CORRUPTION` directly (with per-thread `SetThreadStackGuarantee(32768)` and zero heap allocation on heap corruption), and serializes simultaneous crashing threads through an atomic crash gate.
 - **Atomic x64 Hook Publishing (`hook_x64.hpp/.cpp`)**: executable trampolines and `VirtualProtect` RWX->RX hardening are published before writing inline jumps with `FlushInstructionCache`, with deterministic rollback if patching or allocation fails.
+- **Crash dumps (`version_and_trace.hpp`)**: the exception record passed to `MiniDumpWriteDump` has the 4-byte packing of `dbghelp.h` (checked at compile time). If the dump fails it is tried once more without the exception, the result goes into the crash trace as `MiniDump: ...`, and empty dumps are deleted so that they never take the place of the three newest real ones.
 
 ---
 
@@ -29,6 +30,7 @@
 - **UI Window Procedures**: Every `LRESULT CALLBACK` window and subclass procedure across CSP-Turbo UI/panel headers and `dllmain.cpp` is `noexcept`, validates `WM_NCCREATE` `CREATESTRUCTW*`, guards `SendMessageW`/`PostMessageW` targets with `IsWindow(...)`, and routes through an outer `try / catch (...)` trampoline (enforced automatically by static lint in `scripts/verify_csp_turbo_dll.py`).
 - **CSP Pointer & Callback Guards**: PreTranslate handlers, layer/timeline observers, palette/dock mutations, Smart Fill retro-unfill, GPU playback/present, and OpenGL 3D paths isolate raw CSP object reads inside `static` POD SEH leaf helpers (respecting MSVC `/EHsc` separation of `__try` from C++ object unwinding) and trip back cleanly to stock CSP on fault.
 - **Non-UI Cross-Thread Handoff**: `apply_live_toggle`, `reload_runtime_config_if_changed`, and deferred hot-reload check thread affinity (`GetWindowThreadProcessId(mh) != cur_tid`) before posting messages to avoid self-repost loops.
+- **Brush packets without a stroke (`shift_line_pressure.hpp`, `brush_stroke_guard.hpp`)**: a held-back Shift press that ends without a stroke (other tool, other canvas, settings change, closed canvas, refused replay) swallows its drags and gives the pen capture back at the MouseUp. For every other cause, such as a hot reload in the middle of the press, the drag and MouseUp detours check in Clip Studio's stroke pool that a stroke was begun. The check is off when the code sites it relies on differ. The last packet, the cause and the counters are in the `shift_line_pressure:` stats line and as `brush_guard:` in the diagnostic log and the crash trace.
 
 ---
 
@@ -50,3 +52,4 @@
 
 - **In-Process Chaos Suite (`T1`–`T8`)**: validates circuit breaker thresholds & isolation, cross-thread `BusyOpTracker`, exception-safe TLS guards, `FatalCrashLatch` protection, read-only crash discovery & dead-checkpoint fallback, `best_effort` corrupt-tile reconstruction, truncated `.ctem` flush/ingest/bit-exact tile recovery, deferred `atomic_guard` verification, and null-param `WM_NCCREATE` resilience (`HWND_MESSAGE`).
 - **Isolated Child-Process Real Crashes (`C1`–`C6`)**: spawns silent (`CREATE_NO_WINDOW`) child processes executing real unhandled AV (`0xC0000005`), hostile `SetUnhandledExceptionFilter` clobber recovery, real stack overflow (`0xC00000FD`), real mid-edit AV with `.ctem` emergency sidecar flush -> next-boot `.clip` recovery, simultaneous dual-thread AV serialization, and simulated heap corruption (`0xC0000374`).
+- **Later additions**: `T9` and `C8` read the exception back from a written crash dump, `T10` runs every way a held-back press can lose its stroke through the real packet routing, `T11` covers the stroke check on fake memory.

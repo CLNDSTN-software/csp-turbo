@@ -245,6 +245,10 @@ public:
         s_init_tick_ms = tick_ms;
     }
 
+    static void write_minidump_for_test(EXCEPTION_POINTERS* ep, const wchar_t* trace_file_path) noexcept {
+        write_minidump_and_prune_seh(ep, trace_file_path);
+    }
+
     static bool is_boot_guard_armed_for_test() noexcept {
         return s_boot_guard_armed.load(std::memory_order_acquire);
     }
@@ -990,11 +994,20 @@ private:
     };
     static inline CrashScratchBuf s_scratch{};
 
+    // dbghelp.h declares MINIDUMP_EXCEPTION_INFORMATION under pshpack4.h. With the default packing dbghelp reads
+    // the pointer from the wrong place, fails and leaves an empty file.
+#pragma pack(push, 4)
     struct MiniDumpExceptionInfoPod {
         DWORD               ThreadId;
         PEXCEPTION_POINTERS ExceptionPointers;
         BOOL                ClientPointers;
     };
+#pragma pack(pop)
+    static_assert(sizeof(MiniDumpExceptionInfoPod) == 16u &&
+                  offsetof(MiniDumpExceptionInfoPod, ThreadId) == 0u &&
+                  offsetof(MiniDumpExceptionInfoPod, ExceptionPointers) == 4u &&
+                  offsetof(MiniDumpExceptionInfoPod, ClientPointers) == 12u,
+                  "must match MINIDUMP_EXCEPTION_INFORMATION");
     using MiniDumpWriteDumpFn = BOOL(WINAPI*)(
         HANDLE hProcess, DWORD ProcessId, HANDLE hFile, uint32_t DumpType,
         MiniDumpExceptionInfoPod* ExceptionParam, void* UserStreamParam, void* CallbackParam
@@ -1143,14 +1156,27 @@ private:
         }
     }
 
+    // Adds the result of the dump to the crash trace. The trace file is already closed at this point.
+    static void trace_minidump_result(const wchar_t* trace_file_path, const char* line) noexcept {
+        HANDLE h = CreateFileW((trace_file_path && trace_file_path[0]) ? trace_file_path : crash_trace_path(),
+                               FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+        append_raw_crash(h, line);
+        CloseHandle(h);
+    }
+
     static void write_minidump_and_prune(EXCEPTION_POINTERS* ep, const wchar_t* trace_file_path) noexcept {
         if (!s_minidump_enabled.load(std::memory_order_acquire) || !ep) return;
+        char* note = s_scratch.buf;
+        constexpr size_t kNoteCap = sizeof(s_scratch.buf);
         // Dynamically loaded only on fatal crash -> zero static dbghelp.dll PE import!
         HMODULE hDbg = LoadLibraryW(L"dbghelp.dll");
-        if (!hDbg) return;
-        auto fn_dump = reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(hDbg, "MiniDumpWriteDump"));
+        auto fn_dump = hDbg ? reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(hDbg, "MiniDumpWriteDump")) : nullptr;
         if (!fn_dump) {
-            FreeLibrary(hDbg);
+            std::snprintf(note, kNoteCap, "MiniDump: failed, dbghelp not available (error=0x%08lX)\r\n", GetLastError());
+            trace_minidump_result(trace_file_path, note);
+            if (hDbg) FreeLibrary(hDbg);
             return;
         }
         wchar_t* dump_dir = s_scratch.dump_dir;
@@ -1177,16 +1203,38 @@ private:
         std::swprintf(dmp_path, MAX_PATH, L"%s\\csp_turbo_crash_%lu_%04u%02u%02uT%02u%02u%02uZ.dmp",
                       dump_dir, static_cast<unsigned long>(GetCurrentProcessId()),
                       st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-        HANDLE hf = CreateFileW(dmp_path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+        // MiniDumpWriteDump reads back what it wrote, so the handle needs both rights.
+        HANDLE hf = CreateFileW(dmp_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                                 FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hf != INVALID_HANDLE_VALUE) {
+        if (hf == INVALID_HANDLE_VALUE) {
+            std::snprintf(note, kNoteCap, "MiniDump: failed, file not created (error=0x%08lX)\r\n", GetLastError());
+            trace_minidump_result(trace_file_path, note);
+        } else {
             MiniDumpExceptionInfoPod mei{};
             mei.ThreadId          = GetCurrentThreadId();
             mei.ExceptionPointers = ep;
             mei.ClientPointers    = FALSE;
             // MiniDumpNormal (0) | MiniDumpWithThreadInfo (0x1000)
-            fn_dump(GetCurrentProcess(), GetCurrentProcessId(), hf, 0x00001000u, &mei, nullptr, nullptr);
+            DWORD first_err = 0u, retry_err = 0u;
+            bool ok = fn_dump(GetCurrentProcess(), GetCurrentProcessId(), hf, 0x00001000u, &mei, nullptr, nullptr) != 0;
+            const bool with_exception = ok;
+            if (!ok) {
+                // A dump without the exception still has every thread's stack: better than none.
+                first_err = GetLastError();
+                LARGE_INTEGER zero{};
+                SetFilePointerEx(hf, zero, nullptr, FILE_BEGIN);
+                SetEndOfFile(hf);
+                ok = fn_dump(GetCurrentProcess(), GetCurrentProcessId(), hf, 0x00001000u, nullptr, nullptr, nullptr) != 0;
+                if (!ok) retry_err = GetLastError();
+            }
+            LARGE_INTEGER size{};
+            GetFileSizeEx(hf, &size);
             CloseHandle(hf);
+            if (!ok || size.QuadPart == 0) DeleteFileW(dmp_path); // unusable, and it would take a real dump's place
+            std::snprintf(note, kNoteCap, "MiniDump: %s bytes=%lld exception=%d first_error=0x%08lX retry_error=0x%08lX\r\n",
+                          ok ? "ok" : "failed", static_cast<long long>(size.QuadPart), with_exception ? 1 : 0,
+                          first_err, retry_err);
+            trace_minidump_result(trace_file_path, note);
         }
 
         // Keep newest 3 minidumps
@@ -1199,6 +1247,12 @@ private:
         if (hFind != INVALID_HANDLE_VALUE) {
             do {
                 if ((s_scratch.fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+                if (s_scratch.fd.nFileSizeLow == 0u && s_scratch.fd.nFileSizeHigh == 0u) {
+                    // Older versions left empty dumps: they must not count as one of the three newest.
+                    std::swprintf(s_scratch.delp, MAX_PATH, L"%s\\%s", dump_dir, s_scratch.fd.cFileName);
+                    DeleteFileW(s_scratch.delp);
+                    continue;
+                }
                 if (cnt < 16u) {
                     wcsncpy_s(ents[cnt].name, s_scratch.fd.cFileName, _TRUNCATE);
                     ents[cnt].ft = (static_cast<uint64_t>(s_scratch.fd.ftLastWriteTime.dwHighDateTime) << 32) |

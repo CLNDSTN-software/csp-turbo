@@ -16,7 +16,9 @@
 #include "../src/history_journal.hpp"
 #include "../src/clip_splicer.hpp"
 #include "../src/empty_layer_eye.hpp"
+#include "../src/shift_line_pressure.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -119,6 +121,63 @@ __declspec(noinline) inline uint64_t trigger_real_stack_overflow(uint64_t depth)
     return scratch[0] + trigger_real_stack_overflow(depth + 1u) + 1u;
 }
 
+// Paths of every file in `dir` that matches `pattern`.
+inline std::vector<std::wstring> list_files(const std::wstring& dir, const std::wstring& pattern) {
+    std::vector<std::wstring> out;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\" + pattern).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) out.push_back(dir + L"\\" + fd.cFileName);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
+
+inline bool write_file_bytes(const std::wstring& path, const std::string& bytes) noexcept {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0u;
+    const bool ok = bytes.empty() || (WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &wr, nullptr) != 0);
+    CloseHandle(h);
+    return ok && wr == bytes.size();
+}
+
+// Reads the exception stream (type 6) of a minidump: thread id and exception code. False when the file is no dump.
+inline bool read_minidump_exception(const std::string& dmp, uint32_t* out_tid, uint32_t* out_code) noexcept {
+    auto u32 = [&](size_t off) noexcept -> uint32_t {
+        uint32_t v = 0u;
+        if (off + 4u <= dmp.size()) std::memcpy(&v, dmp.data() + off, 4u);
+        return v;
+    };
+    if (dmp.size() < 32u || dmp.compare(0, 4, "MDMP") != 0) return false;
+    const uint32_t n_streams = u32(8), dir = u32(12);
+    for (uint32_t i = 0; i < n_streams && i < 64u; ++i) {
+        const size_t ent = static_cast<size_t>(dir) + static_cast<size_t>(i) * 12u; // type, size, position
+        if (u32(ent) != 6u) continue;
+        const uint32_t pos = u32(ent + 8u);
+        if (pos == 0u || static_cast<size_t>(pos) + 12u > dmp.size()) return false;
+        *out_tid  = u32(pos);
+        *out_code = u32(static_cast<size_t>(pos) + 8u);
+        return true;
+    }
+    return false;
+}
+
+inline int minidump_test_filter(EXCEPTION_POINTERS* ep, const wchar_t* trace_path) noexcept {
+    VersionAndTraceManager::write_minidump_for_test(ep, trace_path);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+__declspec(noinline) inline void raise_and_dump(uint32_t code, const wchar_t* trace_path) noexcept {
+    __try {
+        RaiseException(code, 0u, 0u, nullptr);
+    } __except (minidump_test_filter(GetExceptionInformation(), trace_path)) {
+    }
+}
+
+template <class V>
+inline void put_at(uint8_t* base, size_t off, V v) noexcept { std::memcpy(base + off, &v, sizeof(v)); }
+
 static RunningFileHistoryEngine* s_c4_child_eng = nullptr;
 static void __cdecl c4_child_emergency_cb(uint32_t /*exc_code*/, HANDLE crash_file) noexcept {
     if (s_c4_child_eng) {
@@ -164,9 +223,16 @@ inline int maybe_run_crash_child_from_cmdline() {
     const std::wstring vtrace_path = child_dir + L"\\version_trace.log";
     const std::wstring pend_path = child_dir + L"\\pending_update.json";
     VersionAndTraceManager::set_crash_trace_path_override(trace_path.c_str(), guard_path.c_str(), vtrace_path.c_str(), pend_path.c_str());
-    VersionAndTraceManager::set_minidump_enabled(false);
+    VersionAndTraceManager::set_minidump_enabled(child_case == L"C8"); // C8 is the one that checks the dump
     CrashShieldRegistry::get().configure(true, 1u);
     FatalCrashLatch::reset_for_tests();
+
+    if (child_case == L"C8") {
+        // Real AV with minidumps on, through the same handler as in Clip Studio
+        VersionAndTraceManager::install_crash_handlers();
+        trigger_real_null_deref_av();
+        return 3;
+    }
 
     if (child_case == L"C1") {
         // Real AV + active HistoryJournalStore keeping clean_exit = 0
@@ -767,6 +833,361 @@ inline int run_crash_hardening_tests(const char* argv0) {
         UnregisterClassW(kCls, GetModuleHandleW(nullptr));
     }
 
+    // T9: a crash dump that a debugger can open (every dump used to be 0 bytes)
+    {
+        const std::wstring t9_dir = test_root + L"\\t9";
+        const std::wstring trace  = t9_dir + L"\\crash_trace.log";
+        history_util::ensure_directory_recursive(t9_dir);
+        // Three empty dumps from older versions, newer than the real one, must not push it out.
+        const std::wstring old_real = t9_dir + L"\\csp_turbo_crash_1_real.dmp";
+        chk(write_file_bytes(old_real, "MDMP-old") && set_file_mtime_past_sec(old_real, 600), "T9 setup real dump");
+        for (int i = 0; i < 3; ++i) {
+            chk(write_file_bytes(t9_dir + L"\\csp_turbo_crash_2_empty" + std::to_wstring(i) + L".dmp", ""), "T9 setup empty dump");
+        }
+        raise_and_dump(0xE0C0DE01u, trace.c_str());
+        const auto dumps = list_files(t9_dir, L"csp_turbo_crash_" + std::to_wstring(GetCurrentProcessId()) + L"_*.dmp");
+        chk(dumps.size() == 1u, "T9 one dump written");
+        const std::string dmp = dumps.empty() ? std::string{} : read_text_file_u8(dumps[0]);
+        chk(dmp.compare(0, 4, "MDMP") == 0, "T9 dump starts with MDMP");
+        uint32_t tid = 0u, code = 0u;
+        chk(read_minidump_exception(dmp, &tid, &code), "T9 dump holds an exception stream");
+        chk(tid == GetCurrentThreadId() && code == 0xE0C0DE01u, "T9 exception stream names this thread and code");
+        chk(GetFileAttributesW(old_real.c_str()) != INVALID_FILE_ATTRIBUTES, "T9 empty dumps do not push out a real one");
+        chk(list_files(t9_dir, L"csp_turbo_crash_2_empty*.dmp").empty(), "T9 empty dumps are removed");
+        chk(read_text_file_u8(trace).find("MiniDump: ok") != std::string::npos, "T9 trace names the dump result");
+    }
+
+    // T10/T11: brush packets without a stroke. FakeCsp behaves like Clip Studio's brush tool: MouseDown begins
+    // every stroke of the pool, MouseUp ends them, and a drag on an ended stroke is counted as a crash.
+    {
+        struct FakeCsp {
+            struct Ref { void* p; void* ctl; };
+            alignas(16) uint8_t strokes[4][0x160]{};
+            alignas(16) uint8_t predicted_strokes[4][0x160]{};
+            Ref   pool[4]{};
+            Ref   predicted_pool[4]{};
+            void* vec[3]{};
+            void* predicted_vec[3]{};
+            void* pool_ptr           = vec;           // the two globals in the exe
+            void* predicted_pool_ptr = predicted_vec;
+            alignas(16) uint8_t tool[0x400]{};
+            alignas(16) uint8_t other_tool[0x400]{};
+            alignas(16) uint8_t ctx[0x480]{};
+            alignas(16) uint8_t canvas[0x300]{};
+            alignas(16) uint8_t other_canvas[0x300]{};
+            alignas(16) uint8_t view[0x20]{};
+            alignas(16) uint8_t ev[0x100]{};
+            double  prev_pt[4]{ 10.0, 10.0, 0.0, 0.0 };
+            void*   prev_vec[2]{ prev_pt, prev_pt + 4 };
+            int32_t shift_id     = 0x64;
+            int     vector       = 0; // its address stands for a begun vector stroke
+            int32_t down_answer  = 1;
+            int     downs = 0, drags = 0, ups = 0, crashes = 0, cleanups = 0, captures_released = 0;
+            ShiftLinePressureEngine eng;
+
+            FakeCsp() {
+                for (int i = 0; i < 4; ++i) {
+                    pool[i]           = { strokes[i], nullptr };
+                    predicted_pool[i] = { predicted_strokes[i], nullptr };
+                }
+                set_entries(1);
+                put_at<void*>(canvas, 0x2D8, prev_vec);
+                put_at<void*>(other_canvas, 0x2D8, prev_vec);
+                put_at<int32_t>(tool, 0x268, 1); // as after any finished stroke
+                put_at<int32_t>(tool, 0x278, 1);
+                put_at<int32_t>(ctx, 0x3FC, 1);
+                eng.set_stroke_pool(reinterpret_cast<uintptr_t>(&pool_ptr), reinterpret_cast<uintptr_t>(&predicted_pool_ptr), 1u);
+                packet(20.0, 20.0, 0.5);
+            }
+            void set_entries(int n) noexcept {
+                vec[0] = pool;                     vec[1] = pool + n;           vec[2] = pool + 4;
+                predicted_vec[0] = predicted_pool; predicted_vec[1] = predicted_pool + n; predicted_vec[2] = predicted_pool + 4;
+            }
+            void begin(int i, bool on = true) noexcept { put_at<void*>(strokes[i], 0x18, on ? &vector : nullptr); }
+            void begin_predicted(int i, bool on = true) noexcept { put_at<void*>(predicted_strokes[i], 0x18, on ? &vector : nullptr); }
+            void shift(bool on) noexcept {
+                put_at<void*>(ctx, 0x130, on ? static_cast<void*>(&shift_id) : nullptr);
+                put_at<void*>(ctx, 0x138, on ? static_cast<void*>(&shift_id + 1) : nullptr);
+            }
+            void packet(double x, double y, double pressure, void* cv = nullptr) noexcept {
+                put_at<void*>(ev, 0x00, ctx);
+                put_at<void*>(ev, 0x10, view);
+                put_at<void*>(ev, 0x20, cv ? cv : canvas);
+                put_at<double>(ev, 0x80, x);
+                put_at<double>(ev, 0x88, y);
+                put_at<double>(ev, 0xA0, pressure);
+                put_at<int32_t>(ev, 0xB8, 2); // pen
+            }
+            int entries() const noexcept { return static_cast<int>(static_cast<Ref*>(vec[1]) - static_cast<Ref*>(vec[0])); }
+            int32_t csp_down() noexcept {
+                ++downs;
+                if (down_answer != 0) for (int i = 0; i < entries(); ++i) begin(i);
+                return down_answer;
+            }
+            void csp_drag() noexcept {
+                ++drags;
+                for (int i = 0; i < entries(); ++i) if (!detail::read_at<void*>(strokes[i], 0x18)) ++crashes;
+            }
+            void csp_up() noexcept {
+                ++ups;
+                for (int i = 0; i < entries(); ++i) begin(i, false);
+            }
+            // The three detours, as in dllmain.cpp.
+            int32_t down(ShiftLinePressureConfig cfg = {}) noexcept {
+                if (eng.try_begin_deferred_shift_down(tool, ev, 0.0, 0.0, cfg.enabled)) return 1;
+                eng.on_csp_mouse_down(ev);
+                const int32_t h = csp_down();
+                eng.on_csp_mouse_down_end();
+                eng.note_mouse_down_result(&h);
+                return h;
+            }
+            void drag(double screen_x, ShiftLinePressureConfig cfg = {}, void* t = nullptr) noexcept {
+                if (eng.route_brush_drag(t ? t : tool, ev, screen_x, 0.0, 24.0, cfg,
+                                         [&](const ShiftLineDeferredCommit&) noexcept { return csp_down(); },
+                                         [&]() noexcept { ++cleanups; })) {
+                    return;
+                }
+                csp_drag();
+            }
+            void up(ShiftLinePressureConfig cfg = {}, void* t = nullptr) {
+                int32_t end_capture = 0;
+                const auto r = eng.route_brush_up(
+                    t ? t : tool, ev, &end_capture, cfg,
+                    [&](const ShiftLineDeferredCommit&) noexcept { return csp_down(); },
+                    [&](const ShiftLineDeferredCommit&) { csp_up(); end_capture = 1; },
+                    [&]() noexcept { ++cleanups; });
+                if (r == ShiftLinePressureEngine::UpRoute::Forward) { csp_up(); end_capture = 1; }
+                captures_released += end_capture;
+            }
+            BrushStrokeCheck check(BrushPacket p) const noexcept {
+                return detail::check_brush_stroke_seh(p, tool, ev, reinterpret_cast<uintptr_t>(&pool_ptr),
+                                                      reinterpret_cast<uintptr_t>(&predicted_pool_ptr));
+            }
+        };
+        const ShiftLinePressureConfig off{ false };
+        using Cause = LostPressCause;
+
+        // Runs one held-back Shift press that `lose` ends without a stroke, then a normal stroke.
+        auto lost_press = [&](const char* name, Cause cause, auto&& lose) {
+            auto f = std::make_unique<FakeCsp>();
+            char msg[160]{};
+            auto check = [&](bool cond, const char* what) {
+                std::snprintf(msg, sizeof(msg), "T10 %s: %s", name, what);
+                chk(cond, msg);
+            };
+            f->shift(true);
+            check(f->down() == 1 && f->eng.has_deferred() && f->downs == 0, "Shift press is held back");
+            f->drag(1.0);
+            lose(*f);
+            const int downs_after = f->downs;
+            f->packet(60.0, 60.0, 0.6);
+            for (int i = 0; i < 5; ++i) f->drag(100.0);
+            check(f->drags == 0 && f->ups == 0 && f->captures_released == 0, "drags do not reach Clip Studio");
+            f->up();
+            check(f->drags == 0 && f->ups == 0 && f->downs == downs_after, "MouseUp does not reach Clip Studio");
+            check(f->captures_released == 1 && f->cleanups >= 1, "capture is released once and our state is cleaned up");
+            check(!f->eng.swallowing_until_up() && !f->eng.has_deferred(), "nothing is left over after the MouseUp");
+            const auto st = f->eng.stats();
+            check(st.last_lost_cause == cause && st.lost_presses[static_cast<size_t>(cause)] == 1u, "cause is recorded");
+            check(st.swallowed_drags >= 5u && st.swallowed_ups == 1u, "swallowed packets are counted");
+            f->shift(false);
+            f->down_answer = 1;
+            f->down();
+            f->drag(200.0);
+            f->drag(300.0);
+            f->up();
+            check(f->drags == 2 && f->ups == 1 && f->captures_released == 2 && f->crashes == 0, "the next stroke works");
+        };
+        lost_press("replay refused", Cause::ReplayFailed, [&](FakeCsp& f) { f.down_answer = 0; f.drag(100.0); });
+        lost_press("other tool", Cause::OtherTool, [&](FakeCsp& f) {
+            put_at<int32_t>(f.other_tool, 0x268, 1);
+            f.drag(1.0, {}, f.other_tool);
+        });
+        lost_press("other canvas", Cause::OtherCanvas, [&](FakeCsp& f) { f.packet(30.0, 30.0, 0.5, f.other_canvas); f.drag(1.0); });
+        lost_press("settings changed", Cause::SettingsChanged, [&](FakeCsp& f) { chk(f.eng.cancel_deferred(), "T10 cancel"); });
+        lost_press("setting off in a drag", Cause::SettingsChanged, [&](FakeCsp& f) { f.drag(1.0, off); });
+        lost_press("canvas closed", Cause::CanvasClosed, [&](FakeCsp& f) { f.eng.on_canvas_model_destroyed(f.canvas); });
+
+        // The same endings when the MouseUp is the first packet to notice.
+        auto lost_at_up = [&](const char* name, Cause cause, auto&& last_up) {
+            auto f = std::make_unique<FakeCsp>();
+            f->shift(true);
+            f->down();
+            last_up(*f);
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg), "T10 %s at MouseUp: swallowed, capture released, nothing left over", name);
+            chk(f->ups == 0 && f->crashes == 0 && f->captures_released == 1 && f->cleanups == 1 &&
+                !f->eng.swallowing_until_up() && !f->eng.has_deferred() && f->eng.stats().last_lost_cause == cause, msg);
+        };
+        lost_at_up("replay refused", Cause::ReplayFailed, [&](FakeCsp& f) { f.down_answer = 0; f.up(); });
+        lost_at_up("other tool", Cause::OtherTool, [&](FakeCsp& f) { f.up({}, f.other_tool); });
+        lost_at_up("other canvas", Cause::OtherCanvas, [&](FakeCsp& f) { f.packet(1.0, 1.0, 0.0, f.other_canvas); f.up(); });
+        lost_at_up("setting off", Cause::SettingsChanged, [&](FakeCsp& f) { f.up(off); });
+
+        {
+            auto f = std::make_unique<FakeCsp>();
+            chk(!f->eng.cancel_deferred() && !f->eng.swallowing_until_up(), "T10 cancel with nothing held back changes nothing");
+            f->down();
+            f->eng.cancel_deferred();
+            f->drag(50.0);
+            f->up();
+            chk(f->drags == 1 && f->ups == 1 && f->cleanups == 0, "T10 a settings change does not touch a normal stroke");
+
+            f->shift(true);
+            f->down();
+            f->eng.cancel_deferred();
+            f->shift(false);
+            f->down(); // the MouseUp never came
+            f->drag(60.0);
+            f->up();
+            chk(f->drags == 2 && f->ups == 2 && f->crashes == 0, "T10 a fresh MouseDown ends the swallowing");
+        }
+        {
+            auto f = std::make_unique<FakeCsp>();
+            f->shift(true);
+            f->down();
+            f->drag(1.0);
+            f->up();
+            chk(f->downs == 1 && f->ups == 1 && f->drags == 0 && f->captures_released == 1 && f->cleanups == 0,
+                "T10 a normal Shift line passes through");
+            f->down();
+            f->drag(100.0);
+            f->drag(120.0);
+            f->up();
+            chk(f->downs == 2 && f->drags == 2 && f->ups == 2 && f->crashes == 0 && f->cleanups == 0,
+                "T10 a Shift press that turns into a drag passes through");
+        }
+        {
+            // After a hot reload the new DLL knows nothing of the held-back press: only the stroke check is left.
+            auto f = std::make_unique<FakeCsp>();
+            static std::string s_log;
+            s_log.clear();
+            f->eng.set_guard_log_fn(+[](const char* line) noexcept { s_log += line; s_log += '\n'; });
+            for (int i = 0; i < 4; ++i) f->drag(100.0);
+            f->up();
+            const auto st = f->eng.stats();
+            chk(f->drags == 0 && f->ups == 0 && f->captures_released == 1 && st.guard_drags == 4u && st.guard_ups == 1u,
+                "T10 packets of a press from before a hot reload are stopped");
+            chk(std::count(s_log.begin(), s_log.end(), '\n') == 1 && s_log.find("guard_drag cause=none") != std::string::npos &&
+                s_log.find("begun=0/1") != std::string::npos, "T10 one log line names the site and the pool");
+            char line[512]{};
+            f->eng.format_guard_line(line, sizeof(line), "crash");
+            chk(std::strstr(line, "last(up ") != nullptr && std::strstr(line, "n(drag=4 up=1") != nullptr &&
+                std::strstr(line, "check=on") != nullptr, "T10 the crash line holds the last packet and the counters");
+            f->down();
+            f->drag(1.0);
+            f->up();
+            chk(f->drags == 1 && f->ups == 1 && f->crashes == 0, "T10 the stroke after it works");
+            put_at<int32_t>(f->tool, 0x268, 4); // shaping a finished stroke
+            f->drag(1.0);
+            f->up();
+            chk(f->drags == 2 && f->ups == 2, "T10 hold-to-shape passes through");
+        }
+
+        // T11: the check itself
+        {
+            auto f = std::make_unique<FakeCsp>();
+            auto drag = [&]() { return f->check(BrushPacket::Drag); };
+            auto up   = [&]() { return f->check(BrushPacket::Up); };
+            auto put_tool = [&](size_t off_, int32_t v) { put_at<int32_t>(f->tool, off_, v); };
+            auto put_ev   = [&](size_t off_, int32_t v) { put_at<int32_t>(f->ev, off_, v); };
+            auto put_ctx  = [&](size_t off_, int32_t v) { put_at<int32_t>(f->ctx, off_, v); };
+
+            chk(drag().missing && up().missing && drag().known, "T11 ended stroke is missing");
+            f->begin(0);
+            chk(!drag().missing && !up().missing && drag().begun == 1u, "T11 begun stroke is not missing");
+
+            f->set_entries(3);
+            chk(drag().missing && drag().begun == 1u && drag().entries == 3u, "T11 one null of three stops a drag");
+            chk(!up().missing, "T11 MouseUp still finishes the stroke that was begun");
+            f->begin(1); f->begin(2);
+            chk(!drag().missing && !up().missing, "T11 three begun strokes pass");
+
+            // Points from the input filter (tool+70h)
+            put_at<void*>(f->tool, 0x70, f->view);
+            f->begin(2, false);
+            chk(!drag().missing && !up().missing, "T11 with a filter one begun stroke is enough");
+            f->begin(0, false); f->begin(1, false);
+            chk(drag().missing && up().missing, "T11 with a filter nothing begun is missing");
+            put_ev(0xC0, 1); put_tool(0x198, 1);
+            chk(!drag().missing, "T11 predicted drags with a filter never touch a stroke");
+            put_at<void*>(f->tool, 0x70, nullptr);
+
+            // Predicted drags use the second pool
+            f->set_entries(1);
+            chk(drag().missing && drag().predicted, "T11 predicted drag on an ended stroke is missing");
+            f->begin_predicted(0);
+            chk(!drag().missing, "T11 predicted drag on a begun stroke passes");
+            f->begin_predicted(0, false);
+            put_ctx(0x3CC, 2);
+            chk(!drag().missing, "T11 predicted drags that draw nothing pass");
+            put_ctx(0x3CC, 0);
+            put_tool(0x198, 0);
+            chk(!drag().missing, "T11 a tool without prediction returns by itself");
+            put_tool(0x198, 1);
+            f->predicted_pool[0].p = nullptr;
+            chk(!drag().missing, "T11 an absent predicted stroke is skipped by Clip Studio");
+            f->predicted_pool[0].p = f->predicted_strokes[0];
+            {
+                // Losing a predicted packet must not end the real stroke.
+                f->begin(0);
+                f->drag(1.0);
+                chk(f->drags == 0 && f->cleanups == 0, "T11 a stopped predicted drag leaves the real stroke alone");
+                f->begin(0, false);
+            }
+            put_ev(0xC0, 0); put_tool(0x198, 0);
+
+            for (int mode = 0; mode <= 6; ++mode) {
+                put_tool(0x268, mode);
+                const bool shaping = mode >= 2 && mode <= 5;
+                char msg[96]{};
+                std::snprintf(msg, sizeof(msg), "T11 hold-to-shape mode %d", mode);
+                chk(drag().missing == !shaping && up().missing == !shaping, msg);
+            }
+            // MouseDrag refreshes the tool's copy from the tool context first, MouseUp does not.
+            put_tool(0x268, 4);
+            put_ctx(0x3FC, 0);
+            chk(drag().missing && !up().missing, "T11 drag follows the tool context, MouseUp the tool");
+            put_ctx(0x3FC, 1); put_tool(0x278, 0);
+            chk(!drag().missing && up().missing, "T11 the same the other way round");
+            put_tool(0x278, 1); put_tool(0x268, 1);
+
+            // Unknown is never missing
+            f->set_entries(0);
+            chk(!drag().missing && !drag().known && !up().missing, "T11 empty pool is unknown");
+            f->set_entries(1);
+            f->pool_ptr = nullptr;
+            chk(!drag().missing && !up().missing, "T11 no pool yet is unknown");
+            f->pool_ptr = reinterpret_cast<void*>(0x10);
+            chk(!drag().missing && !up().missing, "T11 unreadable pool is unknown");
+            f->pool_ptr = f->vec;
+            f->pool[0].p = reinterpret_cast<void*>(0x10);
+            chk(!drag().missing && !up().missing, "T11 unreadable stroke is unknown");
+            f->pool[0].p = nullptr;
+            chk(drag().missing, "T11 an absent stroke object crashes a drag too");
+            f->pool[0].p = f->strokes[0];
+            chk(!detail::check_brush_stroke_seh(BrushPacket::Drag, f->tool, f->ev, 0u, 0u).missing, "T11 check off");
+            chk(!detail::check_brush_stroke_seh(BrushPacket::Drag, nullptr, f->ev, 1u, 1u).missing, "T11 no tool");
+            put_at<void*>(f->ev, 0x10, nullptr);
+            chk(!drag().missing && !up().missing, "T11 no canvas view: Clip Studio returns by itself");
+            f->packet(1.0, 1.0, 0.5);
+            put_at<void*>(f->ev, 0x20, nullptr);
+            chk(drag().missing && !up().missing, "T11 no canvas model: only MouseUp returns by itself");
+
+            std::vector<uint8_t> other_exe(4096, 0u);
+            chk(!detail::brush_stroke_sites_match_seh(nullptr) && !detail::brush_stroke_sites_match_seh(other_exe.data()),
+                "T11 another Clip Studio build turns the check off");
+            int finished = 0;
+            static int* s_finished = nullptr;
+            s_finished = &finished;
+            auto orig = +[](void*, void*) { ++*s_finished; };
+            f->eng.detour_csp_finish_points(orig, nullptr, nullptr);
+            chk(finished == 0, "T11 FinishPoints without a stroke returns");
+            f->eng.detour_csp_finish_points(orig, f->strokes[0], nullptr);
+            chk(finished == 1, "T11 FinishPoints with a stroke runs");
+        }
+    }
+
     // C1-C6: Isolated child-process real crashes (CREATE_NO_WINDOW, zero dialogs)
     struct ChildSpec {
         const wchar_t* name;
@@ -779,6 +1200,7 @@ inline int run_crash_hardening_tests(const char* argv0) {
         { L"C4", "[emergency_sidecar] flushed 1 tile(s)" },
         { L"C5", "0xC0000005" },
         { L"C6", "0xC0000374" },
+        { L"C8", "MiniDump: ok" },
     };
     for (const auto& sp : specs) {
         const std::wstring cdir = test_root + L"\\child_" + sp.name;
@@ -792,6 +1214,12 @@ inline int run_crash_hardening_tests(const char* argv0) {
         std::snprintf(label, sizeof(label), "%ls crash_trace.log contains '%s'", sp.name, sp.must_contain);
         chk(trace.find(sp.must_contain) != std::string::npos, label);
 
+        if (std::wcscmp(sp.name, L"C8") == 0) {
+            const auto dumps = list_files(cdir, L"csp_turbo_crash_*.dmp");
+            uint32_t tid = 0u, code = 0u;
+            chk(dumps.size() == 1u && read_minidump_exception(read_text_file_u8(dumps[0]), &tid, &code) && code == 0xC0000005u,
+                "C8 real crash left a dump with its exception");
+        }
         if (std::wcscmp(sp.name, L"C1") == 0) {
             HistoryJournalStore st_c1;
             std::string cerr;
@@ -887,7 +1315,7 @@ inline int run_crash_hardening_tests(const char* argv0) {
 
     del_tree_recursive(test_root);
     if (fails == 0) {
-        std::printf("  [PASS] Crash Hardening & Guaranteed Recovery Suite (T1-T8 + C1-C7 ALL 15 OK)\n");
+        std::printf("  [PASS] Crash Hardening & Guaranteed Recovery Suite (T1-T11 + C1-C8 ALL 19 OK)\n");
     } else {
         std::printf("  [FAIL] Crash Hardening Suite: %d failure(s)\n", fails);
     }
