@@ -190,7 +190,7 @@ Writing any tool setting calls Clip Studio Paint's native `PWToolManager::SetPar
 | `tool.area_scaling` | Read/Write | `0x13F6` | Boolean. |
 | `tool.tolerance` | Read/Write | `0x1400` | Number (Color margin / Tolerance). |
 | `tool.fill_anti_alias` | Read/Write | `0x140A` | Boolean (Fill anti-aliasing). |
-| `tool.prop.<id>` | Read/Write | `<id>` | Reads or writes any numeric Clip Studio Paint tool property ID (decimal or `0x` hex, such as `tool.prop.0x046B` for particle size). The ID is used exactly as written: up to v1.0.6 this table listed wrong IDs for eight settings (opacity was `0x0406`, which is hardness), so check scripts that use them. Automatically detects the holder type (`Int32`, `Uint32`, `Double`, `SLength`, or `RgbColor` as `#RRGGBB`). |
+| `tool.prop.<id>` | Read/Write | `<id>` | Reads or writes any numeric Clip Studio Paint tool property ID (decimal or `0x` hex, such as `tool.prop.0x046B` for particle size). The ID is used exactly as written: up to v1.0.6 this table listed wrong IDs for eight settings (opacity was `0x0406`, which is hardness), so check scripts that use them. Automatically detects the holder type (`Int32`, `Uint32`, `Double`, `SLength`, or `RgbColor` as `#RRGGBB`). The pen dynamics of a setting (the button beside brush size, density, opacity and so on) have an ID of their own, one higher in most cases, such as `tool.prop.0x03FD` for brush density. |
 
 ### Drawing color
 
@@ -641,6 +641,8 @@ set_state <state_key> = <expr>
 ```
 
 Writes any Read/Write `layer.*`, `tool.*`, `tool.prop.<id>`, `color.*`, `timeline.*`, or `view.*` state key directly into Clip Studio Paint and refreshes context. Supports `toggle`, `invert`, and `flip` on all boolean keys and `color.slot`.
+
+Pen dynamics are stored as `fx:1:` followed by a long hex text: which of pen pressure, tilt, velocity and random are on, their minimum values, and the curves. Record them or read them with `get_state` instead of writing them by hand, and keep the text whole. A text that is cut or changed is refused, and so are dynamics the current tool does not offer.
 
 Example:
 

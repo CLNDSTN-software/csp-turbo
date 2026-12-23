@@ -40,6 +40,7 @@
 // ============================================================================
 
 #include "auto_tool_switch.hpp"
+#include "csp_tool_dynamics.hpp"
 #include "csp_tool_prop_names.hpp"
 #include "config_and_stats.hpp"
 #include "csp_native_palette_host.hpp"
@@ -2097,7 +2098,7 @@ inline std::wstring format_block_plain_english(const ActionBlock& b) {
             }
             if (o.empty() && b.rhs.empty()) return L"If " + s + L" ...";
             if (b.rhs.empty()) return L"If " + s + L" " + o + L" ...";
-            return L"If " + s + L" " + o + L" \"" + b.rhs + L"\"" + case_sfx;
+            return L"If " + s + L" " + o + L" \"" + shown_state_value(b.rhs) + L"\"" + case_sfx;
         }
         case ActionBlockKind::ElseIf: {
             if (b.lhs.empty() && b.op.empty() && b.rhs.empty()) return L"Otherwise, if (pick condition...)";
@@ -2109,7 +2110,7 @@ inline std::wstring format_block_plain_english(const ActionBlock& b) {
             }
             if (o.empty() && b.rhs.empty()) return L"Otherwise, if " + s + L" ...";
             if (b.rhs.empty()) return L"Otherwise, if " + s + L" " + o + L" ...";
-            return L"Otherwise, if " + s + L" " + o + L" \"" + b.rhs + L"\"" + case_sfx;
+            return L"Otherwise, if " + s + L" " + o + L" \"" + shown_state_value(b.rhs) + L"\"" + case_sfx;
         }
         case ActionBlockKind::Else:
             return L"Otherwise (if the rule above didn't match)";
@@ -2132,7 +2133,7 @@ inline std::wstring format_block_plain_english(const ActionBlock& b) {
             }
             if (o.empty() && b.rhs.empty()) return L"While " + s + L" ...";
             if (b.rhs.empty()) return L"While " + s + L" " + o + L" ...";
-            return L"While " + s + L" " + o + L" \"" + b.rhs + L"\"";
+            return L"While " + s + L" " + o + L" \"" + shown_state_value(b.rhs) + L"\"";
         }
         case ActionBlockKind::UndoGroup:
             if (b.lhs.empty()) return L"Group into one Undo step";
@@ -2208,7 +2209,7 @@ inline std::wstring format_block_plain_english(const ActionBlock& b) {
             }
             if (o.empty() && b.rhs.empty()) return std::wstring(kw) + s + L" ...";
             if (b.rhs.empty()) return std::wstring(kw) + s + L" " + o + L" ...";
-            return std::wstring(kw) + s + L" " + o + L" \"" + b.rhs + L"\"" + case_sfx;
+            return std::wstring(kw) + s + L" " + o + L" \"" + shown_state_value(b.rhs) + L"\"" + case_sfx;
         }
         case ActionBlockKind::GetState: {
             const std::wstring vn = strip_var_sigil(b.rhs);
@@ -2221,6 +2222,9 @@ inline std::wstring format_block_plain_english(const ActionBlock& b) {
             if (b.lhs.empty() && b.rhs.empty()) return rec_pfx + L"Set CSP state";
             if (b.rhs.empty()) return rec_pfx + L"Set " + friendly_subject(b.lhs) + L" = ...";
             if (b.lhs.empty()) return rec_pfx + L"Set state = " + b.rhs;
+            if (is_tool_fx_value(b.rhs)) {
+                return rec_pfx + L"Set " + tool_fx_subject(friendly_subject(b.lhs)) + L": " + shown_state_value(b.rhs);
+            }
             return rec_pfx + L"Set " + friendly_subject(b.lhs) + L" = " + b.rhs;
         case ActionBlockKind::RestorePreviousTool: {
             const std::wstring sb = trim_w(b.lhs);
@@ -2796,6 +2800,11 @@ inline std::vector<ScriptDiagnostic> validate_script(const std::wstring& script)
                     const size_t eq = rest.find(L'=');
                     if (eq == std::wstring::npos || trim_w(rest.substr(0, eq)).empty() || trim_w(rest.substr(eq + 1)).empty()) {
                         push_diag(true, L"Expected 'set_state <state> = <value>', e.g.: set_state tool.brush_size = 15");
+                    } else if (is_tool_fx_value(rest.substr(eq + 1))) {
+                        ToolFx f{};
+                        if (const wchar_t* why = decode_tool_fx(rest.substr(eq + 1), f)) {
+                            push_diag(true, std::wstring(L"Pen dynamics cannot be used: ") + why + L".");
+                        }
                     }
                 } else if (kw == L"set" || kw == L"let") {
                     const size_t eq = rest.find(L'=');
@@ -3805,7 +3814,10 @@ public:
         bool now_recording = false;
         bool should_save = false;
         std::vector<ExpandedAutoAction> save_copy;
-        if (is_recording_fast()) rec_flush_pending(); // a change made just before Stop still counts
+        if (is_recording_fast()) { // a change made just before Stop still counts
+            rec_flush_pending();
+            rec_log_flush(true);
+        }
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (recorder_.active) {
@@ -3912,7 +3924,10 @@ public:
         const bool is_internal = internal_selecting_layer_.load(std::memory_order_acquire);
         // A selection a command or an action makes is part of that step, not one of its own.
         const bool rec_layer = !is_internal && rec_ready() && rec_scope_.depth == 0 && in_action_exec_.load(std::memory_order_relaxed) == 0;
-        if (rec_layer) rec_flush_pending();
+        if (rec_layer) {
+            rec_flush_pending();
+            rec_log_flush(true);
+        }
         {
             std::lock_guard<std::mutex> lk(mtx_);
             const bool rec_active = (rec_layer && recorder_.active && !recorder_.paused);
@@ -4142,6 +4157,7 @@ public:
     void rec_flush_pending() {
         rec_check_tool(false);
         rec_poll_changes();
+        rec_log_flush(false);
     }
 
     bool on_csp_command_enter(uint32_t evt_id) noexcept {
@@ -4308,9 +4324,32 @@ public:
         if (sh && IsWindow(sh)) PostMessageW(sh, WM_APP + 0x73, 0, 0);
     }
 
+    // Dragging a slider or a curve point changes one step many times a second: the log gets the first value, then at most
+    // one line a second, and always the last value.
+    void rec_log_step(size_t idx, const std::wstring& key, std::wstring line) {
+        const uint64_t now = GetTickCount64();
+        if (idx == rec_log_idx_ && key == rec_log_key_ && now - rec_log_ms_ < 1000ULL) {
+            rec_log_wait_ = std::move(line);
+            return;
+        }
+        rec_log_flush(true);
+        log_action_event(L"REC", line);
+        rec_log_idx_ = idx;
+        rec_log_key_ = key;
+        rec_log_ms_  = now;
+    }
+    void rec_log_flush(bool now_please) {
+        if (rec_log_wait_.empty()) return;
+        const uint64_t now = GetTickCount64();
+        if (!now_please && now - rec_log_ms_ < 1000ULL) return;
+        log_action_event(L"REC", rec_log_wait_);
+        rec_log_wait_.clear();
+        rec_log_ms_ = now;
+    }
+
     // Shows and logs the step that was just added or changed.
     void rec_note_step(size_t idx) {
-        std::wstring text;
+        std::wstring text, key;
         size_t total = 0;
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -4318,9 +4357,10 @@ public:
             ActionBlock b = recorder_.captured[idx];
             b.recorded = false;
             text  = actions_dsl::format_block_plain_english(b);
+            key   = b.lhs;
             total = recorder_.captured.size();
         }
-        log_action_event(L"REC", std::to_wstring(idx + 1) + L": " + text);
+        rec_log_step(idx, key, std::to_wstring(idx + 1) + L": " + text);
         if (toast_enabled_.load(std::memory_order_relaxed)) show_subtle_toast(L"Rec (" + std::to_wstring(total) + L"): " + text);
         rec_refresh_ui();
     }
@@ -4438,6 +4478,14 @@ public:
         evt_rev_cache_[evt_id] = info;
     }
     void test_rec_tick() { rec_flush_pending(); }
+    void test_rec_tool_setting(const std::wstring& key, const std::wstring& val) { rec_push_tool_setting(key, val, GetTickCount64()); }
+    static void test_log(const std::wstring& msg) { log_action_event(L"TEST", msg); }
+    static size_t test_log_lines() { std::lock_guard<std::mutex> lk(action_log_mtx()); return action_log_pending().size(); }
+    static std::string test_last_log_line() {
+        std::lock_guard<std::mutex> lk(action_log_mtx());
+        return action_log_pending().empty() ? std::string() : action_log_pending().back();
+    }
+    static bool test_read_tool_fx(const uint8_t* exe_base, const uint8_t* holder, ToolFx& out) { return read_tool_fx_seh(exe_base, holder, out); }
     size_t test_rec_steps() const { std::lock_guard<std::mutex> lk(mtx_); return recorder_.captured.size(); }
     static uint32_t test_tool_prop_id(const std::wstring& key) {
         uint32_t id = 0u;
@@ -4473,8 +4521,12 @@ public:
             std::wstring val_str;
             if (!format_tool_prop_for_recording_seh(static_cast<uint32_t>(prop_id), holder, key, val_str) || key.empty() || val_str.empty()) {
                 const std::wstring nm = tool_prop_display_name(static_cast<uint32_t>(prop_id));
-                log_action_event(L"REC_SKIP", L"tool setting " + std::to_wstring(prop_id) + (nm.empty() ? L"" : (L" (" + nm + L")")) +
-                                              L" has a kind of value that cannot be stored");
+                if (prop_id != last_rec_skip_prop_ || now - last_rec_skip_log_ >= 1000ULL) {
+                    last_rec_skip_prop_ = prop_id;
+                    last_rec_skip_log_  = now;
+                    log_action_event(L"REC_SKIP", L"tool setting " + std::to_wstring(prop_id) + (nm.empty() ? L"" : (L" (" + nm + L")")) +
+                                                  L" has a kind of value that cannot be stored");
+                }
                 if (toast_enabled_.load(std::memory_order_relaxed) && now - last_rec_skip_toast_ > 2000ULL) {
                     last_rec_skip_toast_ = now;
                     show_subtle_toast(L"Rec: " + (nm.empty() ? std::wstring(L"this tool setting") : nm) + L" cannot be recorded");
@@ -4483,15 +4535,19 @@ public:
             }
             if (prop_id == 0x03E8) last_rec_brush_size_tick_ = now;
 
-            size_t idx = actions_dsl::ActionRecorder::kNoStep;
-            {
-                std::lock_guard<std::mutex> lk(mtx_);
-                idx = recorder_.record_state_set(key, val_str, now);
-            }
-            if (idx == actions_dsl::ActionRecorder::kNoStep) return;
-            if (rec_scope_.depth > 0) rec_scope_.tool_step = true;
-            rec_note_step(idx);
+            rec_push_tool_setting(key, val_str, now);
         } catch (...) {}
+    }
+
+    void rec_push_tool_setting(const std::wstring& key, const std::wstring& val, uint64_t now) {
+        size_t idx = actions_dsl::ActionRecorder::kNoStep;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            idx = recorder_.record_state_set(key, val, now);
+        }
+        if (idx == actions_dsl::ActionRecorder::kNoStep) return;
+        if (rec_scope_.depth > 0) rec_scope_.tool_step = true;
+        rec_note_step(idx);
     }
 
     // Hook callback from PWTimeLine::SetFrame (0x2062BB0) when not playing -> captures timeline scrubbing/frame jumps!
@@ -5388,11 +5444,12 @@ private:
         try {
             SYSTEMTIME st{};
             GetSystemTime(&st);
-            char u8[512]{};
-            WideCharToMultiByte(CP_UTF8, 0, msg.c_str(), -1, u8, sizeof(u8), nullptr, nullptr);
+            char u8[1024]{}; // 340 characters always fit; a longer text would leave the buffer without its end
+            const std::wstring shown = msg.size() > 340u ? msg.substr(0, 337) + L"..." : msg;
+            WideCharToMultiByte(CP_UTF8, 0, shown.c_str(), -1, u8, sizeof(u8), nullptr, nullptr);
             char t8[64]{};
             WideCharToMultiByte(CP_UTF8, 0, tag, -1, t8, sizeof(t8), nullptr, nullptr);
-            char line[640]{};
+            char line[1152]{};
             const int n = std::snprintf(line, sizeof(line), "[%04u-%02u-%02uT%02u:%02u:%02uZ] [%s] %s\n",
                                         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, t8, u8);
             if (n > 0) {
@@ -6157,6 +6214,42 @@ private:
         }
     }
 
+    // Pen dynamics: boost::any holder of shared_ptr<PWBrushEffectorSettings> (0x4B666E0). The fields are the ones
+    // PWBrushEffectorSettings::ToBlob 0x2E57FD0 saves; each curve is a PWBrushEffectorGraphData with its points at
+    // +0x60 and their count at +0x160. Read directly, so nothing in CSP runs for it.
+    static bool read_tool_fx_seh(const uint8_t* exe_base, const uint8_t* holder, ToolFx& out) noexcept {
+        out = {};
+        if (!exe_base || !holder || reinterpret_cast<uintptr_t>(holder) < 0x10000ULL) return false;
+        __try {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(exe_base);
+            if (*reinterpret_cast<const uintptr_t*>(holder) != base + 0x4B666E0ULL) return false;
+            const auto* fx = *reinterpret_cast<const uint8_t* const*>(holder + 0x08);
+            if (!fx || reinterpret_cast<uintptr_t>(fx) < 0x10000ULL ||
+                *reinterpret_cast<const uintptr_t*>(fx) != base + 0x4D5B090ULL) {
+                return false;
+            }
+            out.on           = *reinterpret_cast<const uint32_t*>(fx + 0x08);
+            out.offered      = *reinterpret_cast<const uint32_t*>(fx + 0x0C);
+            out.pressure_min = *reinterpret_cast<const int32_t*>(fx + 0x14);
+            out.tilt_min     = *reinterpret_cast<const int32_t*>(fx + 0x18);
+            out.tilt_max     = *reinterpret_cast<const int32_t*>(fx + 0x1C);
+            out.velocity_min = *reinterpret_cast<const int32_t*>(fx + 0x20);
+            out.random_min   = *reinterpret_cast<const int32_t*>(fx + 0x24);
+            for (int i = 0; i < 3; ++i) {
+                const auto* g = *reinterpret_cast<const uint8_t* const*>(fx + 0x28 + 0x10 * i);
+                if (!g) continue;
+                if (reinterpret_cast<uintptr_t>(g) < 0x10000ULL || *reinterpret_cast<const uintptr_t*>(g) != base + 0x4D26C38ULL) return false;
+                const int32_t n = *reinterpret_cast<const int32_t*>(g + 0x160);
+                if (n < 0 || n > kFxMaxCurvePoints) return false;
+                out.curve[i].count = n;
+                std::memcpy(out.curve[i].xy, g + 0x60, static_cast<size_t>(n) * 16u);
+            }
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
     static std::wstring format_tool_holder_val_str(const ToolHolderValPod& pod) {
         switch (pod.kind) {
             case ToolHolderKind::Int32:   return std::to_wstring(pod.i32);
@@ -6180,7 +6273,15 @@ private:
         out_key.clear();
         out_val.clear();
         ToolHolderValPod pod{};
-        if (!read_tool_holder_pod_seh(exe_base_, holder, pod)) return false;
+        if (!read_tool_holder_pod_seh(exe_base_, holder, pod)) {
+            ToolFx fx{};
+            if (!read_tool_fx_seh(exe_base_, holder, fx)) return false;
+            wchar_t kbuf[32]{};
+            std::swprintf(kbuf, 32, L"tool.prop.0x%X", pid);
+            out_key = kbuf;
+            out_val = encode_tool_fx(fx);
+            return !out_val.empty();
+        }
 
         switch (pid) {
             case 0x03E8u: out_key = L"tool.brush_size";       out_val = actions_dsl::format_num(pod.dbl); return true;
@@ -6226,9 +6327,12 @@ private:
         if (!call_get_main_tm_seh(tm) || !tm.ptr) return L"";
         const uint8_t* h = find_tool_prop_holder_on_tm_seh(tm.ptr, pid);
         ToolHolderValPod pod{};
+        ToolFx fx{};
         std::wstring res;
         if (h && read_tool_holder_pod_seh(exe_base_, h, pod)) {
             res = format_tool_holder_val_str(pod);
+        } else if (h && read_tool_fx_seh(exe_base_, h, fx)) {
+            res = encode_tool_fx(fx);
         } else if (h) {
             uint32_t raw_u = 0;
             if (read_dynamic_tool_prop_u32_seh(tm.ptr, pid, raw_u)) res = std::to_wstring(raw_u);
@@ -8758,6 +8862,101 @@ private:
         return ok;
     }
 
+    // Sets pen dynamics the way CSP's own dialog does (URBrushEffectorController 0x48BB70, 0x48BF20, 0x48C0E0, then
+    // 0x116C60B): the settings object the tool already owns is changed in place through CSP's setters, which keep each
+    // value in range, and the tool manager is told that this property changed. No object changes hands, except that
+    // GetEffector takes over the reference in `vdata`. Returns null on success, otherwise why nothing was set.
+    static const wchar_t* apply_tool_fx_seh(uint8_t* exe_base, void* tm_ptr, uint32_t pid, const ToolFx& f) noexcept {
+        if (!exe_base || !tm_ptr) return L"no tool is active";
+        struct Fn { uint64_t rva; uint8_t head[8]; };
+        static constexpr Fn kFns[] = {
+            { 0x2B11780ULL, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74 } }, // PWToolManager::GetActiveVData
+            { 0x118E200ULL, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C } }, // PWToolManager::GetEffector
+            { 0x2B21B40ULL, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C } }, // PWToolManager::NotifyPropEdited
+            { 0x2E58610ULL, { 0x40, 0x53, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x8B } }, // PWBrushEffectorSettings::SetOn
+            { 0x2E585B0ULL, { 0x45, 0x33, 0xC9, 0x81, 0xFA, 0x80, 0x00, 0x00 } }, // PWBrushEffectorSettings::SetMinimum
+            { 0x2E58570ULL, { 0xB8, 0x01, 0x00, 0x00, 0x00, 0x41, 0x83, 0xF8 } }, // PWBrushEffectorSettings::SetMaximum
+            { 0x252CFF0ULL, { 0x89, 0x91, 0x60, 0x01, 0x00, 0x00, 0x48, 0x63 } }, // PWBrushEffectorGraphData::SetPoints
+        };
+        using GetVDataFn  = void*(__fastcall*)(void* tm, BoostSharedPtr* out, int32_t shifted);
+        using GetFxFn     = int32_t(__fastcall*)(void* tm, int32_t pid, BoostSharedPtr* vdata, BoostSharedPtr* out);
+        using EditedFn    = void(__fastcall*)(void* tm, int32_t pid, int32_t shifted);
+        using SetOnFn     = void(__fastcall*)(void* fx, uint32_t source, int32_t on);
+        using SetLimitFn  = int32_t(__fastcall*)(void* fx, uint32_t source, int32_t percent);
+        using SetPointsFn = void(__fastcall*)(void* curve, int32_t count, const double* xy);
+        using IsPrevFn    = int32_t(__fastcall*)(int32_t pid);
+        using RefPrevFn   = void(__fastcall*)(void* tm);
+
+        BoostSharedPtr settings{ nullptr, nullptr };
+        const wchar_t* why = nullptr;
+        __try {
+            for (const Fn& fn : kFns) {
+                if (std::memcmp(exe_base + fn.rva, fn.head, sizeof(fn.head)) != 0) return L"this Clip Studio Paint version is not supported";
+            }
+            BoostSharedPtr vdata{ nullptr, nullptr };
+            reinterpret_cast<GetVDataFn>(exe_base + 0x2B11780ULL)(tm_ptr, &vdata, 0);
+            if (!vdata.ptr) return L"no tool is active";
+            if (reinterpret_cast<GetFxFn>(exe_base + 0x118E200ULL)(tm_ptr, static_cast<int32_t>(pid), &vdata, &settings) == 0 || !settings.ptr) {
+                why = L"the current tool has no such setting";
+            } else {
+                auto* fx = reinterpret_cast<uint8_t*>(settings.ptr);
+                const uintptr_t base = reinterpret_cast<uintptr_t>(exe_base);
+                const uint32_t offered = (*reinterpret_cast<const uintptr_t*>(fx) == base + 0x4D5B090ULL)
+                                             ? *reinterpret_cast<const uint32_t*>(fx + 0x0C) : 0u;
+                const uint32_t want = f.on & f.offered & kFxAllSources;
+                if ((want & ~offered) != 0u || offered == 0u) {
+                    why = L"the current tool does not offer these pen dynamics";
+                } else {
+                    const auto set_on    = reinterpret_cast<SetOnFn>(exe_base + 0x2E58610ULL);
+                    const auto set_min   = reinterpret_cast<SetLimitFn>(exe_base + 0x2E585B0ULL);
+                    const auto set_max   = reinterpret_cast<SetLimitFn>(exe_base + 0x2E58570ULL);
+                    const auto set_curve = reinterpret_cast<SetPointsFn>(exe_base + 0x252CFF0ULL);
+                    const int32_t minimum[4] = { f.pressure_min, f.tilt_min, f.velocity_min, f.random_min };
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t source = kFxPressure << i;
+                        if ((offered & source) == 0u) continue;
+                        set_on(fx, source, (want & source) ? 1 : 0); // makes the curve when there is none yet
+                        (void)set_min(fx, source, minimum[i]);
+                        if (source == kFxTilt) (void)set_max(fx, source, f.tilt_max);
+                        if (i == 3 || f.curve[i].count == 0) continue;
+                        void* curve = *reinterpret_cast<void* const*>(fx + 0x28 + 0x10 * i);
+                        if (curve && *reinterpret_cast<const uintptr_t*>(curve) == base + 0x4D26C38ULL) {
+                            set_curve(curve, f.curve[i].count, &f.curve[i].xy[0][0]);
+                        } else if (want & source) {
+                            why = L"Clip Studio Paint did not make the curve";
+                        }
+                    }
+                    reinterpret_cast<EditedFn>(exe_base + 0x2B21B40ULL)(tm_ptr, static_cast<int32_t>(pid), 0);
+                    if (reinterpret_cast<IsPrevFn>(exe_base + 0x2D344A0ULL)(static_cast<int32_t>(pid)) != 0) {
+                        reinterpret_cast<RefPrevFn>(exe_base + 0x2B24D40ULL)(tm_ptr);
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            why = L"Clip Studio Paint refused it";
+        }
+        release_sp_seh(settings);
+        return why;
+    }
+
+    bool set_tool_fx(uint32_t pid, const std::wstring& val, std::wstring& refusal) const noexcept {
+        ToolFx f{};
+        const wchar_t* why = decode_tool_fx(val, f);
+        if (!why) {
+            BoostSharedPtr tm{ nullptr, nullptr };
+            if (!exe_base_ || !g_sym_table.map_loaded() || !fn_get_main_tm_ || !call_get_main_tm_seh(tm) || !tm.ptr) {
+                why = L"no tool is active";
+            } else {
+                internal_setting_tool_prop_.store(true, std::memory_order_release);
+                why = apply_tool_fx_seh(exe_base_, tm.ptr, pid, f);
+                internal_setting_tool_prop_.store(false, std::memory_order_release);
+                release_sp_seh(tm);
+            }
+        }
+        if (why) refusal = why;
+        return why == nullptr;
+    }
+
     // Native CSP 5.2.1.0 PWToolManager::SetParameter<T> dispatcher (supports ALL tool properties + brush preview refresh!)
     bool set_tool_prop_by_id_521_seh(uint32_t pid, ToolHolderKind default_kind, const std::wstring& val_raw) const noexcept {
         if (!exe_base_ || !g_sym_table.map_loaded() || !fn_get_main_tm_ || pid == 0u) return false;
@@ -9117,6 +9316,7 @@ private:
         const std::wstring&       val_raw,
         actions_dsl::EvalContext* opt_ctx = nullptr
     ) {
+        state_refusal_.clear();
         const std::wstring k  = actions_dsl::lower_w(actions_dsl::strip_var_sigil(key_raw));
         std::wstring val      = actions_dsl::trim_w(val_raw);
         const std::wstring vl = actions_dsl::lower_w(val);
@@ -9147,7 +9347,7 @@ private:
             uint32_t pid = 0;
             ToolHolderKind def_kind = ToolHolderKind::Unknown;
             if (resolve_tool_prop_key(k, pid, def_kind)) {
-                ok = set_tool_prop_by_id_521_seh(pid, def_kind, val);
+                ok = is_tool_fx_value(val) ? set_tool_fx(pid, val, state_refusal_) : set_tool_prop_by_id_521_seh(pid, def_kind, val);
                 if (ok && opt_ctx) seed_live_tool_and_env_context(*opt_ctx);
             }
         } else if (k.rfind(L"color.", 0) == 0) {
@@ -10079,7 +10279,7 @@ private:
                 const std::wstring var = actions_dsl::strip_var_sigil(b.rhs);
                 const std::wstring val = ctx.lookup(key);
                 if (!var.empty()) ctx.vars[var] = val;
-                log.push_back(L"GET_STATE:" + key + L"->" + var + L"=" + val);
+                log.push_back(L"GET_STATE:" + key + L"->" + var + L"=" + shown_state_value(val));
             } else if (b.kind == ActionBlockKind::SetState) {
                 const std::wstring key = actions_dsl::strip_var_sigil(actions_dsl::interpolate_vars(b.lhs, ctx));
                 std::wstring val = actions_dsl::eval_expr(b.rhs, ctx);
@@ -10091,7 +10291,7 @@ private:
                         : ((cur == L"true" || cur == L"1" || cur == L"on") ? L"false" : L"true");
                 }
                 ctx.vars[key] = val;
-                log.push_back(L"SET_STATE:" + key + L"=" + val);
+                log.push_back(L"SET_STATE:" + key + L"=" + shown_state_value(val));
             } else if (b.kind == ActionBlockKind::SwitchSubTool) {
                 const std::wstring next_tool = actions_dsl::interpolate_vars(b.rhs, ctx);
                 const std::wstring cur_tool  = ctx.lookup(L"tool.name");
@@ -10295,14 +10495,19 @@ private:
                     ctx.vars[var] = val;
                     persist_if_global(var, val);
                 }
-                log_action_event(L"GET_STATE", key + L" -> $" + var + L" = " + val);
+                log_action_event(L"GET_STATE", key + L" -> $" + var + L" = " + shown_state_value(val));
             } else if (b.kind == ActionBlockKind::SetState) {
                 const std::wstring key      = actions_dsl::strip_var_sigil(actions_dsl::interpolate_vars(b.lhs, ctx));
                 const bool literal = b.recorded && actions_dsl::lower_w(key) == L"layer.name"; // "$1", "A + B" are names here
                 const std::wstring val_eval = literal ? actions_dsl::unquote_w(b.rhs) : actions_dsl::eval_expr(b.rhs, ctx);
                 step_ok = literal ? execute_layer_op_official(L"name", val_eval) : write_live_state_by_key(key, val_eval, &ctx);
-                log_action_event(step_ok ? L"SET_STATE_OK" : L"SET_STATE_FAIL", key + L" = " + val_eval);
-                if (!step_ok) fail_reason = L"Could not set CSP state: " + key + L" = " + val_eval;
+                const std::wstring shown = shown_state_value(val_eval);
+                log_action_event(step_ok ? L"SET_STATE_OK" : L"SET_STATE_FAIL", key + L" = " + shown);
+                if (!step_ok && is_tool_fx_value(val_eval)) {
+                    fail_reason = L"Could not set " + tool_fx_subject(actions_dsl::friendly_subject(key)) + L": " + state_refusal_;
+                } else if (!step_ok) {
+                    fail_reason = L"Could not set CSP state: " + key + L" = " + shown;
+                }
             } else if (b.kind == ActionBlockKind::PromptInput) {
                 const std::wstring vn = actions_dsl::strip_var_sigil(b.lhs);
                 const std::wstring ans = allow_prompts ? show_input_prompt_modal(b.rhs, b.op, query_csp_theme(exe_base_)) : b.op;
@@ -12067,6 +12272,7 @@ private:
               L"            tool.blend, tool.stabilization, tool.density, tool.hardness,\r\n"
               L"            tool.color_mixing, tool.post_correction, tool.vector_eraser,\r\n"
               L"            tool.enable_snap, tool.dual_brush, tool.tolerance, tool.prop.0x<ID>\r\n"
+              L"            Pen dynamics are recorded as tool.prop.0x<ID> = fx:1:... (keep that text whole)\r\n"
               L"  Color:    color.slot (Main/Sub/Transparent), color.is_transparent,\r\n"
               L"            color.main_hex (#RRGGBB), color.sub_hex (#RRGGBB)\r\n"
               L"  Timeline: timeline.frame, timeline.start_frame, timeline.end_frame, timeline.fps,\r\n"
@@ -14771,6 +14977,13 @@ private:
     bool                  rec_in_tool_select_ = false;
     DWORD                 rec_tid_ = 0u;
     uint64_t              last_rec_skip_toast_ = 0ULL;
+    uint64_t              last_rec_skip_log_   = 0ULL;
+    int32_t               last_rec_skip_prop_  = 0;
+    size_t                rec_log_idx_ = static_cast<size_t>(-1); // the step the log named last ...
+    std::wstring          rec_log_key_;
+    uint64_t              rec_log_ms_ = 0ULL;
+    std::wstring          rec_log_wait_;                 // ... and its newest value, not logged yet
+    std::wstring          state_refusal_;                // why the last write_live_state_by_key() was refused, when known
     const RecTestState*   rec_test_ = nullptr;
     std::vector<ToolHistoryEntry>                  tool_history_;
     std::unordered_map<std::wstring, std::wstring> persistent_vars_;
@@ -15036,7 +15249,7 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
                 const auto fspec = get_inspector_field_spec(sb.kind, live_lhs, live_op, st->acts, st->sel_action);
                 L.sel_is_cond = fspec.use_cond_pickers;
                 for (int i = 0; i < 3; ++i) {
-                    L.ed_enabled[i]   = fspec.enabled[i];
+                    L.ed_enabled[i]   = fspec.enabled[i] && !(i == 2 && is_tool_fx_value(sb.rhs));
                     L.has_pick[i]     = fspec.has_pick(i);
                     L.ed_uuid_kind[i] = fspec.enabled[i] ? fspec.uuid_btn[i] : UuidGrabKind::None;
                     int right_cur = L.ed_box[i].right - 1;
@@ -15165,10 +15378,12 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
             st->ed_hint[2] = fspec.rhs_hint;
             SetWindowTextW(st->ed_lhs, b.lhs.c_str());
             SetWindowTextW(st->ed_op,  b.op.c_str());
-            SetWindowTextW(st->ed_rhs, b.rhs.c_str());
+            // Saved pen dynamics are shown in words and are not for typing; the step keeps the stored value.
+            const bool fx_value = is_tool_fx_value(b.rhs);
+            SetWindowTextW(st->ed_rhs, shown_state_value(b.rhs).c_str());
             for (int i = 0; i < 3; ++i) {
                 if (eds[i]) {
-                    EnableWindow(eds[i], fspec.enabled[i] ? TRUE : FALSE);
+                    EnableWindow(eds[i], (fspec.enabled[i] && !(i == 2 && fx_value)) ? TRUE : FALSE);
                     InvalidateRect(eds[i], nullptr, FALSE);
                 }
             }
@@ -15214,6 +15429,13 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
         }
     };
 
+    // The whole text: a value cut at 255 characters would be saved that way.
+    auto edit_text = [](HWND ed) {
+        std::wstring t(static_cast<size_t>(std::max(0, GetWindowTextLengthW(ed))) + 1u, L'\0');
+        t.resize(static_cast<size_t>(std::max(0, GetWindowTextW(ed, t.data(), static_cast<int>(t.size())))));
+        return t;
+    };
+
     auto apply_block_editor_to_sel = [&]() {
         if (!st->ed_lhs) return;
         if (st->sel_action < 0 || st->sel_action >= static_cast<int>(st->acts.size())) return;
@@ -15223,10 +15445,9 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
         std::wstring nl = sb.lhs;
         std::wstring no = sb.op;
         std::wstring nr = sb.rhs;
-        wchar_t buf[256]{};
-        if (IsWindowEnabled(st->ed_lhs)) { GetWindowTextW(st->ed_lhs, buf, 256); nl = buf; }
-        if (IsWindowEnabled(st->ed_op))  { GetWindowTextW(st->ed_op,  buf, 256); no = buf; }
-        if (IsWindowEnabled(st->ed_rhs)) { GetWindowTextW(st->ed_rhs, buf, 256); nr = buf; }
+        if (IsWindowEnabled(st->ed_lhs)) nl = edit_text(st->ed_lhs);
+        if (IsWindowEnabled(st->ed_op))  no = edit_text(st->ed_op);
+        if (IsWindowEnabled(st->ed_rhs)) nr = edit_text(st->ed_rhs);
         if (sb.lhs != nl || sb.op != no || sb.rhs != nr) {
             sb.lhs = nl;
             sb.op  = no;
@@ -15766,8 +15987,7 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
                     bool block_changed = false;
                     const bool was_dirty = st->dirty;
                     if (ed_cur && IsWindowEnabled(ed_cur)) {
-                        wchar_t buf[256]{};
-                        GetWindowTextW(ed_cur, buf, 256);
+                        const std::wstring buf = edit_text(ed_cur);
                         std::wstring& dst = (fi == 0) ? sb.lhs : ((fi == 1) ? sb.op : sb.rhs);
                         if (dst != buf) {
                             if (st->edit_undo_action != st->sel_action ||
@@ -15796,8 +16016,9 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
                         }
                         if (st->ed_rhs) {
                             const bool was_en = (IsWindowEnabled(st->ed_rhs) != FALSE);
-                            if (was_en != fspec.enabled[2]) {
-                                EnableWindow(st->ed_rhs, fspec.enabled[2] ? TRUE : FALSE);
+                            const bool want_en = fspec.enabled[2] && !is_tool_fx_value(sb.rhs);
+                            if (was_en != want_en) {
+                                EnableWindow(st->ed_rhs, want_en ? TRUE : FALSE);
                                 edit_area_dirty = true;
                             }
                         }
@@ -16910,7 +17131,7 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
                                         push_undo(L"Pick live state value");
                                         blks[idx].rhs = live;
                                         st->dirty = true;
-                                        st->status_banner = L"Picked live " + actions_dsl::friendly_subject(subj) + L": " + live;
+                                        st->status_banner = L"Picked live " + actions_dsl::friendly_subject(subj) + L": " + shown_state_value(live);
                                     } else {
                                         st->status_banner = L"No live CSP value available for " + subj;
                                     }
@@ -16928,7 +17149,7 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
                                                                 (live == L"true" ? L" is ON" : L" is OFF");
                                         } else {
                                             blks[idx].rhs = live;
-                                            st->status_banner = L"Picked live " + actions_dsl::friendly_subject(subj) + L": " + live;
+                                            st->status_banner = L"Picked live " + actions_dsl::friendly_subject(subj) + L": " + shown_state_value(live);
                                         }
                                         st->dirty = true;
                                     } else {
