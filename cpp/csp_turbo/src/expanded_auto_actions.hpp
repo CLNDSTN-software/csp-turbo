@@ -1900,6 +1900,7 @@ inline const ConditionCriterionDef* get_condition_criteria(int& out_count) noexc
         { L"LAYER PROPS",   L"Layer Opacity",         L"layer.opacity",           L"<",        L"100",      L"Checks the selected layer's opacity percentage (0-100).",                            RGB(0x4C, 0x8D, 0xD6) },
         { L"LAYER PROPS",   L"Layer Color Tag",       L"layer.color_tag",         L"equals",   L"Red",      L"Checks palette color tag (No Tag, Red, Orange, Yellow, Green, Blue, Purple).",       RGB(0x4C, 0x8D, 0xD6) },
         { L"LAYER PROPS",   L"Expression Color",      L"layer.expr_color",        L"equals",   L"Color",    L"Checks layer expression color (Color, Gray, Monochrome).",                           RGB(0x4C, 0x8D, 0xD6) },
+        { L"LAYER PROPS",   L"Light Table Color Mode",L"lighttable.color_mode",   L"equals",   L"Half color", L"Checks how the selected light table layer is shown (Color, Half color, Monochrome).",  RGB(0x4C, 0x8D, 0xD6) },
         { L"LAYER PROPS",   L"Layer UUID",            L"layer.uuid",              L"equals",   L"",         L"Checks the exact 32-hex UUID of the selected layer (use Get UUID).",                 RGB(0x4C, 0x8D, 0xD6) },
         // Timeline & Animation
         { L"TIMELINE",      L"Current Frame",         L"timeline.frame",          L">=",       L"1",        L"Checks the current 1-based animation timeline playhead frame number.",               RGB(0x8E, 0x67, 0xC8) },
@@ -2013,6 +2014,11 @@ inline std::wstring friendly_subject(const std::wstring& s) {
     if (l == L"color.is_transparent")     return L"transparent color";
     if (l == L"color.main_hex")           return L"main color hex";
     if (l == L"color.sub_hex")            return L"sub color hex";
+    if (l == L"lighttable.color_mode")    return L"light table color mode";
+    if (l == L"lighttable.color")         return L"light table layer color";
+    if (l == L"lighttable.sub_color")     return L"light table sub color";
+    if (l == L"lighttable.opacity")       return L"light table layer opacity";
+    if (l == L"lighttable.overall_opacity") return L"overall light table opacity";
     if (l == L"canvas.has_selection")     return L"active selection";
     if (l == L"timeline.is_playing")      return L"timeline playback";
     if (l == L"timeline.frame")           return L"current frame";
@@ -3031,7 +3037,8 @@ struct ActionRecorder {
     bool can_be_undone(size_t idx) const {
         if (idx >= captured.size()) return false;
         const auto& b = captured[idx];
-        return b.kind != ActionBlockKind::SetState || b.lhs.rfind(L"layer.", 0) == 0 || b.lhs.rfind(L"timeline.", 0) == 0;
+        return b.kind != ActionBlockKind::SetState || b.lhs.rfind(L"layer.", 0) == 0 || b.lhs.rfind(L"timeline.", 0) == 0 ||
+               b.lhs.rfind(L"lighttable.", 0) == 0;
     }
 
     // A new entry can reuse the address of one that is gone; and any new edit ends CSP's redo history.
@@ -4130,6 +4137,7 @@ public:
         int                      depth     = 0;
         bool                     tool_cmd  = false;  // changes the tool or a tool setting: those steps replace the command
         bool                     tool_step = false;  // ... and one was recorded
+        bool                     light_table_cmd = false; // changes how a light table layer is shown: recorded by its result
         bool                     has_block = false;  // record `block` instead of the command
         ActionBlock              block;
         std::vector<const void*> edits;              // undo entries CSP made meanwhile
@@ -4155,7 +4163,9 @@ public:
             RecScope s{};
             s.depth = 1;
             ResolvedEvtInfo info{};
-            s.tool_cmd = resolve_evt_id_cached(evt_id, info) && rec_is_tool_command(info);
+            const bool known = resolve_evt_id_cached(evt_id, info);
+            s.tool_cmd        = known && rec_is_tool_command(info);
+            s.light_table_cmd = known && rec_is_light_table_look_command(info);
             rec_scope_ = std::move(s);
             return true;
         } catch (...) {
@@ -4212,6 +4222,12 @@ public:
             if (ran && s.has_block) {
                 std::lock_guard<std::mutex> lk(mtx_);
                 idx = recorder_.push_block(s.block);
+            } else if (ran && s.light_table_cmd) {
+                const std::vector<size_t> steps = rec_poll_changes();
+                if (steps.empty()) log_action_event(L"REC_SKIP", L"light table command that changed nothing");
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (s.merged && s.edits.empty()) recorder_.share_top_edit(steps);
+                for (const void* entry : s.edits) recorder_.link_edit(steps, entry);
             } else if (ran && evt_id != 0u) {
                 idx = rec_push_command(evt_id, s);
             }
@@ -4249,7 +4265,8 @@ public:
                 // The poll may have seen the new value before CSP committed it (dragging a slider).
                 const size_t last = recorder_.captured.size() - 1;
                 const auto&  b    = recorder_.captured[last];
-                if (b.kind == ActionBlockKind::SetState && b.lhs.rfind(L"layer.", 0) == 0 && recorder_.awaits_edit(last) &&
+                if (b.kind == ActionBlockKind::SetState &&
+                    (b.lhs.rfind(L"layer.", 0) == 0 || b.lhs.rfind(L"lighttable.", 0) == 0) && recorder_.awaits_edit(last) &&
                     last < recorder_.meta.size() && GetTickCount64() - recorder_.meta[last].touched_ms <= 3000ULL) {
                     steps.push_back(last);
                 }
@@ -4389,12 +4406,107 @@ public:
                (_stricmp(info.guid.c_str(), kGuidCsp) != 0 && _stricmp(info.guid.c_str(), kGuidPw) != 0);
     }
 
+    // The items of the light table's colour menu. Two of them open a colour dialog: played back as commands they would ask again.
+    static bool rec_is_light_table_look_command(const ResolvedEvtInfo& info) noexcept {
+        const std::string& a = info.ascii_lower;
+        return a == "layerlighttablecolor" || a == "layerlighttablehalfcolor" || a == "layerlighttablemonochrome" ||
+               a == "layerlighttablemaincolor" || a == "layerlighttablesubcolor";
+    }
+
     // CSP blend modes and colour tags without a name of their own are stored so that playback can read them.
     static std::wstring rec_blend_value(int32_t bm) {
         const std::wstring l = blend_mode_label(bm);
         return parse_blend_mode_name(l) == bm ? l : std::to_wstring(bm);
     }
     static std::wstring rec_quoted(const std::wstring& s) { return L"\"" + s + L"\""; } // text, not a formula ("A + B")
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Light table (Animation cels palette). An image on the light table is a layer of its own, and the selected one is the
+    // canvas' current layer. Its look is the ordinary layer colour effect: off = "Color"; on = "Monochrome", or "Half color"
+    // when CSP also gave the layer blend mode 37.
+    // ------------------------------------------------------------------------------------------------------------
+    static constexpr int32_t kLightTableHalfColorBlend = 37;
+
+    enum class LightTableOp : int32_t { None = 0, Mode, MainColor, SubColor, Opacity, OverallOpacity };
+
+    struct LightTableReq {
+        LightTableOp op    = LightTableOp::None;
+        int32_t      value = 0;    // mode 0..2, or percent
+        uint32_t     rgb   = 0u;   // 0xRRGGBB
+    };
+
+    struct LightTablePod {
+        const void*  canvas      = nullptr;   // the document, to tell its overall opacity from another one's
+        const void*  layer       = nullptr;   // the selected light table layer, if any
+        LayerUuidKey uuid{};
+        int32_t      mode        = 0;
+        uint32_t     main_rgb    = 0x3E8CECu; // what CSP shows for a layer that never had colours
+        uint32_t     sub_rgb     = 0xFFFFFFu;
+        int32_t      opacity_pct = 100;
+        int32_t      overall_pct = 50;
+    };
+
+    static int32_t light_table_mode(bool layer_color_on, int32_t blend) noexcept {
+        return !layer_color_on ? 0 : ((blend == kLightTableHalfColorBlend) ? 1 : 2);
+    }
+    static const wchar_t* light_table_mode_label(int32_t mode) noexcept {
+        return (mode == 1) ? L"Half color" : ((mode == 2) ? L"Monochrome" : L"Color");
+    }
+    static std::wstring rgb_hex(uint32_t rgb) {
+        wchar_t hex[16]{};
+        std::swprintf(hex, 16, L"#%06X", rgb & 0xFFFFFFu);
+        return hex;
+    }
+
+    // Empty when `val` can be set; otherwise why not.
+    static std::wstring parse_light_table_request(const std::wstring& key_raw, const std::wstring& val, LightTableReq& out) {
+        out = {};
+        const std::wstring key = actions_dsl::lower_w(key_raw);
+        if (key == L"lighttable.color_mode") {
+            const std::wstring v = actions_dsl::lower_w(actions_dsl::trim_w(val));
+            if (v == L"color" || v == L"colour" || v == L"0")                                        out.value = 0;
+            else if (v == L"half color" || v == L"half colour" || v == L"half_color" || v == L"half" || v == L"1") out.value = 1;
+            else if (v == L"monochrome" || v == L"mono" || v == L"2")                                out.value = 2;
+            else return L"Unknown light table color mode \"" + val + L"\" (use Color, Half color or Monochrome)";
+            out.op = LightTableOp::Mode;
+            return L"";
+        }
+        if (key == L"lighttable.color" || key == L"lighttable.sub_color") {
+            uint8_t r = 0, g = 0, b = 0;
+            if (!parse_hex_rgb(val, r, g, b)) return L"Not a color: \"" + val + L"\" (use #RRGGBB)";
+            out.rgb = (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b;
+            out.op  = (key == L"lighttable.color") ? LightTableOp::MainColor : LightTableOp::SubColor;
+            return L"";
+        }
+        if (key == L"lighttable.opacity" || key == L"lighttable.overall_opacity") {
+            double pct = 0.0;
+            if (!actions_dsl::parse_num(val, pct) || !std::isfinite(pct)) return L"Not a number: \"" + val + L"\" (use 0 to 100)";
+            out.value = static_cast<int32_t>(std::llround(std::clamp(pct, 0.0, 100.0)));
+            out.op    = (key == L"lighttable.opacity") ? LightTableOp::Opacity : LightTableOp::OverallOpacity;
+            return L"";
+        }
+        return L"Unknown light table setting: " + key_raw;
+    }
+
+    // Empty when the step can run on what is open and selected now; otherwise why not.
+    static std::wstring light_table_refusal(const LightTablePod& now, LightTableOp op) {
+        if (!now.canvas) return L"No canvas is open";
+        if (op != LightTableOp::OverallOpacity && !now.layer) {
+            return L"No light table layer is selected (select one in the Animation cels palette first)";
+        }
+        return L"";
+    }
+
+    static bool light_table_has(const LightTablePod& p, const LightTableReq& r) noexcept {
+        switch (r.op) {
+            case LightTableOp::Mode:           return p.mode == r.value;
+            case LightTableOp::MainColor:      return p.main_rgb == r.rgb;
+            case LightTableOp::SubColor:       return p.sub_rgb == r.rgb;
+            case LightTableOp::Opacity:        return p.opacity_pct == r.value;
+            case LightTableOp::OverallOpacity: return p.overall_pct == r.value;
+            default:                           return false;
+        }
+    }
 
     // Unit tests drive the recorder with made-up CSP state.
     struct RecTestState {
@@ -4405,6 +4517,9 @@ public:
         int32_t      layer_blend = 0, layer_opacity = 100;
         bool         layer_visible = true;
         uint8_t      main_r = 0, main_g = 0, main_b = 0;
+        uint64_t     lt_canvas = 1ULL, lt_layer = 0ULL;   // the light table: document, selected image (0 = none)
+        int32_t      lt_mode = 0, lt_opacity = 100, lt_overall = 50;
+        uint32_t     lt_color = 0x3E8CECu, lt_sub = 0xFFFFFFu;
     };
     void test_rec_begin(const RecTestState* st, size_t target) {
         rec_test_  = st;
@@ -4439,6 +4554,7 @@ public:
     }
     void test_rec_tick() { rec_flush_pending(); }
     size_t test_rec_steps() const { std::lock_guard<std::mutex> lk(mtx_); return recorder_.captured.size(); }
+    bool test_write_state(const std::wstring& key, const std::wstring& val, std::wstring& why) { return write_live_state_by_key(key, val, nullptr, &why); }
     static uint32_t test_tool_prop_id(const std::wstring& key) {
         uint32_t id = 0u;
         ToolHolderKind k{};
@@ -6660,6 +6776,17 @@ private:
             std::swprintf(hex, 16, L"#%02X%02X%02X", env.sub_r, env.sub_g, env.sub_b);
             ctx.vars[L"color.sub_hex"]        = hex;
         }
+        LightTablePod lt{};
+        read_light_table_state(lt);
+        const auto set_or_drop = [&](const wchar_t* key, bool have, const std::wstring& v) {
+            if (have) ctx.vars[key] = v;
+            else      ctx.vars.erase(key);
+        };
+        set_or_drop(L"lighttable.color_mode",      lt.layer != nullptr,  light_table_mode_label(lt.mode));
+        set_or_drop(L"lighttable.color",           lt.layer != nullptr,  rgb_hex(lt.main_rgb));
+        set_or_drop(L"lighttable.sub_color",       lt.layer != nullptr,  rgb_hex(lt.sub_rgb));
+        set_or_drop(L"lighttable.opacity",         lt.layer != nullptr,  std::to_wstring(lt.opacity_pct));
+        set_or_drop(L"lighttable.overall_opacity", lt.canvas != nullptr, std::to_wstring(lt.overall_pct));
         ctx.vars[L"canvas.has_selection"]     = env.has_selection ? L"true" : L"false";
         ctx.vars[L"timeline.is_playing"]      = env.tl_playing    ? L"true" : L"false";
         ctx.vars[L"timeline.frame"]           = std::to_wstring(env.tl_frame_1b);
@@ -9099,6 +9226,168 @@ private:
         return false;
     }
 
+    // RGBColor (three words, each the 8-bit value repeated four times) in a layer's extended property.
+    static bool pw_layer_get_ext_rgb(const uint8_t* layer, uint32_t prop_id, uint32_t& out_rgb) noexcept {
+        const uint8_t* h = pw_layer_find_ext_holder(layer, prop_id);
+        if (!h) return false;
+        const auto* c = reinterpret_cast<const uint32_t*>(h + 0x08);
+        out_rgb = ((c[0] >> 24) << 16) | ((c[1] >> 24) << 8) | (c[2] >> 24);
+        return true;
+    }
+
+    static int32_t pct_of_256(int32_t raw) noexcept { return (std::clamp(raw, 0, 256) * 100 + 128) / 256; }
+
+    // What the palette reads (0x5AACF0, 0xAC9A10, 0x2A84150), straight from memory. Leaves `out` empty when nothing is open.
+    static void read_light_table_pod_seh(uint8_t* exe_base, const BoostSharedPtr& cm, LightTablePod& out) noexcept {
+        BoostSharedPtr cur{ nullptr, nullptr };
+        LightTablePod p{};
+        bool ok = false;
+        __try {
+            // CanvasModel +0x100 (document) -> +0xA0 -> map +0x60, property 0x2C8: opacity of the whole light table.
+            const auto* doc  = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(cm.ptr) + 0x100);
+            const auto* data = doc ? *reinterpret_cast<const uint8_t* const*>(doc + 0xA0) : nullptr;
+            if (data) {
+                p.canvas = data;
+                // The map is laid out like a layer's, which sits at +0x68.
+                int32_t raw = *reinterpret_cast<const int32_t*>(exe_base + 0x5B7F448ULL); // CSP's own default
+                pw_layer_get_ext_int32(data - 8, 0x2C8u, raw);
+                p.overall_pct = pct_of_256(raw);
+
+                using GetCurLayerFn = BoostSharedPtr*(__fastcall*)(void*, BoostSharedPtr*);
+                reinterpret_cast<GetCurLayerFn>(exe_base + 0x2A82BC0ULL)(cm.ptr, &cur);
+                const auto* l = reinterpret_cast<const uint8_t*>(cur.ptr);
+                if (l && is_pw_layer_light_table(l)) {
+                    p.layer   = l;
+                    p.uuid.lo = *reinterpret_cast<const uint64_t*>(l + g_csp_structs.pwlayer_uuid_lo);
+                    p.uuid.hi = *reinterpret_cast<const uint64_t*>(l + g_csp_structs.pwlayer_uuid_hi);
+                    int32_t on = 0;
+                    pw_layer_get_ext_int32(l, 0x0Cu, on);
+                    p.mode = light_table_mode(on != 0, *reinterpret_cast<const int32_t*>(l + 0x1A4));
+                    pw_layer_get_ext_rgb(l, 0x0Au, p.main_rgb);
+                    pw_layer_get_ext_rgb(l, 0x0Bu, p.sub_rgb);
+                    p.opacity_pct = pct_of_256(*reinterpret_cast<const int32_t*>(l + 0x1A0));
+                }
+                ok = true;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ok = false;
+        }
+        release_sp_seh(cur);
+        if (ok) out = p;
+    }
+
+    void read_light_table_state(LightTablePod& out) const {
+        out = {};
+        if (rec_test_) {
+            out.canvas      = reinterpret_cast<const void*>(static_cast<uintptr_t>(rec_test_->lt_canvas));
+            out.layer       = reinterpret_cast<const void*>(static_cast<uintptr_t>(rec_test_->lt_layer));
+            out.mode        = rec_test_->lt_mode;
+            out.main_rgb    = rec_test_->lt_color;
+            out.sub_rgb     = rec_test_->lt_sub;
+            out.opacity_pct = rec_test_->lt_opacity;
+            out.overall_pct = rec_test_->lt_overall;
+            return;
+        }
+        if (!exe_base_ || !g_sym_table.map_loaded()) return;
+        BoostSharedPtr cm{ nullptr, nullptr };
+        if (acquire_active_cm_seh(cm) && cm.ptr) read_light_table_pod_seh(exe_base_, cm, out);
+        release_sp_seh(cm);
+    }
+
+    enum class LightTableCall : int32_t { Done = 0, NotAllowed, UnknownCsp, Fault };
+
+    // The functions behind the palette's colour menu (URCanvasController vtable 0x4B69988, slots 0x918..0x938) and its opacity
+    // slider. Each takes the canvas by value and gives that reference back itself; the colour is copied. Each puts one entry on
+    // the undo history (mode and overall opacity: none when nothing changes). All but the last apply to every selected
+    // light table layer. The two "can" functions are what CSP greys the menu items out with.
+    static LightTableCall invoke_light_table_521_seh(uint8_t* exe_base, BoostSharedPtr& cm, const LightTableReq& req) noexcept {
+        struct Rgb { uint32_t r, g, b; };
+        using CanModeFn  = int32_t(__fastcall*)(BoostSharedPtr*, int32_t* color, int32_t* half, int32_t* mono);
+        using CanColorFn = int32_t(__fastcall*)(BoostSharedPtr*, Rgb* now, int32_t only_current, int32_t light_table);
+        using SetModeFn  = void(__fastcall*)(BoostSharedPtr*, int32_t color, int32_t half, int32_t mono);
+        using SetColorFn = void(__fastcall*)(BoostSharedPtr*, const Rgb*, int32_t only_current, int32_t light_table, int32_t in_auto_action);
+        using OpacityFn  = void(__fastcall*)(BoostSharedPtr*, int32_t raw, int32_t light_table);
+        using OverallFn  = void(__fastcall*)(BoostSharedPtr*, int32_t raw);
+        struct Entry { uint32_t rva; uint8_t head[16]; };
+        static constexpr Entry kCanMode  { 0x5AACF0u, { 0x4C,0x89,0x4C,0x24,0x20,0x4C,0x89,0x44,0x24,0x18,0x48,0x89,0x54,0x24,0x10,0x48 } };
+        static constexpr Entry kSetMode  { 0x60EDA0u, { 0x48,0x8B,0xC4,0x48,0x89,0x58,0x10,0x48,0x89,0x70,0x18,0x48,0x89,0x78,0x20,0x55 } };
+        static constexpr Entry kCanMain  { 0x5AB4B0u, { 0x48,0x89,0x5C,0x24,0x18,0x44,0x89,0x4C,0x24,0x20,0x48,0x89,0x54,0x24,0x10,0x48 } };
+        static constexpr Entry kSetMain  { 0x60F6B0u, { 0x48,0x89,0x5C,0x24,0x18,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57 } };
+        static constexpr Entry kCanSub   { 0x5ABDC0u, { 0x48,0x89,0x5C,0x24,0x18,0x44,0x89,0x4C,0x24,0x20,0x48,0x89,0x54,0x24,0x10,0x48 } };
+        static constexpr Entry kSetSub   { 0x6153D0u, { 0x48,0x89,0x5C,0x24,0x18,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57 } };
+        static constexpr Entry kOpacity  { 0x5B3700u, { 0x48,0x89,0x5C,0x24,0x20,0x55,0x56,0x57,0x48,0x8D,0xAC,0x24,0x50,0xFF,0xFF,0xFF } };
+        static constexpr Entry kOverall  { 0x60F2D0u, { 0x48,0x89,0x5C,0x24,0x18,0x57,0x48,0x83,0xEC,0x70,0x48,0x8B,0x05,0x1F,0xA4,0x57 } };
+        if (!exe_base || !cm.ptr || !cm.ctrl) return LightTableCall::Fault;
+        BoostSharedPtr probe{ nullptr, nullptr };
+        __try {
+            const auto known = [&](const Entry& e) { return std::memcmp(exe_base + e.rva, e.head, sizeof(e.head)) == 0; };
+            const auto lend  = [&](BoostSharedPtr& sp) { probe = sp; sp_addref_seh(probe); return &probe; };
+            switch (req.op) {
+                case LightTableOp::Mode: {
+                    if (!known(kCanMode) || !known(kSetMode)) return LightTableCall::UnknownCsp;
+                    int32_t c = 0, h = 0, m = 0;
+                    if (!reinterpret_cast<CanModeFn>(exe_base + kCanMode.rva)(lend(cm), &c, &h, &m)) return LightTableCall::NotAllowed;
+                    lend(cm);
+                    reinterpret_cast<SetModeFn>(exe_base + kSetMode.rva)(&probe, req.value == 0, req.value == 1, req.value == 2);
+                    return LightTableCall::Done;
+                }
+                case LightTableOp::MainColor:
+                case LightTableOp::SubColor: {
+                    const bool   sub = (req.op == LightTableOp::SubColor);
+                    const Entry& can = sub ? kCanSub : kCanMain;
+                    const Entry& set = sub ? kSetSub : kSetMain;
+                    if (!known(can) || !known(set)) return LightTableCall::UnknownCsp;
+                    Rgb now{};
+                    if (!reinterpret_cast<CanColorFn>(exe_base + can.rva)(lend(cm), &now, 0, 1)) return LightTableCall::NotAllowed;
+                    const Rgb want{ ((req.rgb >> 16) & 0xFFu) * 0x01010101u, ((req.rgb >> 8) & 0xFFu) * 0x01010101u, (req.rgb & 0xFFu) * 0x01010101u };
+                    lend(cm);
+                    reinterpret_cast<SetColorFn>(exe_base + set.rva)(&probe, &want, 0, 1, 1);
+                    return LightTableCall::Done;
+                }
+                case LightTableOp::Opacity: {
+                    if (!known(kOpacity)) return LightTableCall::UnknownCsp;
+                    lend(cm);
+                    reinterpret_cast<OpacityFn>(exe_base + kOpacity.rva)(&probe, (req.value * 256 + 50) / 100, 1);
+                    return LightTableCall::Done;
+                }
+                case LightTableOp::OverallOpacity: {
+                    if (!known(kOverall)) return LightTableCall::UnknownCsp;
+                    lend(cm);
+                    reinterpret_cast<OverallFn>(exe_base + kOverall.rva)(&probe, (req.value * 256 + 50) / 100);
+                    return LightTableCall::Done;
+                }
+                default:
+                    return LightTableCall::NotAllowed;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return LightTableCall::Fault;
+        }
+    }
+
+    // Empty when the light table now looks as asked; otherwise why not.
+    std::wstring set_light_table_state(const std::wstring& key, const std::wstring& val) {
+        LightTableReq req{};
+        std::wstring why = parse_light_table_request(key, val, req);
+        if (!why.empty()) return why;
+        LightTablePod now{};
+        read_light_table_state(now);
+        why = light_table_refusal(now, req.op);
+        if (!why.empty()) return why;
+
+        BoostSharedPtr cm{ nullptr, nullptr };
+        if (!acquire_active_cm_seh(cm) || !cm.ptr) return L"No canvas is open";
+        internal_setting_state_.store(true, std::memory_order_release);
+        const LightTableCall res = invoke_light_table_521_seh(exe_base_, cm, req);
+        internal_setting_state_.store(false, std::memory_order_release);
+        release_sp_seh(cm);
+        if (res == LightTableCall::NotAllowed) return L"CSP does not allow it for the selected layer (it may be locked)";
+        if (res == LightTableCall::UnknownCsp) return L"This version of CSP is not supported";
+        if (res != LightTableCall::Done)       return L"CSP reported an error";
+        if (custom_cbs_.invalidate_render_caches_fn) custom_cbs_.invalidate_render_caches_fn();
+        read_light_table_state(now);
+        return light_table_has(now, req) ? L"" : L"CSP did not take the value (the selected layer may be locked)";
+    }
+
     // Unified live state reader (supports every layer.*, tool.*, tool.prop.<id>, color.*, canvas.*, timeline.*, view.*)
     std::wstring query_live_state_value_raw(const std::wstring& key_raw) const {
         const std::wstring k = actions_dsl::lower_w(actions_dsl::strip_var_sigil(key_raw));
@@ -9115,7 +9404,8 @@ private:
     bool write_live_state_by_key(
         const std::wstring&       key_raw,
         const std::wstring&       val_raw,
-        actions_dsl::EvalContext* opt_ctx = nullptr
+        actions_dsl::EvalContext* opt_ctx    = nullptr,
+        std::wstring*             opt_reason = nullptr   // why it failed, when there is more to say than that it did
     ) {
         const std::wstring k  = actions_dsl::lower_w(actions_dsl::strip_var_sigil(key_raw));
         std::wstring val      = actions_dsl::trim_w(val_raw);
@@ -9152,6 +9442,11 @@ private:
             }
         } else if (k.rfind(L"color.", 0) == 0) {
             ok = set_color_state_521_seh(k, val);
+            if (ok && opt_ctx) seed_live_tool_and_env_context(*opt_ctx);
+        } else if (k.rfind(L"lighttable.", 0) == 0) {
+            const std::wstring why = set_light_table_state(k, val);
+            ok = why.empty();
+            if (!ok && opt_reason) *opt_reason = why;
             if (ok && opt_ctx) seed_live_tool_and_env_context(*opt_ctx);
         } else if (k.rfind(L"timeline.", 0) == 0) {
             ok = set_timeline_state_521_seh(k, val);
@@ -9493,10 +9788,12 @@ private:
         bool           view_snap_obj    = false;
         bool           view_snap_ctrl   = false;
         bool           view_snap_canvas = false;
+        LightTablePod  light_table{};
     };
 
     void read_recorder_state_snap(RecorderLiveStateSnap& out) const {
         out = {};
+        read_light_table_state(out.light_table);
         if (rec_test_) {
             out.layer_uuid.lo = rec_test_->layer;
             out.layer_uuid.hi = 1ULL;
@@ -9619,6 +9916,19 @@ private:
                 if (cur.layer_mask_lnk  != prev.layer_mask_lnk)  emit(L"layer.mask_linked",    bstr(cur.layer_mask_lnk));
                 if (cur.layer_show_mask != prev.layer_show_mask) emit(L"layer.show_mask_area", bstr(cur.layer_show_mask));
                 if (cur.layer_edit_mask != prev.layer_edit_mask) emit(L"layer.editing_mask",   bstr(cur.layer_edit_mask));
+            }
+
+            // 1b) Light table: another image or document looks different without a change by the user.
+            const LightTablePod& lt = cur.light_table;
+            const LightTablePod& lp = prev.light_table;
+            if (lt.layer && lt.layer == lp.layer && lt.uuid == lp.uuid) {
+                if (lt.mode != lp.mode)               emit(L"lighttable.color_mode", light_table_mode_label(lt.mode));
+                if (lt.main_rgb != lp.main_rgb)       emit(L"lighttable.color", rgb_hex(lt.main_rgb));
+                if (lt.sub_rgb != lp.sub_rgb)         emit(L"lighttable.sub_color", rgb_hex(lt.sub_rgb));
+                if (lt.opacity_pct != lp.opacity_pct) emit(L"lighttable.opacity", std::to_wstring(lt.opacity_pct));
+            }
+            if (lt.canvas && lt.canvas == lp.canvas && lt.overall_pct != lp.overall_pct) {
+                emit(L"lighttable.overall_opacity", std::to_wstring(lt.overall_pct));
             }
 
             // 2) Active Color Slot / Main RGB / Sub RGB edits
@@ -10300,9 +10610,10 @@ private:
                 const std::wstring key      = actions_dsl::strip_var_sigil(actions_dsl::interpolate_vars(b.lhs, ctx));
                 const bool literal = b.recorded && actions_dsl::lower_w(key) == L"layer.name"; // "$1", "A + B" are names here
                 const std::wstring val_eval = literal ? actions_dsl::unquote_w(b.rhs) : actions_dsl::eval_expr(b.rhs, ctx);
-                step_ok = literal ? execute_layer_op_official(L"name", val_eval) : write_live_state_by_key(key, val_eval, &ctx);
+                std::wstring why;
+                step_ok = literal ? execute_layer_op_official(L"name", val_eval) : write_live_state_by_key(key, val_eval, &ctx, &why);
                 log_action_event(step_ok ? L"SET_STATE_OK" : L"SET_STATE_FAIL", key + L" = " + val_eval);
-                if (!step_ok) fail_reason = L"Could not set CSP state: " + key + L" = " + val_eval;
+                if (!step_ok) fail_reason = L"Could not set CSP state: " + key + L" = " + val_eval + (why.empty() ? L"" : L": " + why);
             } else if (b.kind == ActionBlockKind::PromptInput) {
                 const std::wstring vn = actions_dsl::strip_var_sigil(b.lhs);
                 const std::wstring ans = allow_prompts ? show_input_prompt_modal(b.rhs, b.op, query_csp_theme(exe_base_)) : b.op;
@@ -11578,6 +11889,12 @@ private:
               L"  layer.visible / locked / lock_alpha / clipped / reference / draft\r\n"
               L"  layer.layer_color / has_mask / mask_enabled / mask_linked / editing_mask\r\n"
               L"  layer.is_empty / has_pixels / is_folder / in_anim_folder\r\n\r\n"
+              L"LIGHT TABLE VARIABLES (empty when no light table layer is selected):\r\n"
+              L"  lighttable.color_mode       Color, Half color or Monochrome\r\n"
+              L"  lighttable.color            Layer color as #RRGGBB\r\n"
+              L"  lighttable.sub_color        Sub color as #RRGGBB\r\n"
+              L"  lighttable.opacity          Opacity of the selected light table layer (0..100)\r\n"
+              L"  lighttable.overall_opacity  Opacity of the whole light table (0..100)\r\n\r\n"
               L"SELECTED TOOL & TOOL SETTINGS VARIABLES:\r\n"
               L"  tool.name          Active sub-tool name (e.g. \"LO Pen\", \"G-pen\")\r\n"
               L"  tool.group         Sub-tool group name\r\n"
@@ -12063,6 +12380,8 @@ private:
               L"            layer.lock_alpha, layer.clipped, layer.reference, layer.draft,\r\n"
               L"            layer.color_tag, layer.layer_color, layer.expr_color,\r\n"
               L"            layer.mask_enabled, layer.mask_linked, layer.show_mask_area, layer.editing_mask\r\n"
+              L"  Light table: lighttable.color_mode (Color/Half color/Monochrome), lighttable.color,\r\n"
+              L"            lighttable.sub_color, lighttable.opacity, lighttable.overall_opacity\r\n"
               L"  Tool:     tool.name, tool.uuid, tool.brush_size, tool.opacity, tool.anti_alias,\r\n"
               L"            tool.blend, tool.stabilization, tool.density, tool.hardness,\r\n"
               L"            tool.color_mixing, tool.post_correction, tool.vector_eraser,\r\n"
@@ -12544,6 +12863,7 @@ public:
             return k.rfind(L"layer.", 0) == 0 ||
                    k.rfind(L"tool.", 0) == 0 ||
                    k.rfind(L"color.", 0) == 0 ||
+                   k.rfind(L"lighttable.", 0) == 0 ||
                    k.rfind(L"canvas.", 0) == 0 ||
                    k.rfind(L"timeline.", 0) == 0 ||
                    k.rfind(L"view.", 0) == 0;
@@ -12600,6 +12920,11 @@ public:
         add(L"layer.mask_linked",    L"[Layer] Mask Linked to Layer");
         add(L"layer.show_mask_area", L"[Layer] Show Mask Area");
         add(L"layer.editing_mask",   L"[Layer] Editing Mask Target");
+        add(L"lighttable.color_mode",      L"[Light Table] Color Mode (Color/Half color/Monochrome)");
+        add(L"lighttable.color",           L"[Light Table] Layer Color (#RRGGBB)");
+        add(L"lighttable.sub_color",       L"[Light Table] Sub Color (#RRGGBB)");
+        add(L"lighttable.opacity",         L"[Light Table] Layer Opacity (0-100%)");
+        add(L"lighttable.overall_opacity", L"[Light Table] Overall Opacity (0-100%)");
         if (!writable_only) {
             add(L"layer.kind",           L"[Layer] Layer Type (Read-Only)");
             add(L"layer.parent_name",    L"[Layer] Parent Folder Name (Read-Only)");
@@ -12728,7 +13053,15 @@ public:
             };
             if (allow_toggle) sp.rhs_items.push_back({ L"toggle", L"toggle  (Swap Main <-> Sub)" });
             sp.rhs_hint = allow_toggle ? L"Main, Sub, Transparent, or toggle" : L"Main, Sub, or Transparent";
-        } else if (lo_lhs == L"color.main_hex" || lo_lhs == L"color.sub_hex") {
+        } else if (lo_lhs == L"lighttable.color_mode") {
+            sp.rhs_items = {
+                { L"Color",      L"Color" },
+                { L"Half color", L"Half color" },
+                { L"Monochrome", L"Monochrome" },
+            };
+            sp.rhs_hint = L"Color, Half color, or Monochrome";
+        } else if (lo_lhs == L"color.main_hex" || lo_lhs == L"color.sub_hex" ||
+                   lo_lhs == L"lighttable.color" || lo_lhs == L"lighttable.sub_color") {
             sp.rhs_items = {
                 { L"#000000", L"#000000  (Black)" },
                 { L"#FFFFFF", L"#FFFFFF  (White)" },
@@ -12756,6 +13089,7 @@ public:
             };
             sp.rhs_hint = L"Color, Gray, or Monochrome";
         } else if (lo_lhs == L"layer.opacity" || lo_lhs == L"tool.opacity" ||
+                   lo_lhs == L"lighttable.opacity" || lo_lhs == L"lighttable.overall_opacity" ||
                    lo_lhs == L"tool.density" || lo_lhs == L"tool.hardness") {
             sp.rhs_items = make_opacity_pick_items();
             sp.rhs_hint  = L"0 to 100  (e.g. 50)";
@@ -14488,6 +14822,7 @@ private:
                                 set_fmt(re_pos + s, re_pos + i, c_op, c_bg);
                             } else if (!tok.empty() && (tok[0] == L'$' || lo.rfind(L"layer.", 0) == 0 ||
                                        lo.rfind(L"tool.", 0) == 0 || lo.rfind(L"color.", 0) == 0 ||
+                                       lo.rfind(L"lighttable.", 0) == 0 ||
                                        lo.rfind(L"canvas.", 0) == 0 || lo.rfind(L"timeline.", 0) == 0 ||
                                        lo.rfind(L"view.", 0) == 0 || lo.rfind(L"global.", 0) == 0 ||
                                        lo.rfind(L"key.", 0) == 0 ||

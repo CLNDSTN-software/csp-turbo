@@ -23,7 +23,7 @@ inline int run_actions_recording_tests() {
     };
     static constexpr const char* kCsp = "742DEA58-ED6B-4402-BC11-20DFC6D08040";
     static constexpr const char* kPw  = "E79C2AC5-BC3F-4838-9E87-F49B629F84B5";
-    enum : uint32_t { kNewLayer = 101u, kCopy, kFlipLayer, kUndo, kRedo, kToolSize, kShowPalette, kUntitled, kNextFrame, kLightTable };
+    enum : uint32_t { kNewLayer = 101u, kCopy, kFlipLayer, kUndo, kRedo, kToolSize, kShowPalette, kUntitled, kNextFrame, kLightTable, kLtMono, kLtColor };
 
     auto engine = std::make_unique<ExpandedAutoActionsEngine>();
     auto& eng = *engine;
@@ -39,6 +39,8 @@ inline int run_actions_recording_tests() {
     eng.test_rec_add_command(kNextFrame,   kCsp, "animationmovetonextframe", L"Go to next frame");
 
     eng.test_rec_add_command(kLightTable,  kCsp, "togglelighttabletool", L"");
+    eng.test_rec_add_command(kLtMono,      kCsp, "layerlighttablemonochrome", L"Monochrome");
+    eng.test_rec_add_command(kLtColor,     kCsp, "layerlighttablemaincolor", L"Change layer color");
 
     ExpandedAutoActionsEngine::RecTestState st{};
     const int dummy[16]{};                        // addresses that stand for CSP's undo entries
@@ -308,6 +310,126 @@ inline int run_actions_recording_tests() {
         ExpandedAutoAction target{};
         chk(rec.commit_into(target, false) == 2u && target.trigger == ActionTriggerKind::ManualHotkey && target.blocks.size() == 2u &&
             target.blocks[0].kind == Kind::FindLayer, "layer, then tool: two steps, no rule");
+    }
+    // 12. The light table in the Animation cels palette: how the selected image is shown, and its colours.
+    {
+        start();
+        st.lt_layer = 7u;                                     // the user selects an image on the light table: no step
+        const size_t before = eng.test_rec_steps();
+        eng.test_rec_tick();
+        chk(eng.test_rec_steps() == before, "selecting an image on the light table is no change");
+        st.lt_mode = 1;                                       // the palette's menu: no command reaches the recorder
+        eng.on_undo_entry_added(entry(0), true);
+        st.lt_color = 0xFF8000u;
+        eng.on_undo_entry_added(entry(1), true);
+        st.lt_sub = 0x00FF00u;
+        eng.on_undo_entry_added(entry(2), true);
+        st.lt_opacity = 40;
+        eng.on_undo_entry_added(entry(3), true);
+        st.lt_overall = 75;
+        eng.on_undo_entry_added(entry(4), true);
+        is(eng.test_rec_end(), L"Set light table color mode = Half color|Set light table layer color = #FF8000|"
+                               L"Set light table sub color = #00FF00|Set light table layer opacity = 40|"
+                               L"Set overall light table opacity = 75|",
+           "each light table change is one step with its result");
+    }
+    {
+        start();
+        st.lt_layer = 7u;
+        eng.test_rec_tick();
+        const size_t before = eng.test_rec_steps();
+        // Picking a colour while the image is shown in its own colours also turns the colour on: one entry, two steps.
+        st.lt_mode = 2; st.lt_color = 0x112233u;
+        eng.on_undo_entry_added(entry(0), true);
+        chk(eng.test_rec_steps() == before + 2u, "mode and colour from one edit");
+        const void* e[1] = { entry(0) };
+        command(kUndo, [&] { st.lt_mode = 0; st.lt_color = 0x3E8CECu; eng.on_undo_entries_moved(e, 1u, false); });
+        eng.test_rec_tick();
+        chk(eng.test_rec_steps() == before, "Ctrl+Z takes both back");
+        command(kRedo, [&] { st.lt_mode = 2; st.lt_color = 0x112233u; eng.on_undo_entries_moved(e, 1u, true); });
+        eng.test_rec_tick();
+        chk(eng.test_rec_steps() == before + 2u, "Ctrl+Y brings both back");
+        st.lt_layer = 8u; st.lt_mode = 0; st.lt_color = 0xABCDEFu; st.lt_opacity = 10;
+        eng.test_rec_tick();
+        st.lt_layer = 0u; st.lt_mode = 0;
+        eng.test_rec_tick();
+        st.lt_canvas = 2u; st.lt_overall = 90;                // another document
+        eng.test_rec_tick();
+        chk(eng.test_rec_steps() == before + 2u, "another image, none, or another document is no change");
+        eng.test_rec_end();
+    }
+    {
+        // The same menu items as commands (shortcut): the step is the result. "Change layer color" would open a dialog.
+        start();
+        st.lt_layer = 7u;
+        eng.test_rec_tick();
+        const size_t before = eng.test_rec_steps();
+        command(kLtMono, [&] { st.lt_mode = 2; eng.on_undo_entry_added(entry(0), true); });
+        command(kLtColor, [&] { st.lt_color = 0x445566u; eng.on_undo_entry_added(entry(1), true); });
+        command(kLtColor, nothing);                           // dialog cancelled
+        chk(eng.test_rec_steps() == before + 2u, "light table commands are recorded by their result");
+        const void* e[1] = { entry(1) };
+        command(kUndo, [&] { st.lt_color = 0x3E8CECu; eng.on_undo_entries_moved(e, 1u, false); });
+        is(eng.test_rec_end(), L"Set light table color mode = Monochrome|", "and Ctrl+Z takes back the right one");
+    }
+    // 12b. Values as they are written, stored and checked.
+    {
+        using E = ExpandedAutoActionsEngine;
+        chk(E::light_table_mode(false, 37) == 0 && E::light_table_mode(true, 37) == 1 && E::light_table_mode(true, 0) == 2 &&
+            E::light_table_mode(true, 5) == 2, "the mode is told apart the way CSP's menu does it");
+        for (int32_t m = 0; m <= 2; ++m) {
+            E::LightTableReq r{};
+            chk(E::parse_light_table_request(L"lighttable.color_mode", E::light_table_mode_label(m), r).empty() && r.value == m,
+                "every mode can be read back");
+        }
+        E::LightTableReq r{};
+        chk(E::parse_light_table_request(L"lighttable.color", L"#FF8001", r).empty() && r.op == E::LightTableOp::MainColor &&
+            r.rgb == 0xFF8001u, "colour");
+        chk(E::parse_light_table_request(L"lighttable.sub_color", L"white", r).empty() && r.op == E::LightTableOp::SubColor &&
+            r.rgb == 0xFFFFFFu, "sub colour");
+        chk(E::parse_light_table_request(L"lighttable.opacity", L"50", r).empty() && r.op == E::LightTableOp::Opacity && r.value == 50,
+            "opacity");
+        chk(E::parse_light_table_request(L"lighttable.overall_opacity", L"250", r).empty() &&
+            r.op == E::LightTableOp::OverallOpacity && r.value == 100, "opacity is limited to 100");
+        chk(!E::parse_light_table_request(L"lighttable.color_mode", L"Sepia", r).empty() &&
+            !E::parse_light_table_request(L"lighttable.color", L"nonsense", r).empty() &&
+            !E::parse_light_table_request(L"lighttable.opacity", L"half", r).empty() &&
+            !E::parse_light_table_request(L"lighttable.size", L"1", r).empty(), "a value CSP has no use for is refused with a reason");
+
+        E::LightTablePod pod{};
+        chk(E::light_table_refusal(pod, E::LightTableOp::Mode).find(L"No canvas") == 0, "no canvas: says so");
+        pod.canvas = entry(0);
+        chk(E::light_table_refusal(pod, E::LightTableOp::Mode).find(L"No light table layer is selected") == 0,
+            "nothing selected on the light table: says so");
+        chk(E::light_table_refusal(pod, E::LightTableOp::OverallOpacity).empty(), "the overall opacity needs no selected image");
+        pod.layer = entry(1);
+        chk(E::light_table_refusal(pod, E::LightTableOp::Mode).empty(), "a selected image is fine");
+
+        std::wstring why;
+        auto idle = std::make_unique<ExpandedAutoActionsEngine>();
+        chk(!idle->test_write_state(L"lighttable.color_mode", L"Monochrome", why) && !why.empty(),
+            "outside CSP the step fails with a reason");
+
+        ExpandedAutoAction a{};
+        const wchar_t* kSteps[3][2] = { { L"lighttable.color_mode", L"Half color" }, { L"lighttable.color", L"#FF8000" },
+                                        { L"lighttable.opacity", L"40" } };
+        for (const auto& s : kSteps) {
+            ActionBlock b{};
+            b.kind = Kind::SetState; b.lhs = s[0]; b.op = L"="; b.rhs = s[1];
+            a.blocks.push_back(b);
+        }
+        const std::wstring script = actions_dsl::serialize_to_script(a);
+        const auto back = actions_dsl::parse_from_script(script);
+        actions_dsl::EvalContext ctx{};
+        chk(actions_dsl::validate_script(script).empty(), "the script checker knows the light table keys");
+        chk(back.size() == 3u, "three script lines");
+        for (size_t i = 0; i < back.size() && i < 3u; ++i) {
+            chk(back[i].kind == Kind::SetState && back[i].lhs == a.blocks[i].lhs && back[i].rhs == a.blocks[i].rhs &&
+                actions_dsl::eval_expr(back[i].rhs, ctx) == a.blocks[i].rhs, "a light table step survives Script mode");
+        }
+        bool listed = false;
+        for (const auto& it : E::make_csp_state_key_pick_items(true)) listed = listed || it.val == L"lighttable.color_mode";
+        chk(listed, "the Studio offers the light table keys");
     }
     if (fails == 0) std::printf("  [PASS] Actions+ recording\n");
     return fails;
