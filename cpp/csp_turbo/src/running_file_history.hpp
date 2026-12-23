@@ -18,6 +18,7 @@
 #include <cstring>
 #include <cwchar>
 #include <deque>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -422,6 +423,10 @@ public:
     }
 
     void shutdown(bool process_terminating = false) {
+        if (auto ax = try_get_aux()) {
+            ax->worker_restart_due.store(false, std::memory_order_release);
+            ax->shutting_down.store(true, std::memory_order_release);
+        }
         stop_worker_.store(true, std::memory_order_release);
         if (wake_event_) SetEvent(wake_event_);
         const bool clean_ok = !FatalCrashLatch::is_fatal_crash_cross_gen();
@@ -511,25 +516,7 @@ public:
         }
 
         // Stop previous generation's worker cleanly and respawn on THIS generation's worker_proc
-        bool can_respawn = true;
-        if (worker_thread_) {
-            stop_worker_.store(true, std::memory_order_release);
-            if (wake_event_) SetEvent(wake_event_);
-            const DWORD wr = WaitForSingleObject(worker_thread_, 4000);
-            if (wr == WAIT_OBJECT_0) {
-                CloseHandle(worker_thread_);
-                worker_thread_ = nullptr;
-            } else {
-                can_respawn = false;
-            }
-        }
-        if (can_respawn) {
-            if (!wake_event_) {
-                wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            }
-            stop_worker_.store(false, std::memory_order_release);
-            worker_thread_ = CreateThread(nullptr, 0, &RunningFileHistoryEngine::worker_proc, this, 0, nullptr);
-        }
+        restart_worker(4000u);
 
         // The pair may come from an older version that could mix up two drawings: passing it through the setter drops a
         // path that belongs to another drawing.
@@ -575,6 +562,7 @@ public:
     }
 
     void flush_dirty_tiles_for_test() { flush_dirty_tiles_on_ui_thread(); }
+    bool restart_worker_for_test(DWORD wait_ms) { return restart_worker(wait_ms); }
 
     // Runs the idle backup as if enough edits and enough quiet time had passed.
     void run_idle_backup_for_test() {
@@ -1605,6 +1593,11 @@ public:
         if (auto ax = get_aux()) {
             ax->last_enqueued_cp_edit_tick.store(last_edit_tick_.load(std::memory_order_relaxed), std::memory_order_release);
         }
+        // The remembered match can still be the first file of a Save As. From here on, edits are queued behind the new
+        // file's checkpoint, so they can go to its history. Not earlier: before this they would end up on its old one.
+        if (!info.is_internal_backup) {
+            if (auto ax = get_aux()) ax->doc_map_epoch.fetch_add(1, std::memory_order_release);
+        }
         BgTask task{};
         task.kind              = BgTask::Kind::SnapshotCheckpoint;
         task.atomic_guard_path = std::move(info.atomic_guard_path);
@@ -1919,6 +1912,14 @@ private:
         std::atomic<uint32_t>       pending_cp_tasks{0};
         std::atomic<uint32_t>       defer_retry_count{0};
         std::atomic<bool>           bg_executing{false};
+        bool                        bg_interrupted = false; // worker only: the running task gave way to a stop, not done
+        bool                        bg_must_finish = false; // worker only: the running task may not give way
+        std::mutex                  worker_mtx;             // guards starting and stopping the worker
+        std::atomic<bool>           worker_restart_due{false};
+        std::atomic<bool>           shutting_down{false};   // no next worker: nothing will build on a late checkpoint
+        // Tree and preview payloads stay with the version of the DLL that queued them. Numbers that never repeat across
+        // versions let a worker tell its own from those of the next one.
+        const uint64_t              token_base = (GetTickCount64() << 20) | 1ULL;
         std::atomic<void*>          last_canvas_model{nullptr};
         std::atomic<const uint8_t*> last_indexed_root{nullptr};
         std::atomic<bool>           unbacked_edit_pending{false};
@@ -2103,7 +2104,7 @@ private:
             std::vector<uint8_t>    blob;
             std::array<uint8_t, 16> hash{};
         };
-        uint64_t next_tree_tok = 1ULL; // guarded by state_mtx_
+        uint64_t next_tree_tok = token_base; // guarded by state_mtx_
         std::unordered_map<uint64_t, PendingTreePayload> pending_trees_by_tok; // per-task tree payload (keeps Gen-0 BgTask ABI & exact commit order!)
         std::unordered_map<std::string, std::array<uint8_t, 16>> last_queued_tree_hash_by_doc; // guarded by state_mtx_
         std::unordered_map<std::string, std::array<uint8_t, 16>> last_committed_tree_hash_by_doc; // guarded by state_mtx_
@@ -2132,7 +2133,7 @@ private:
         std::mutex                                         prev_mtx;
         std::unordered_map<std::string, PendingPreviewFrame> doc_base_previews; // pre-decoded on BG thread
         std::unordered_map<std::string, LivePreviewCanvas>   live_previews;     // UI-thread running thumbnail
-        std::atomic<uint64_t>                              next_prev_token{1};
+        std::atomic<uint64_t>                              next_prev_token{token_base};
         std::unordered_map<uint64_t, PendingPreviewFrame>  pending_previews;    // UI -> BG PNG encode handoff
 
         // Lock-free emergency crash sidecar POD state (0 mutex, 0 heap in crash handler)
@@ -4224,6 +4225,7 @@ private:
     void flush_dirty_tiles_on_ui_thread() {
         if (!is_ready() || !enabled_.load(std::memory_order_relaxed)) return;
         auto ax = get_aux();
+        restart_worker_if_due(ax.get());
         ax->diag_flush_in.fetch_add(1, std::memory_order_relaxed);
 
         // If mouse/pen button is currently down, defer WITHOUT draining dirty_ring_ so no stroke is ever dropped!
@@ -4950,18 +4952,65 @@ private:
                 get_aux()->pending_cp_tasks.fetch_add(1, std::memory_order_acq_rel);
             }
             if (wake_event_) SetEvent(wake_event_);
+            if (auto ax = try_get_aux()) restart_worker_if_due(ax.get());
         }
         return pushed;
     }
 
     void enqueue_layer_map_bootstrap() {
-        BgTask t{};
-        t.kind = BgTask::Kind::LoadLayerMap;
-        enqueue_bg_task(std::move(t));
-        // After the layer maps, so that the first strokes of the session do not wait for it.
-        BgTask r{};
-        r.kind = BgTask::Kind::RepairIdentities;
-        enqueue_bg_task(std::move(r));
+        // After the layer maps, so that the first strokes of the session do not wait for the repair.
+        for (const auto kind : { BgTask::Kind::LoadLayerMap, BgTask::Kind::RepairIdentities }) {
+            {
+                std::lock_guard<std::mutex> lk(bg_mtx_);
+                bool queued = false; // handed over by the previous worker
+                for (const auto& q : bg_queue_) queued = queued || q.kind == kind;
+                if (queued) continue;
+            }
+            BgTask t{};
+            t.kind = kind;
+            enqueue_bg_task(std::move(t));
+        }
+    }
+
+    // Stops the worker and starts one that runs this version's code. A task that cannot be interrupted, such as a large
+    // compaction, may take longer than `wait_ms`. Then the new worker starts as soon as the old one is gone: a session
+    // without a worker would lose every later edit.
+    bool restart_worker(DWORD wait_ms) {
+        auto ax = get_aux();
+        std::lock_guard<std::mutex> lk(ax->worker_mtx);
+        if (worker_thread_) {
+            stop_worker_.store(true, std::memory_order_release);
+            if (wake_event_) SetEvent(wake_event_);
+            if (WaitForSingleObject(worker_thread_, wait_ms) != WAIT_OBJECT_0) {
+                if (!ax->worker_restart_due.exchange(true, std::memory_order_acq_rel)) {
+                    bug_report::record_event(bug_report::EvtSrc::Diag, "History worker still busy: the new one starts when it is done");
+                }
+                return false;
+            }
+            CloseHandle(worker_thread_);
+            worker_thread_ = nullptr;
+        }
+        ax->worker_restart_due.store(false, std::memory_order_release);
+        if (!wake_event_) wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        {
+            // Strokes wait for checkpoints that are still queued, and this version has not counted the handed over ones.
+            std::lock_guard<std::mutex> qlk(bg_mtx_);
+            uint32_t n = 0u;
+            for (const auto& q : bg_queue_) {
+                if (q.kind == BgTask::Kind::SnapshotCheckpoint || q.kind == BgTask::Kind::CompactCheckpoint ||
+                    q.kind == BgTask::Kind::LoadLayerMap) ++n;
+            }
+            ax->pending_cp_tasks.store(n, std::memory_order_release);
+        }
+        stop_worker_.store(false, std::memory_order_release);
+        worker_thread_ = CreateThread(nullptr, 0, &RunningFileHistoryEngine::worker_proc, this, 0, nullptr);
+        if (wake_event_) SetEvent(wake_event_);
+        return worker_thread_ != nullptr;
+    }
+
+    // Never waits, so any thread may call it.
+    void restart_worker_if_due(AuxState* ax) {
+        if (ax && ax->worker_restart_due.load(std::memory_order_acquire)) restart_worker(0u);
     }
 
     static DWORD WINAPI worker_proc(LPVOID param) {
@@ -4982,7 +5031,7 @@ private:
         while (!stop_worker_.load(std::memory_order_acquire)) {
             if (wake_event_) WaitForSingleObject(wake_event_, 5000);
 
-            for (;;) {
+            while (!stop_worker_.load(std::memory_order_acquire)) {
                 BgTask task{};
                 auto ax = try_get_aux();
                 {
@@ -4994,9 +5043,13 @@ private:
                     // while this task has not started yet.
                     if (ax) ax->bg_executing.store(true, std::memory_order_release);
                 }
-                process_bg_task(task);
+                if (!run_bg_task(ax.get(), task, false)) {
+                    std::lock_guard<std::mutex> lk(bg_mtx_);
+                    bg_queue_.push_front(std::move(task));
+                }
                 if (ax) ax->bg_executing.store(false, std::memory_order_release);
             }
+            if (stop_worker_.load(std::memory_order_acquire)) break;
 
             const uint64_t now = GetTickCount64();
             if (now - last_hb_ms >= 30000ULL) {
@@ -5016,6 +5069,72 @@ private:
                 last_prune_ms = now;
             }
         }
+        finish_queue_before_stop();
+    }
+
+    // False when the task gave way to a stop and has to be run again.
+    bool run_bg_task(AuxState* ax, const BgTask& task, bool must_finish) {
+        if (ax) { ax->bg_interrupted = false; ax->bg_must_finish = must_finish; }
+        process_bg_task(task);
+        return !(ax && ax->bg_interrupted);
+    }
+
+    // Edits are written before the worker stops: their layer tree and preview live in this version of the DLL, so nobody
+    // else can write them. Everything else is complete in itself, goes back into the queue in the same order and is run by
+    // the next worker. The exception is a checkpoint with edits of the same drawing behind it. An edit is stored on top of
+    // the newest checkpoint, so written first it would be missing from everything that builds on that checkpoint.
+    void finish_queue_before_stop() {
+        auto ax = try_get_aux();
+        if (!ax) return;
+        std::deque<BgTask> mine, later;
+        {
+            std::lock_guard<std::mutex> lk(bg_mtx_);
+            mine.swap(bg_queue_);
+            ax->bg_executing.store(true, std::memory_order_release);
+        }
+        bool hand_over_rest = false;
+        while (!mine.empty()) {
+            BgTask t = std::move(mine.front());
+            mine.pop_front();
+            bool run_now = false;
+            if (!hand_over_rest) {
+                if (t.kind == BgTask::Kind::WriteTileCommit || t.kind == BgTask::Kind::AttachCommitPreview) {
+                    // After a slow stop the queue can hold edits of the next version. They stay together, in order.
+                    run_now = has_own_payloads(ax.get(), t);
+                    hand_over_rest = !run_now;
+                } else if (t.kind == BgTask::Kind::SnapshotCheckpoint && !ax->shutting_down.load(std::memory_order_acquire)) {
+                    for (const auto& n : mine) {
+                        run_now = run_now || (n.kind == BgTask::Kind::WriteTileCommit &&
+                                              (n.doc_id == t.doc_id || t.reason == "idle_structural"));
+                    }
+                }
+            }
+            if (!run_now || !run_bg_task(ax.get(), t, true)) later.push_back(std::move(t));
+        }
+        std::lock_guard<std::mutex> lk(bg_mtx_);
+        bg_queue_.insert(bg_queue_.begin(), std::make_move_iterator(later.begin()), std::make_move_iterator(later.end()));
+        ax->bg_executing.store(false, std::memory_order_release);
+    }
+
+    bool has_own_payloads(AuxState* ax, const BgTask& t) {
+        if (t.reason.compare(0, 3, "pv:") == 0) {
+            const uint64_t tok = std::strtoull(t.reason.c_str() + 3, nullptr, 10);
+            if (tok < ax->token_base || tok >= ax->next_prev_token.load(std::memory_order_acquire)) return false;
+        }
+        const size_t tr = t.reason.find("|tr:");
+        if (tr != std::string::npos) {
+            const uint64_t tok = std::strtoull(t.reason.c_str() + tr + 4u, nullptr, 10);
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            if (tok < ax->token_base || tok >= ax->next_tree_tok) return false;
+        }
+        return true;
+    }
+
+    // Asked at the points where a task can be given up without leaving anything half done.
+    bool give_way_to_stop(AuxState* ax) const noexcept {
+        if (!stop_worker_.load(std::memory_order_acquire) || ax->bg_must_finish) return false;
+        ax->bg_interrupted = true;
+        return true;
     }
 
     static bool copy_file_with_retry(const std::wstring& src, const std::wstring& dst) noexcept {
@@ -5058,7 +5177,7 @@ private:
                 out_canvas = meta.recovery_canvas_name;
                 return true;
             },
-            [&]() { return !stop_worker_.load(std::memory_order_acquire) && (GetTickCount64() - t0) < kMaxMs; });
+            [&]() { return !give_way_to_stop(ax) && (GetTickCount64() - t0) < kMaxMs; });
         if (!r.found.empty()) {
             std::lock_guard<std::mutex> lk(state_mtx_);
             for (const auto& f : r.found) remember_doc_path_locked(ax, f.first, f.second);
@@ -5080,7 +5199,7 @@ private:
             std::shared_ptr<AuxState> a;
             bool active = false;
             ~PendingDecGuard() {
-                if (active && a) {
+                if (active && a && !a->bg_interrupted) { // an interrupted task goes back into the queue
                     uint32_t cur = a->pending_cp_tasks.load(std::memory_order_acquire);
                     while (cur > 0u && !a->pending_cp_tasks.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
                 }
@@ -5117,7 +5236,7 @@ private:
             }
 
             for (const auto& d : targets) {
-                if (stop_worker_.load(std::memory_order_acquire)) break;
+                if (give_way_to_stop(ax.get())) break;
                 bool have_map = false;
                 {
                     std::lock_guard<std::mutex> lk(state_mtx_);
@@ -5215,7 +5334,7 @@ private:
             static constexpr DWORD kFinalizeDelaysMs[] = { 0u, 40u, 80u, 150u, 250u, 400u, 600u, 800u, 1000u };
             bool finalized = false;
             for (DWORD d_ms : kFinalizeDelaysMs) {
-                if (stop_worker_.load(std::memory_order_acquire)) return;
+                if (give_way_to_stop(ax.get())) return;
                 if (d_ms > 0u) Sleep(d_ms);
                 if (is_clip_finalized_with_sqli(task.source_clip)) {
                     finalized = true;
@@ -5601,7 +5720,7 @@ private:
             if (!task.atomic_guard_path.empty() && !task.source_clip.empty()) {
                 static constexpr DWORD kGuardDelaysMs[] = { 0u, 40u, 80u, 150u, 250u, 400u, 600u };
                 for (DWORD d_ms : kGuardDelaysMs) {
-                    if (stop_worker_.load(std::memory_order_acquire)) return;
+                    if (give_way_to_stop(ax.get())) return;
                     if (d_ms > 0u) Sleep(d_ms);
                     if (is_clip_finalized_with_sqli(task.source_clip)) break;
                 }

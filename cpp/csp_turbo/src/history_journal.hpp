@@ -1048,7 +1048,8 @@ public:
     // path in the other rows and in the RecoveryInfo of the history's own backups. Only a path that hashes to the id
     // counts, so nothing is guessed. What stays unresolved is shown as an unknown drawing until its file is opened again.
     //   read_recovery_info(clip, out_file_path, out_canvas_name) -> false when the file has none
-    //   keep_going() -> false when the time is up; the lock is never held while a backup is read
+    //   keep_going() -> false when the time is up or the worker has to stop; the next start does the rest. Nothing wrong
+    //   is shown until then, because readers check the label too. The lock is never held while a backup is read.
     template <typename ReadRecoveryInfo, typename KeepGoing>
     HistoryIdentityRepair repair_document_identities(ReadRecoveryInfo&& read_recovery_info, KeepGoing&& keep_going) {
         struct Row { std::string id; std::wstring path; std::wstring name; };
@@ -1078,11 +1079,12 @@ public:
             }
         }
 
-        // First pass: no file is read, so every wrong name is gone at once.
+        // First pass: no file is read, so the wrong names are gone quickly.
         std::vector<Row*> wrong_now, unknown_before;
         for (auto& r : rows) {
             const bool unsaved = history_util::is_unsaved_canvas_path(r.path);
             if (!unsaved && history_util::path_matches_doc_id(r.id, r.path)) continue;
+            if (!keep_going()) { res.out_of_time = true; return res; }
             const auto hit = path_of.find(r.id);
             if (hit != path_of.end()) {
                 ++res.wrong;
@@ -2288,13 +2290,18 @@ public:
         // 2. For each document touched by a dead unclean session whose newest commit/ctem is newer than last_save_epoch
         std::unordered_set<std::string> seen_docs;
         if (!dead_sessions.empty()) {
+            // The save date in a row is only as good as its path: with another drawing's path the date may be that
+            // drawing's too, and would hide this recovery. Then the history's own newest "save" checkpoint counts.
             const char* q =
                 "SELECT d.doc_id, d.file_path, d.display_name, d.last_save_epoch, "
-                "       c.commit_id, c.checkpoint_id, c.created_utc, c.created_epoch, c.session_id, c.op_kind "
+                "       c.commit_id, c.checkpoint_id, c.created_utc, c.created_epoch, c.session_id, c.op_kind, COALESCE(p.saved, 0) "
                 "FROM commits c "
                 "JOIN documents d ON d.doc_id = c.doc_id "
                 "JOIN sessions s ON s.session_id = c.session_id "
-                "WHERE s.clean_exit = 0 AND s.session_id != ?1 AND (c.created_epoch > d.last_save_epoch OR c.op_kind = 13) "
+                "LEFT JOIN (SELECT doc_id, MAX(created_epoch) AS saved FROM checkpoints WHERE reason = 'save' GROUP BY doc_id) p "
+                "  ON p.doc_id = d.doc_id "
+                "WHERE s.clean_exit = 0 AND s.session_id != ?1 "
+                "  AND (c.created_epoch > MIN(d.last_save_epoch, COALESCE(p.saved, 0)) OR c.op_kind = 13) "
                 "ORDER BY c.created_epoch DESC, c.commit_id DESC;";
             struct AggDoc {
                 PendingRecoveryItem item;
@@ -2302,6 +2309,7 @@ public:
                 int32_t             max_op    = 0;
             };
             std::unordered_map<std::string, AggDoc> agg;
+            std::unordered_map<std::string, int64_t> saved_at;
             std::vector<std::string> order;
 
             void* st = nullptr;
@@ -2319,6 +2327,14 @@ public:
                     const int64_t cpid = sq.column_int64(st, 5);
                     const int64_t ep   = sq.column_int64(st, 7);
                     const int32_t op   = sq.column_int(st, 9);
+
+                    auto sit = saved_at.find(did);
+                    if (sit == saved_at.end()) {
+                        const auto* p = sq.column_text(st, 1);
+                        const bool own = p && history_util::path_matches_doc_id(did, utf8_to_wide(reinterpret_cast<const char*>(p)));
+                        sit = saved_at.emplace(did, sq.column_int64(st, own ? 3 : 10)).first;
+                    }
+                    if (op != 13 && ep <= sit->second) continue;
 
                     auto it = agg.find(did);
                     if (it == agg.end()) {
@@ -2914,22 +2930,31 @@ private:
     }
 
     // Used by the repair only. Does nothing when the row changed since it was read, for example because its file was
-    // opened in the meantime.
+    // opened in the meantime. A wrong path can have brought the other drawing's save date with it, so the date is taken
+    // from the history's own checkpoints then.
     bool relabel_document(const std::string& doc_id, const std::wstring& old_path, const std::wstring& new_path) {
         std::lock_guard<std::mutex> lk(mtx_);
-        std::wstring stored;
-        if (!read_document_path_locked(doc_id, stored) || stored != old_path) return false;
+        if (!db_) return false;
         const auto& sq = WinSqlite3Api::get();
+        const std::string old_u8  = wide_to_utf8(old_path);
         const std::string path_u8 = wide_to_utf8(new_path);
         const std::string name_u8 = wide_to_utf8(new_path.empty() ? std::wstring(history_util::kUnknownDrawingName)
                                                                   : history_util::extract_filename(new_path));
         void* st = nullptr;
         bool ok = false;
-        if (sq.prepare_v2(db_, "UPDATE documents SET file_path = ?2, display_name = ?3 WHERE doc_id = ?1;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+        const char* sql = old_path.empty()
+            ? "UPDATE documents SET file_path = ?2, display_name = ?3 WHERE doc_id = ?1 AND file_path = ?4;"
+            : "UPDATE documents SET file_path = ?2, display_name = ?3, "
+              "last_save_epoch = COALESCE((SELECT MAX(created_epoch) FROM checkpoints WHERE doc_id = ?1 AND reason = 'save'), 0), "
+              "last_save_utc = COALESCE((SELECT created_utc FROM checkpoints WHERE doc_id = ?1 AND reason = 'save' "
+              "ORDER BY created_epoch DESC LIMIT 1), '') "
+              "WHERE doc_id = ?1 AND file_path = ?4;";
+        if (sq.prepare_v2(db_, sql, -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
             sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
             sq.bind_text(st, 2, path_u8.c_str(), -1, WinSqlite3Api::transient_dtor());
             sq.bind_text(st, 3, name_u8.c_str(), -1, WinSqlite3Api::transient_dtor());
-            ok = (sq.step(st) == WinSqlite3Api::kDone);
+            sq.bind_text(st, 4, old_u8.c_str(), -1, WinSqlite3Api::transient_dtor());
+            ok = (sq.step(st) == WinSqlite3Api::kDone) && (!sq.changes || sq.changes(db_) > 0);
             sq.finalize(st);
         }
         return ok;

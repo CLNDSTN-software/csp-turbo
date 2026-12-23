@@ -17,6 +17,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace history_identity_tests {
@@ -62,7 +63,7 @@ inline int64_t sql_int(const std::wstring& db_path, const std::string& sql) {
     return t.empty() ? 0 : std::strtoll(t.c_str(), nullptr, 10);
 }
 
-inline std::string quoted(const std::wstring& w) {
+inline std::string sql_quoted(const std::wstring& w) {
     std::string out = "'";
     for (char c : wide_to_utf8(w)) {
         out.push_back(c);
@@ -99,7 +100,7 @@ inline bool edit_clip_database(const std::wstring& clip, const std::string& sql)
 inline bool add_recovery_info(const std::wstring& clip, const std::wstring& file_path, const std::wstring& canvas_name) {
     return edit_clip_database(clip,
         "CREATE TABLE RecoveryInfo(_PW_ID INTEGER PRIMARY KEY, FilePath TEXT, CanvasName TEXT);"
-        "INSERT INTO RecoveryInfo VALUES(1, " + quoted(file_path) + ", " + quoted(canvas_name) + ");");
+        "INSERT INTO RecoveryInfo VALUES(1, " + sql_quoted(file_path) + ", " + sql_quoted(canvas_name) + ");");
 }
 
 // Makes the file bigger, so that it does not count as a copy of an existing checkpoint.
@@ -602,7 +603,7 @@ inline void test_repair(Checker& chk, const std::wstring& root) {
     };
     auto label_of = [](const Drawing& x) { return x.path + L"|" + x.file_name(); };
     auto spoil = [&](const std::string& id, const std::wstring& path) {
-        sql_exec(db, "UPDATE documents SET file_path = " + quoted(path) + ", display_name = " + quoted(extract_filename(path)) +
+        sql_exec(db, "UPDATE documents SET file_path = " + sql_quoted(path) + ", display_name = " + sql_quoted(extract_filename(path)) +
                      " WHERE doc_id = '" + id + "';");
     };
 
@@ -660,9 +661,18 @@ inline void test_repair(Checker& chk, const std::wstring& root) {
         const auto r2 = st.repair_document_identities(read_info, [] { return true; });
         chk(!r2.changed && r2.wrong == 0u && dump() == after, "a second run changes nothing");
 
-        // Out of time: wrong names are gone all the same, and the next start finishes the job
+        // Told to stop at once: nothing is written, and the wrong names are still not shown
         spoil_all();
-        const auto r3 = st.repair_document_identities(read_info, [] { return false; });
+        const std::string spoiled = dump();
+        const auto r0 = st.repair_document_identities(read_info, [] { return false; });
+        chk(r0.out_of_time && !r0.changed && dump() == spoiled, "the first pass stops when it is told to");
+        for (const auto& doc : st.list_documents()) {
+            if (doc.doc_id == a.id) chk(doc.display_name == kUnknownDrawingName, "wrong names stay hidden until the next start");
+        }
+
+        // Out of time after the first pass: wrong names are gone all the same, and the next start finishes the job
+        int asked = 0;
+        const auto r3 = st.repair_document_identities(read_info, [&] { return ++asked <= 5; });
         chk(r3.out_of_time && label(a.id) == label_of(a) && label(c.id) == L"|Unknown drawing", "out of time: wrong names are removed first");
         const auto r4 = st.repair_document_identities(read_info, [] { return true; });
         chk(r4.changed && label(c.id) == label_of(c), "the next start finds the rest");
@@ -697,8 +707,8 @@ inline void test_recovery_without_path(Checker& chk, const std::wstring& root) {
     crash_hardening_tests::set_file_mtime_past_sec(y.path, -600); // saved after the last edit
 
     auto offered = [&](const std::wstring& stored_path, const char* what) {
-        sql_exec(rig.db(), "UPDATE documents SET file_path = " + quoted(stored_path) + ", display_name = " +
-                           quoted(history_util::extract_filename(stored_path)) + " WHERE doc_id = '" + x.id + "';");
+        sql_exec(rig.db(), "UPDATE documents SET file_path = " + sql_quoted(stored_path) + ", display_name = " +
+                           sql_quoted(history_util::extract_filename(stored_path)) + " WHERE doc_id = '" + x.id + "';");
         HistoryJournalStore st;
         std::string err;
         chk(st.open(rig.dir, err), "store opens");
@@ -730,6 +740,192 @@ inline void test_recovery_without_path(Checker& chk, const std::wstring& root) {
     st.close(true);
 }
 
+// Cuts the link to the database at the end of the file, as in a file that is still being written. Returns the link.
+inline std::vector<uint8_t> unfinish_clip(const std::wstring& clip) {
+    std::vector<uint8_t> raw;
+    if (!read_file_bytes(clip, raw) || raw.size() < 96u) return {};
+    std::vector<uint8_t> link(raw.begin() + 0x30, raw.begin() + 0x38);
+    std::memset(raw.data() + 0x30, 0, 8u);
+    write_file_bytes(clip, raw.data(), raw.size());
+    return link;
+}
+
+inline bool finish_clip(const std::wstring& clip, const std::vector<uint8_t>& link) {
+    std::vector<uint8_t> raw;
+    if (link.size() != 8u || !read_file_bytes(clip, raw) || raw.size() < 96u) return false;
+    std::memcpy(raw.data() + 0x30, link.data(), 8u);
+    return write_file_bytes(clip, raw.data(), raw.size());
+}
+
+// ---------------------------------------------------------------------------
+// A save date that came from another drawing together with its path
+// ---------------------------------------------------------------------------
+inline void test_foreign_save_date(Checker& chk, const std::wstring& root) {
+    chk.where = "save date";
+    const std::wstring dir = root + L"\\save_date";
+    history_util::ensure_directory_recursive(dir);
+    Drawing x(dir + L"\\Edited.clip", 0x19); // saved, then edited, then the crash
+    Drawing z(dir + L"\\Saved.clip", 0x59);  // edited, then saved, then the crash
+    Drawing y(dir + L"\\Other.clip", 0x99);
+    chk(x.write_clip(x.path) && z.write_clip(z.path) && y.write_clip(y.path), "test files written");
+    for (const Drawing* d : { &x, &z, &y }) crash_hardening_tests::set_file_mtime_past_sec(d->path, 5000);
+
+    const std::wstring hist = dir + L"\\history";
+    const std::wstring db   = hist + L"\\history.db";
+    const int64_t now = history_util::utc_now_epoch_sec();
+    std::string err;
+    {
+        HistoryJournalStore st;
+        chk(st.open(hist, err), "store opens");
+        const int64_t cx = st.register_checkpoint(x.id, x.path, x.path, "save", 1);
+        const int64_t cz = st.register_checkpoint(z.id, z.path, z.path, "save", 1);
+        st.append_tile_commit(x.id, cx, 2, true, {}, nullptr, nullptr, nullptr, nullptr, now - 100);
+        st.append_tile_commit(z.id, cz, 2, true, {}, nullptr, nullptr, nullptr, nullptr, now - 100);
+        st.close(true);
+    }
+    auto at = [](int64_t t) { return std::to_string(t); };
+    auto spoil = [&]() {
+        sql_exec(db, "UPDATE sessions SET clean_exit = 0, pid = 0;");
+        sql_exec(db, "UPDATE checkpoints SET created_epoch = " + at(now - 200) + ", created_utc = 'x saved' WHERE doc_id = '" + x.id + "';"
+                     "UPDATE checkpoints SET created_epoch = " + at(now - 50) + ", created_utc = 'z saved' WHERE doc_id = '" + z.id + "';"
+                     "UPDATE documents SET file_path = " + sql_quoted(y.path) + ", display_name = 'Other.clip', last_save_utc = 'y saved', "
+                     "last_save_epoch = " + at(now) + ";");
+    };
+    auto check_offers = [&](HistoryJournalStore& st, const char* missing, const char* extra) {
+        const auto items = st.find_unclean_crash_recoveries();
+        chk(find_item(items, x.id) != nullptr, missing);
+        chk(find_item(items, z.id) == nullptr, extra);
+    };
+    spoil();
+    HistoryJournalStore st;
+    chk(st.open(hist, err), "store opens again");
+    check_offers(st, "another drawing's save date does not hide the recovery", "a drawing saved after its last stroke is not offered");
+
+    st.repair_document_identities([](const std::wstring&, std::wstring&, std::wstring&) { return false; }, [] { return true; });
+    auto dates = [&](const Drawing& d) {
+        return sql_text(db, "SELECT last_save_epoch || '/' || last_save_utc FROM documents WHERE doc_id = '" + d.id + "';");
+    };
+    chk(dates(x) == at(now - 200) + "/x saved" && dates(z) == at(now - 50) + "/z saved", "the repair restores the own save date");
+    check_offers(st, "offered after the repair", "still not offered after the repair");
+
+    // Opening the real files gives the rows their path back, and with it the date in the row counts again
+    st.upsert_document(x.id, x.path, false);
+    st.upsert_document(z.id, z.path, false);
+    check_offers(st, "offered with the path back", "still not offered with the path back");
+
+    // Never saved in this history
+    sql_exec(db, "UPDATE checkpoints SET reason = 'open' WHERE doc_id = '" + x.id + "';");
+    spoil();
+    st.repair_document_identities([](const std::wstring&, std::wstring&, std::wstring&) { return false; }, [] { return true; });
+    chk(dates(x) == "0/", "no save checkpoint: no save date");
+    st.close(true);
+}
+
+// ---------------------------------------------------------------------------
+// Save As over a file that already has a history with the same layers
+// ---------------------------------------------------------------------------
+inline void test_save_as_over_existing(Checker& chk, const std::wstring& root) {
+    chk.where = "save as over an existing file";
+    const std::wstring dir = root + L"\\save_over";
+    history_util::ensure_directory_recursive(dir);
+    Drawing first(dir + L"\\First.clip", 0x3A);
+    Drawing target(dir + L"\\Target.clip", 0x3A);
+    chk(first.write_clip(first.path) && target.write_clip(target.path) && pad_clip(target.path, 2000), "test files written");
+    Rig rig(dir + L"\\history");
+    rig.open(target);
+    rig.open(first);
+    rig.edit(first, 0x41u);
+    chk(rig.commits(first) == 1 && rig.commits(target) == 0, "before Save As the first file gets the edits");
+
+    // The checkpoint of the new file is still on its way when the next stroke comes
+    chk(pad_clip(target.path, 9000), "new contents written");
+    const auto link = unfinish_clip(target.path);
+    int token = 0;
+    PwString s(target.path);
+    rig.eng->on_db_chunk_open_pre(&token, s.raw, 0);
+    rig.eng->on_db_chunk_close_post(&token);
+    rig.show(first);
+    rig.touch_tile(first, 0x42u);
+    rig.eng->flush_dirty_tiles_for_test();
+    chk(finish_clip(target.path, link), "new file finished");
+    rig.settle();
+    chk(rig.commits(first) == 1 && rig.commits(target) == 1, "a stroke before the checkpoint is done goes to the new file");
+    chk(rig.checkpoints(target.id, "save") == 1 &&
+        sql_int(rig.db(), "SELECT checkpoint_id FROM commits WHERE doc_id = '" + target.id + "';") ==
+        sql_int(rig.db(), "SELECT checkpoint_id FROM checkpoints WHERE doc_id = '" + target.id + "' AND reason = 'save';"),
+        "and is stored on top of the new contents");
+    chk(rig.label_ok(first) && rig.label_ok(target), "both keep their name");
+}
+
+// ---------------------------------------------------------------------------
+// Hot reload while the worker is busy
+// ---------------------------------------------------------------------------
+inline void test_worker_restart(Checker& chk, const std::wstring& root) {
+    chk.where = "worker restart";
+    const std::wstring dir = root + L"\\restart";
+    history_util::ensure_directory_recursive(dir);
+    Drawing x(dir + L"\\Drawn.clip", 0x1C);
+    Drawing y(dir + L"\\Saving.clip", 0x5C);
+    chk(x.write_clip(x.path) && y.write_clip(y.path), "test files written");
+    Rig rig(dir + L"\\history");
+    rig.open(y);
+    rig.open(x);
+    rig.edit(x, 0x11u);
+
+    auto save_unfinished = [&](const Drawing& d) {
+        chk(pad_clip(d.path, 4000), "new contents written");
+        auto link = unfinish_clip(d.path);
+        int token = 0;
+        PwString s(d.path);
+        rig.eng->on_db_chunk_open_pre(&token, s.raw, 0);
+        rig.eng->on_db_chunk_close_post(&token);
+        return link;
+    };
+    auto stroke = [&](uint8_t fill) {
+        rig.show(x);
+        rig.touch_tile(x, fill);
+        rig.eng->flush_dirty_tiles_for_test();
+    };
+
+    // The worker waits for a file that is still being written; an edit is queued behind it
+    auto link = save_unfinished(y);
+    stroke(0x12u);
+    Sleep(60);
+    uint64_t t0 = GetTickCount64();
+    chk(rig.eng->restart_worker_for_test(4000u), "the worker is replaced");
+    chk(GetTickCount64() - t0 < 1500ULL, "without waiting for the queue");
+    chk(rig.commits(x) == 2, "the queued edit is written before the old worker ends");
+    chk(finish_clip(y.path, link), "file finished");
+    rig.settle();
+    chk(rig.checkpoints(y.id, "save") == 1, "the interrupted checkpoint is made by the new worker");
+
+    // A checkpoint with an edit of the same drawing behind it keeps its place
+    link = save_unfinished(x);
+    stroke(0x13u);
+    std::thread writer([&] { Sleep(300); finish_clip(x.path, link); });
+    chk(rig.eng->restart_worker_for_test(4000u), "the worker is replaced after the checkpoint");
+    writer.join();
+    rig.settle();
+    chk(rig.checkpoints(x.id, "save") == 1 && rig.commits(x) == 3, "checkpoint and edit are both there");
+    chk(sql_int(rig.db(), "SELECT checkpoint_id FROM commits WHERE doc_id = '" + x.id + "' ORDER BY commit_id DESC LIMIT 1;") ==
+        sql_int(rig.db(), "SELECT checkpoint_id FROM checkpoints WHERE doc_id = '" + x.id + "' AND reason = 'save';"),
+        "the edit is stored on top of the checkpoint");
+
+    // The old worker is stuck longer than the reload waits
+    {
+        auto held = rig.eng->store().lock_for_test();
+        stroke(0x14u);
+        Sleep(60);
+        chk(!rig.eng->restart_worker_for_test(50u), "a stuck worker is not replaced yet");
+    }
+    Sleep(200);
+    stroke(0x15u);
+    rig.settle();
+    chk(rig.commits(x) == 5, "the new worker starts once the old one is gone, and no edit is lost");
+    rig.edit(x, 0x16u);
+    chk(rig.commits(x) == 6 && rig.label_ok(x) && rig.label_ok(y), "the session goes on");
+}
+
 inline int run_history_identity_tests() {
     std::printf("\n=== HISTORY IDENTITY (own name, own file, own contents) ===\n");
     Checker chk;
@@ -750,6 +946,9 @@ inline int run_history_identity_tests() {
     test_store_rule(chk, root);
     test_repair(chk, root);
     test_recovery_without_path(chk, root);
+    test_foreign_save_date(chk, root);
+    test_save_as_over_existing(chk, root);
+    test_worker_restart(chk, root);
 
     crash_hardening_tests::del_tree_recursive(root);
     if (chk.fails == 0) std::printf("  [PASS] History identity suite\n");
