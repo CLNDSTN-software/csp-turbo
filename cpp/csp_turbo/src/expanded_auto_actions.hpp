@@ -359,6 +359,7 @@ struct TurboCustomActionCallbacks {
     bool (*get_active_doc_root_sp_fn)(void** out_ptr, void** out_ctrl)  = nullptr;
     bool (*is_temp_loop_active_fn)()                                    = nullptr;
     void (*invalidate_render_caches_fn)()                               = nullptr;
+    bool (*is_drawing_fn)(bool just_ended_too)                          = nullptr; // a pen or button is down (or was a moment ago)
 };
 
 // ============================================================================
@@ -3292,6 +3293,7 @@ public:
     static constexpr UINT_PTR kTimerKeyHold          = 2;
     static constexpr UINT_PTR kTimerRecorderPoll     = 3;
     static constexpr UINT_PTR kTimerTimelineParity   = 4;
+    static constexpr UINT_PTR kTimerStrokeEnd        = 5;
     static constexpr uint64_t kKeyHoldMs         = 250ULL;
     static constexpr uint64_t kKeyLongHoldMs     = 650ULL;
     static constexpr uint64_t kKeyDoubleTapMs    = 350ULL;
@@ -4548,6 +4550,28 @@ public:
         }
     }
 
+    // Empty when the value is there. `count` selected layers were read back one by one, `taken` of them have it. A read
+    // that failed has no canvas or layer in it, and its defaults never pass for an answer.
+    static std::wstring light_table_outcome(const LightTablePod& before, const LightTablePod& after, const LightTableReq& req,
+                                            size_t count, size_t taken, std::wstring& checked) {
+        checked.clear();
+        if (!after.canvas) return L"The result could not be read back";
+        if (req.op == LightTableOp::OverallOpacity) {
+            if (!light_table_has(after, req)) return L"CSP did not take the value";
+            checked = L"checked on the canvas";
+            return L"";
+        }
+        if (!after.layer || after.uuid.lo != before.uuid.lo || after.uuid.hi != before.uuid.hi) {
+            return L"The result could not be checked: another layer is selected now";
+        }
+        if (!light_table_has(after, req)) return L"CSP did not take the value (the selected layer may be locked)";
+        if (taken < count) {
+            return L"Only " + std::to_wstring(taken) + L" of " + std::to_wstring(count) + L" selected light table layers took the value (the others may be locked)";
+        }
+        checked = (count > 1u) ? L"checked on " + std::to_wstring(count) + L" selected layers" : std::wstring(L"checked on the current layer");
+        return L"";
+    }
+
     // Unit tests drive the recorder with made-up CSP state.
     struct RecTestState {
         std::wstring tool_uuid, tool_name, tool_group;
@@ -4596,12 +4620,20 @@ public:
     void test_rec_tool_setting(const std::wstring& key, const std::wstring& val) { rec_push_tool_setting(key, val, GetTickCount64()); }
     static void test_log(const std::wstring& msg) { log_action_event(L"TEST", msg); }
     static size_t test_log_lines() { std::lock_guard<std::mutex> lk(action_log_mtx()); return action_log_pending().size(); }
+    static std::vector<std::string> test_log_from(size_t at) {
+        std::lock_guard<std::mutex> lk(action_log_mtx());
+        const auto& q = action_log_pending();
+        return { q.begin() + static_cast<ptrdiff_t>(std::min(at, q.size())), q.end() };
+    }
+    void test_set_actions(const std::vector<ExpandedAutoAction>& list) { std::lock_guard<std::mutex> lk(mtx_); actions_ = list; }
     static std::string test_last_log_line() {
         std::lock_guard<std::mutex> lk(action_log_mtx());
         return action_log_pending().empty() ? std::string() : action_log_pending().back();
     }
     static bool test_read_tool_fx(const uint8_t* exe_base, const uint8_t* holder, ToolFx& out) { return read_tool_fx_seh(exe_base, holder, out); }
     size_t test_rec_steps() const { std::lock_guard<std::mutex> lk(mtx_); return recorder_.captured.size(); }
+    size_t test_waiting_runs() const { return waiting_runs_.size(); }
+    void   test_stroke_timer() { start_waiting_runs(); }
     bool test_write_state(const std::wstring& key, const std::wstring& val, std::wstring& why) { return write_live_state_by_key(key, val, nullptr, &why); }
     static uint32_t test_tool_prop_id(const std::wstring& key) {
         uint32_t id = 0u;
@@ -5210,6 +5242,76 @@ public:
         return total;
     }
 
+    // ---- Playback never changes pen dynamics or the light table under a running stroke ------------------------------
+    // An action with such a step that is started while the pen or a button is down waits for it to come up, then starts
+    // from its first step, so it finds the tool, layer and canvas of that moment. Asked for again meanwhile it still runs
+    // once; the down, hold and up events of one key count as different.
+    struct WaitingRun {
+        size_t                        idx = 0;
+        std::wstring                  name;               // the list may change before it runs
+        bool                          allow_prompts   = true;
+        bool                          respect_enabled = false;
+        bool                          has_key         = false;
+        actions_dsl::KeyEventSnapshot key{};
+    };
+    static constexpr const wchar_t* kDrawingNow = L"a stroke is being drawn";
+
+    static void add_waiting_run(std::vector<WaitingRun>& list, WaitingRun run) {
+        for (WaitingRun& w : list) {
+            if (w.idx == run.idx && w.name == run.name && w.has_key == run.has_key && w.key.state == run.key.state && w.key.vk == run.key.vk) {
+                w = std::move(run);
+                return;
+            }
+        }
+        if (list.size() < 32u) list.push_back(std::move(run));
+    }
+
+    // Before an action starts, a stroke that has only just ended counts as well: CSP may still be laying its last tiles.
+    // Between steps it must not: the tiles may be this action's own (a fill, then the dynamics).
+    bool stroke_running(bool just_ended_too = false) const noexcept { return custom_cbs_.is_drawing_fn && custom_cbs_.is_drawing_fn(just_ended_too); }
+    bool runs_wait_for_stroke() const noexcept { return !waiting_runs_.empty(); }
+
+    // Steps whose target is only known at run time (a variable in the key or value) count as well.
+    static bool step_needs_idle_pen(const ActionBlock& b) {
+        if (b.kind != ActionBlockKind::SetState) return false;
+        const std::wstring key = actions_dsl::lower_w(actions_dsl::strip_var_sigil(b.lhs));
+        if (key.find(L'$') != std::wstring::npos || key.rfind(L"lighttable.", 0) == 0) return true;
+        return key.rfind(L"tool.prop.", 0) == 0 && (is_tool_fx_value(b.rhs) || b.rhs.find(L'$') != std::wstring::npos);
+    }
+    static bool action_needs_idle_pen(const ExpandedAutoAction& act, const std::vector<ExpandedAutoAction>& all, int depth = 0) {
+        for (const ActionBlock& b : act.blocks) {
+            if (step_needs_idle_pen(b)) return true;
+            if (b.kind != ActionBlockKind::CallSubAction || depth >= 16) continue;
+            for (const auto& a : all) {
+                if (actions_dsl::lower_w(a.name) != actions_dsl::lower_w(b.lhs)) continue;
+                if (action_needs_idle_pen(a, all, depth + 1)) return true;
+                break;
+            }
+        }
+        return false;
+    }
+
+    void start_waiting_runs() {
+        if (waiting_runs_.empty() || stroke_running(true)) return;
+        if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) KillTimer(mh, kTimerStrokeEnd);
+        std::vector<WaitingRun> runs;
+        runs.swap(waiting_runs_);
+        for (const WaitingRun& w : runs) {
+            bool same = false;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                same = w.idx < actions_.size() && actions_[w.idx].name == w.name;
+            }
+            if (same) run_action_by_index(w.idx, w.allow_prompts, w.respect_enabled, w.has_key ? &w.key : nullptr);
+            else      log_action_event(L"RUN_SKIP", w.name + L": the list of actions changed while it waited");
+        }
+    }
+
+    void drop_waiting_runs() noexcept {
+        waiting_runs_.clear();
+        if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) KillTimer(mh, kTimerStrokeEnd);
+    }
+
     uint32_t run_action_by_index(
         size_t                               idx,
         bool                                 allow_prompts   = true,
@@ -5217,6 +5319,7 @@ public:
         const actions_dsl::KeyEventSnapshot* key_snap        = nullptr
     ) {
         ExpandedAutoAction copy;
+        bool wait = false;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (idx >= actions_.size()) return 0;
@@ -5225,8 +5328,21 @@ public:
                 log_action_event(L"RUN_SKIP_DISABLED", copy.name);
                 return 0;
             }
+            wait = in_action_exec_.load(std::memory_order_relaxed) == 0 && (stroke_running(true) || !waiting_runs_.empty()) &&
+                   action_needs_idle_pen(copy, actions_);
             last_error_block_idx_ = -1;
             last_error_msg_.clear();
+        }
+        if (wait) {
+            WaitingRun w{};
+            w.idx = idx; w.name = copy.name; w.allow_prompts = allow_prompts; w.respect_enabled = respect_enabled;
+            w.has_key = key_snap != nullptr;
+            if (key_snap) w.key = *key_snap;
+            add_waiting_run(waiting_runs_, std::move(w));
+            log_action_event(L"RUN_WAIT", copy.name + L": starts when the stroke ends");
+            ensure_msg_window();
+            if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) SetTimer(mh, kTimerStrokeEnd, 25, nullptr);
+            return 0;
         }
         // Triggers that fire by themselves (layer, document, key hold) pass no prompts; key triggers pass the key.
         const bool by_hand = allow_prompts && (!key_snap || copy.trigger == ActionTriggerKind::ManualHotkey ||
@@ -5299,6 +5415,7 @@ public:
         if (palette_host_.is_visible())    mask |= 1u;
         if (my_actions_host_.is_visible()) mask |= 2u;
         if (is_recording_fast()) toggle_recording(); // keeps the steps so far
+        drop_waiting_runs();
         pending_parity_sync_.store(false, std::memory_order_release);
         if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
             KillTimer(mh, kTimerLayerTrigger);
@@ -5329,6 +5446,7 @@ public:
         if (is_recording_fast()) {
             try { toggle_recording(); } catch (...) { recording_active_.store(false, std::memory_order_release); }
         }
+        drop_waiting_runs();
         HWND th = toast_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
         if (th && IsWindow(th)) DestroyWindow(th);
         HWND mh = msg_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
@@ -6330,20 +6448,18 @@ private:
         }
     }
 
-    // Pen dynamics: boost::any holder of shared_ptr<PWBrushEffectorSettings> (0x4B666E0). The fields are the ones
-    // PWBrushEffectorSettings::ToBlob 0x2E57FD0 saves; each curve is a PWBrushEffectorGraphData with its points at
+public: // for the unit tests
+    static constexpr uint64_t kFxHolderVt   = 0x4B666E0ULL; // boost::any holder of shared_ptr<PWBrushEffectorSettings>
+    static constexpr uint64_t kFxSettingsVt = 0x4D5B090ULL; // PWBrushEffectorSettings
+    static constexpr uint64_t kFxCurveVt    = 0x4D26C38ULL; // PWBrushEffectorGraphData
+
+    // Pen dynamics. The fields are the ones PWBrushEffectorSettings::ToBlob 0x2E57FD0 saves; each curve has its points at
     // +0x60 and their count at +0x160. Read directly, so nothing in CSP runs for it.
-    static bool read_tool_fx_seh(const uint8_t* exe_base, const uint8_t* holder, ToolFx& out) noexcept {
+    static bool read_tool_fx_settings_seh(uintptr_t settings_vt, uintptr_t curve_vt, const uint8_t* fx, ToolFx& out) noexcept {
         out = {};
-        if (!exe_base || !holder || reinterpret_cast<uintptr_t>(holder) < 0x10000ULL) return false;
+        if (!fx || reinterpret_cast<uintptr_t>(fx) < 0x10000ULL) return false;
         __try {
-            const uintptr_t base = reinterpret_cast<uintptr_t>(exe_base);
-            if (*reinterpret_cast<const uintptr_t*>(holder) != base + 0x4B666E0ULL) return false;
-            const auto* fx = *reinterpret_cast<const uint8_t* const*>(holder + 0x08);
-            if (!fx || reinterpret_cast<uintptr_t>(fx) < 0x10000ULL ||
-                *reinterpret_cast<const uintptr_t*>(fx) != base + 0x4D5B090ULL) {
-                return false;
-            }
+            if (*reinterpret_cast<const uintptr_t*>(fx) != settings_vt) return false;
             out.on           = *reinterpret_cast<const uint32_t*>(fx + 0x08);
             out.offered      = *reinterpret_cast<const uint32_t*>(fx + 0x0C);
             out.pressure_min = *reinterpret_cast<const int32_t*>(fx + 0x14);
@@ -6354,7 +6470,7 @@ private:
             for (int i = 0; i < 3; ++i) {
                 const auto* g = *reinterpret_cast<const uint8_t* const*>(fx + 0x28 + 0x10 * i);
                 if (!g) continue;
-                if (reinterpret_cast<uintptr_t>(g) < 0x10000ULL || *reinterpret_cast<const uintptr_t*>(g) != base + 0x4D26C38ULL) return false;
+                if (reinterpret_cast<uintptr_t>(g) < 0x10000ULL || *reinterpret_cast<const uintptr_t*>(g) != curve_vt) return false;
                 const int32_t n = *reinterpret_cast<const int32_t*>(g + 0x160);
                 if (n < 0 || n > kFxMaxCurvePoints) return false;
                 out.curve[i].count = n;
@@ -6364,6 +6480,21 @@ private:
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
         }
+    }
+
+private:
+    static bool read_tool_fx_seh(const uint8_t* exe_base, const uint8_t* holder, ToolFx& out) noexcept {
+        out = {};
+        if (!exe_base || !holder || reinterpret_cast<uintptr_t>(holder) < 0x10000ULL) return false;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(exe_base);
+        const uint8_t*  fx   = nullptr;
+        __try {
+            if (*reinterpret_cast<const uintptr_t*>(holder) != base + kFxHolderVt) return false;
+            fx = *reinterpret_cast<const uint8_t* const*>(holder + 0x08);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+        return read_tool_fx_settings_seh(base + kFxSettingsVt, base + kFxCurveVt, fx, out);
     }
 
     static std::wstring format_tool_holder_val_str(const ToolHolderValPod& pod) {
@@ -8989,15 +9120,27 @@ private:
         return ok;
     }
 
-    // Sets pen dynamics the way CSP's own dialog does (URBrushEffectorController 0x48BB70, 0x48BF20, 0x48C0E0, then
-    // 0x116C60B): the settings object the tool already owns is changed in place through CSP's setters, which keep each
-    // value in range, and the tool manager is told that this property changed. No object changes hands, except that
-    // GetEffector takes over the reference in `vdata`. Returns null on success, otherwise why nothing was set.
-    static const wchar_t* apply_tool_fx_seh(uint8_t* exe_base, void* tm_ptr, uint32_t pid, const ToolFx& f) noexcept {
-        if (!exe_base || !tm_ptr) return L"no tool is active";
+public:
+    // The CSP functions pen dynamics are written with. Unit tests put their own in place.
+    struct ToolFxApi {
+        uintptr_t holder_vt = 0, settings_vt = 0, curve_vt = 0;
+        void*   (__fastcall* active_vdata)(void* tm, BoostSharedPtr* out, int32_t shifted)                   = nullptr;
+        void*   (__fastcall* object_target)(void* tm, BoostSharedPtr* out)                                  = nullptr;
+        int32_t (__fastcall* effector)(void* tm, int32_t pid, BoostSharedPtr* vdata, BoostSharedPtr* out)   = nullptr;
+        void    (__fastcall* edited)(void* tm, int32_t pid, int32_t shifted)                                = nullptr;
+        void    (__fastcall* set_on)(void* fx, uint32_t source, int32_t on)                                 = nullptr;
+        int32_t (__fastcall* set_minimum)(void* fx, uint32_t source, int32_t percent)                       = nullptr;
+        int32_t (__fastcall* set_maximum)(void* fx, uint32_t source, int32_t percent)                       = nullptr;
+        void    (__fastcall* set_points)(void* curve, int32_t count, const double* xy)                      = nullptr;
+        int32_t (__fastcall* has_preview)(int32_t pid)                                                      = nullptr;
+        void    (__fastcall* refresh_preview)(void* tm)                                                     = nullptr;
+    };
+
+    static bool resolve_tool_fx_api_seh(uint8_t* exe_base, ToolFxApi& api) noexcept {
         struct Fn { uint64_t rva; uint8_t head[8]; };
         static constexpr Fn kFns[] = {
             { 0x2B11780ULL, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74 } }, // PWToolManager::GetActiveVData
+            { 0x2B11E10ULL, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C } }, // PWToolManager::GetObjectTarget
             { 0x118E200ULL, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C } }, // PWToolManager::GetEffector
             { 0x2B21B40ULL, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C } }, // PWToolManager::NotifyPropEdited
             { 0x2E58610ULL, { 0x40, 0x53, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x8B } }, // PWBrushEffectorSettings::SetOn
@@ -9005,80 +9148,194 @@ private:
             { 0x2E58570ULL, { 0xB8, 0x01, 0x00, 0x00, 0x00, 0x41, 0x83, 0xF8 } }, // PWBrushEffectorSettings::SetMaximum
             { 0x252CFF0ULL, { 0x89, 0x91, 0x60, 0x01, 0x00, 0x00, 0x48, 0x63 } }, // PWBrushEffectorGraphData::SetPoints
         };
-        using GetVDataFn  = void*(__fastcall*)(void* tm, BoostSharedPtr* out, int32_t shifted);
-        using GetFxFn     = int32_t(__fastcall*)(void* tm, int32_t pid, BoostSharedPtr* vdata, BoostSharedPtr* out);
-        using EditedFn    = void(__fastcall*)(void* tm, int32_t pid, int32_t shifted);
-        using SetOnFn     = void(__fastcall*)(void* fx, uint32_t source, int32_t on);
-        using SetLimitFn  = int32_t(__fastcall*)(void* fx, uint32_t source, int32_t percent);
-        using SetPointsFn = void(__fastcall*)(void* curve, int32_t count, const double* xy);
-        using IsPrevFn    = int32_t(__fastcall*)(int32_t pid);
-        using RefPrevFn   = void(__fastcall*)(void* tm);
-
-        BoostSharedPtr settings{ nullptr, nullptr };
-        const wchar_t* why = nullptr;
+        api = {};
+        if (!exe_base) return false;
         __try {
             for (const Fn& fn : kFns) {
-                if (std::memcmp(exe_base + fn.rva, fn.head, sizeof(fn.head)) != 0) return L"this Clip Studio Paint version is not supported";
+                if (std::memcmp(exe_base + fn.rva, fn.head, sizeof(fn.head)) != 0) return false;
             }
-            BoostSharedPtr vdata{ nullptr, nullptr };
-            reinterpret_cast<GetVDataFn>(exe_base + 0x2B11780ULL)(tm_ptr, &vdata, 0);
-            if (!vdata.ptr) return L"no tool is active";
-            if (reinterpret_cast<GetFxFn>(exe_base + 0x118E200ULL)(tm_ptr, static_cast<int32_t>(pid), &vdata, &settings) == 0 || !settings.ptr) {
-                why = L"the current tool has no such setting";
-            } else {
-                auto* fx = reinterpret_cast<uint8_t*>(settings.ptr);
-                const uintptr_t base = reinterpret_cast<uintptr_t>(exe_base);
-                const uint32_t offered = (*reinterpret_cast<const uintptr_t*>(fx) == base + 0x4D5B090ULL)
-                                             ? *reinterpret_cast<const uint32_t*>(fx + 0x0C) : 0u;
-                const uint32_t want = f.on & f.offered & kFxAllSources;
-                if ((want & ~offered) != 0u || offered == 0u) {
-                    why = L"the current tool does not offer these pen dynamics";
-                } else {
-                    const auto set_on    = reinterpret_cast<SetOnFn>(exe_base + 0x2E58610ULL);
-                    const auto set_min   = reinterpret_cast<SetLimitFn>(exe_base + 0x2E585B0ULL);
-                    const auto set_max   = reinterpret_cast<SetLimitFn>(exe_base + 0x2E58570ULL);
-                    const auto set_curve = reinterpret_cast<SetPointsFn>(exe_base + 0x252CFF0ULL);
-                    const int32_t minimum[4] = { f.pressure_min, f.tilt_min, f.velocity_min, f.random_min };
-                    for (int i = 0; i < 4; ++i) {
-                        const uint32_t source = kFxPressure << i;
-                        if ((offered & source) == 0u) continue;
-                        set_on(fx, source, (want & source) ? 1 : 0); // makes the curve when there is none yet
-                        (void)set_min(fx, source, minimum[i]);
-                        if (source == kFxTilt) (void)set_max(fx, source, f.tilt_max);
-                        if (i == 3 || f.curve[i].count == 0) continue;
-                        void* curve = *reinterpret_cast<void* const*>(fx + 0x28 + 0x10 * i);
-                        if (curve && *reinterpret_cast<const uintptr_t*>(curve) == base + 0x4D26C38ULL) {
-                            set_curve(curve, f.curve[i].count, &f.curve[i].xy[0][0]);
-                        } else if (want & source) {
-                            why = L"Clip Studio Paint did not make the curve";
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+        const uintptr_t base = reinterpret_cast<uintptr_t>(exe_base);
+        api.holder_vt   = base + kFxHolderVt;
+        api.settings_vt = base + kFxSettingsVt;
+        api.curve_vt    = base + kFxCurveVt;
+        api.active_vdata    = reinterpret_cast<decltype(api.active_vdata)>(exe_base + 0x2B11780ULL);
+        api.object_target   = reinterpret_cast<decltype(api.object_target)>(exe_base + 0x2B11E10ULL);
+        api.effector        = reinterpret_cast<decltype(api.effector)>(exe_base + 0x118E200ULL);
+        api.edited          = reinterpret_cast<decltype(api.edited)>(exe_base + 0x2B21B40ULL);
+        api.set_on          = reinterpret_cast<decltype(api.set_on)>(exe_base + 0x2E58610ULL);
+        api.set_minimum     = reinterpret_cast<decltype(api.set_minimum)>(exe_base + 0x2E585B0ULL);
+        api.set_maximum     = reinterpret_cast<decltype(api.set_maximum)>(exe_base + 0x2E58570ULL);
+        api.set_points      = reinterpret_cast<decltype(api.set_points)>(exe_base + 0x252CFF0ULL);
+        api.has_preview     = reinterpret_cast<decltype(api.has_preview)>(exe_base + 0x2D344A0ULL);
+        api.refresh_preview = reinterpret_cast<decltype(api.refresh_preview)>(exe_base + 0x2B24D40ULL);
+        return true;
+    }
+
+    // Does anything else CSP keeps at hand hold these settings, or one of their curves? CSP makes a settings object for each
+    // sub tool and setting (0x2E567F0 beside every place that stores one; resetting copies deeply, 0x31404A0), so normally
+    // nothing does. Exception seen: 0x4A2D70 gives the dual brush's dynamics to the brush itself in the same tool.
+    // Looks through the tool manager's own list of tools: shared +0xB0, current +0xC0, the two before +0xD0 / +0xE0,
+    // temporary +0x1C0. True also when it cannot tell.
+    static bool tool_fx_is_shared_seh(const ToolFxApi& api, void* tm_ptr, const uint8_t* active, uint32_t pid, const uint8_t* fx) noexcept {
+        __try {
+            const auto* mgr = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(tm_ptr) + 0x40);
+            if (!mgr || !active || !fx) return true;
+            const uint8_t* lists[6] = { active };
+            static constexpr size_t kSlots[5] = { 0xB0, 0xC0, 0xD0, 0xE0, 0x1C0 };
+            for (int i = 0; i < 5; ++i) lists[i + 1] = *reinterpret_cast<const uint8_t* const*>(mgr + kSlots[i]);
+            for (int i = 0; i < 6; ++i) {
+                if (!lists[i] || (i > 0 && lists[i] == active)) continue;
+                const auto* head = *reinterpret_cast<const uint8_t* const*>(lists[i] + 0x08);
+                if (!head) continue;
+                const uint8_t* stack[64]{};
+                int depth = 0, seen = 0;
+                stack[depth++] = *reinterpret_cast<const uint8_t* const*>(head + 0x08);
+                while (depth > 0) {
+                    const uint8_t* n = stack[--depth];
+                    if (!n || n[0x19] != 0) continue;
+                    if (++seen > 4096 || depth > 61) return true;
+                    stack[depth++] = *reinterpret_cast<const uint8_t* const*>(n + 0x00);
+                    stack[depth++] = *reinterpret_cast<const uint8_t* const*>(n + 0x10);
+                    const auto* h = *reinterpret_cast<const uint8_t* const*>(n + 0x28);
+                    if (!h || *reinterpret_cast<const uintptr_t*>(h) != api.holder_vt) continue;
+                    if (i == 0 && *reinterpret_cast<const uint32_t*>(n + 0x20) == pid) continue;
+                    const auto* other = *reinterpret_cast<const uint8_t* const*>(h + 0x08);
+                    if (other == fx) return true;
+                    if (!other) continue;
+                    for (int a = 0; a < 3; ++a) {
+                        const auto* mine = *reinterpret_cast<const uint8_t* const*>(fx + 0x28 + 0x10 * a);
+                        for (int b = 0; mine && b < 3; ++b) {
+                            if (mine == *reinterpret_cast<const uint8_t* const*>(other + 0x28 + 0x10 * b)) return true;
                         }
                     }
-                    reinterpret_cast<EditedFn>(exe_base + 0x2B21B40ULL)(tm_ptr, static_cast<int32_t>(pid), 0);
-                    if (reinterpret_cast<IsPrevFn>(exe_base + 0x2D344A0ULL)(static_cast<int32_t>(pid)) != 0) {
-                        reinterpret_cast<RefPrevFn>(exe_base + 0x2B24D40ULL)(tm_ptr);
+                }
+            }
+            return false;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return true;
+        }
+    }
+
+    // One pass over the settings object with CSP's own setters. False when one of them did not take its value.
+    static bool write_tool_fx_seh(const ToolFxApi& api, uint8_t* fx, uint32_t offered, const ToolFx& f) noexcept {
+        __try {
+            const int32_t minimum[4] = { f.pressure_min, f.tilt_min, f.velocity_min, f.random_min };
+            bool ok = true;
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t source = kFxPressure << i;
+                if ((offered & source) == 0u) continue;
+                const bool on = f.is_on(source);
+                api.set_on(fx, source, on ? 1 : 0); // makes the curve when there is none yet
+                ok = api.set_minimum(fx, source, minimum[i]) != 0 && ok; // 0: CSP put another number there
+                if (source == kFxTilt) ok = api.set_maximum(fx, source, f.tilt_max) != 0 && ok;
+                if (i == 3 || f.curve[i].count == 0) continue;
+                void* curve = *reinterpret_cast<void* const*>(fx + 0x28 + 0x10 * i);
+                if (curve && *reinterpret_cast<const uintptr_t*>(curve) == api.curve_vt) {
+                    api.set_points(curve, f.curve[i].count, &f.curve[i].xy[0][0]);
+                } else {
+                    ok = ok && !curve && !on;
+                }
+            }
+            return ok;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    // Sets pen dynamics the way CSP's own dialog does. Opening it (0x11A07C0) takes the active tool's settings object
+    // through GetActiveVData 0x11A0988 and GetEffector 0x11A0C66 and keeps that very object (0x48B098); each change calls
+    // the setters on it (0x48BC3F, 0x48C04D, 0x48C18C, 0x48C1AE), and the handler of the event that follows (0x116C400)
+    // tells the tool manager (0x116C60B), unless an object selected on the canvas is being edited (0x116C565).
+    // Everything is checked before the first change, and the old values go back when one is not taken.
+    // Returns null when the tool has the values, otherwise why it does not.
+    static const wchar_t* apply_tool_fx_seh(const ToolFxApi& api, void* tm_ptr, uint32_t pid, const ToolFx& f) noexcept {
+        if (!tm_ptr) return L"no tool is active";
+        BoostSharedPtr target{ nullptr, nullptr }, active{ nullptr, nullptr }, lent{ nullptr, nullptr }, settings{ nullptr, nullptr };
+        const wchar_t* why = nullptr;
+        __try {
+            ToolFx before{}, now{};
+            const uint8_t* own = nullptr;
+            uint8_t*       fx  = nullptr;
+            api.object_target(tm_ptr, &target);
+            if (target.ptr) {
+                why = L"an object is selected on the canvas, and its own settings would change";
+            }
+            if (!why) {
+                api.active_vdata(tm_ptr, &active, 0);
+                if (!active.ptr) why = L"no tool is active";
+            }
+            if (!why) {
+                own = pw_variant_find_prop_holder_seh(reinterpret_cast<const uint8_t*>(active.ptr), pid);
+                api.active_vdata(tm_ptr, &lent, 0); // GetEffector gives this reference back
+                const int32_t found = api.effector(tm_ptr, static_cast<int32_t>(pid), &lent, &settings);
+                lent = { nullptr, nullptr };
+                fx = reinterpret_cast<uint8_t*>(settings.ptr);
+                if (found == 0 || !fx) {
+                    why = L"the current tool has no such setting";
+                } else if (!own || *reinterpret_cast<const uintptr_t*>(own) != api.holder_vt ||
+                           *reinterpret_cast<uint8_t* const*>(own + 0x08) != fx) {
+                    why = L"this setting is shared by all tools";
+                } else if (tool_fx_is_shared_seh(api, tm_ptr, reinterpret_cast<const uint8_t*>(active.ptr), pid, fx)) {
+                    why = L"another tool or setting uses the same pen dynamics";
+                } else if (!read_tool_fx_settings_seh(api.settings_vt, api.curve_vt, fx, before) || tool_fx_problem(before)) {
+                    why = L"the tool's present pen dynamics are of an unknown kind";
+                } else if ((f.on & f.offered & kFxAllSources & ~before.offered) != 0u) {
+                    why = L"the current tool does not offer these pen dynamics";
+                } else if (f.random_min < 0 && (before.offered & kFxRandom) != 0u &&
+                           (*reinterpret_cast<const uint32_t*>(fx + 0x10) & 1u) == 0u) {
+                    why = L"this setting takes no negative minimum for random";
+                }
+            }
+            if (!why && tool_fx_difference(f, before)) {
+                if (!write_tool_fx_seh(api, fx, before.offered, f) ||
+                    !read_tool_fx_settings_seh(api.settings_vt, api.curve_vt, fx, now) || tool_fx_difference(f, now)) {
+                    const bool back = write_tool_fx_seh(api, fx, before.offered, before) &&
+                                      read_tool_fx_settings_seh(api.settings_vt, api.curve_vt, fx, now) && !tool_fx_difference(before, now);
+                    why = back ? L"Clip Studio Paint did not take a value; the old ones are back"
+                               : L"Clip Studio Paint did not take a value, and the old ones could not all be put back: check the setting";
+                }
+                api.edited(tm_ptr, static_cast<int32_t>(pid), 0);
+                if (api.has_preview(static_cast<int32_t>(pid)) != 0) api.refresh_preview(tm_ptr);
+                if (!why) {
+                    // What the tool holds once everything in CSP has heard of the change.
+                    own = pw_variant_find_prop_holder_seh(reinterpret_cast<const uint8_t*>(active.ptr), pid);
+                    if (!own || *reinterpret_cast<const uintptr_t*>(own) != api.holder_vt ||
+                        !read_tool_fx_settings_seh(api.settings_vt, api.curve_vt, *reinterpret_cast<const uint8_t* const*>(own + 0x08), now) ||
+                        tool_fx_difference(f, now)) {
+                        why = L"Clip Studio Paint changed the values again";
                     }
                 }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            why = L"Clip Studio Paint refused it";
+            why = L"Clip Studio Paint reported an error: check the setting";
         }
         release_sp_seh(settings);
+        release_sp_seh(active);
+        release_sp_seh(target);
         return why;
     }
 
+private:
     bool set_tool_fx(uint32_t pid, const std::wstring& val, std::wstring& refusal) const noexcept {
         ToolFx f{};
         const wchar_t* why = decode_tool_fx(val, f);
+        if (!why && stroke_running()) why = kDrawingNow;
         if (!why) {
+            ToolFxApi api{};
             BoostSharedPtr tm{ nullptr, nullptr };
             if (!exe_base_ || !g_sym_table.map_loaded() || !fn_get_main_tm_ || !call_get_main_tm_seh(tm) || !tm.ptr) {
                 why = L"no tool is active";
+            } else if (!resolve_tool_fx_api_seh(exe_base_, api)) {
+                why = L"this Clip Studio Paint version is not supported";
             } else {
                 internal_setting_tool_prop_.store(true, std::memory_order_release);
-                why = apply_tool_fx_seh(exe_base_, tm.ptr, pid, f);
+                why = apply_tool_fx_seh(api, tm.ptr, pid, f);
                 internal_setting_tool_prop_.store(false, std::memory_order_release);
-                release_sp_seh(tm);
             }
+            release_sp_seh(tm);
         }
         if (why) refusal = why;
         return why == nullptr;
@@ -9436,8 +9693,29 @@ private:
 
     static int32_t pct_of_256(int32_t raw) noexcept { return (std::clamp(raw, 0, 256) * 100 + 128) / 256; }
 
+    static void read_light_table_layer(const uint8_t* l, LightTablePod& p) noexcept {
+        p.layer   = l;
+        p.uuid.lo = *reinterpret_cast<const uint64_t*>(l + g_csp_structs.pwlayer_uuid_lo);
+        p.uuid.hi = *reinterpret_cast<const uint64_t*>(l + g_csp_structs.pwlayer_uuid_hi);
+        int32_t on = 0;
+        pw_layer_get_ext_int32(l, 0x0Cu, on);
+        p.mode = light_table_mode(on != 0, *reinterpret_cast<const int32_t*>(l + 0x1A4));
+        pw_layer_get_ext_rgb(l, 0x0Au, p.main_rgb);
+        pw_layer_get_ext_rgb(l, 0x0Bu, p.sub_rgb);
+        p.opacity_pct = pct_of_256(*reinterpret_cast<const int32_t*>(l + 0x1A0));
+    }
+    static bool read_light_table_layer_seh(const void* layer, LightTablePod& out) noexcept {
+        if (!is_light_table_layer_521_seh(layer)) return false;
+        __try {
+            read_light_table_layer(reinterpret_cast<const uint8_t*>(layer), out);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
     // What the palette reads (0x5AACF0, 0xAC9A10, 0x2A84150), straight from memory. Leaves `out` empty when nothing is open.
-    static void read_light_table_pod_seh(uint8_t* exe_base, const BoostSharedPtr& cm, LightTablePod& out) noexcept {
+    static bool read_light_table_pod_seh(uint8_t* exe_base, const BoostSharedPtr& cm, LightTablePod& out) noexcept {
         BoostSharedPtr cur{ nullptr, nullptr };
         LightTablePod p{};
         bool ok = false;
@@ -9455,17 +9733,7 @@ private:
                 using GetCurLayerFn = BoostSharedPtr*(__fastcall*)(void*, BoostSharedPtr*);
                 reinterpret_cast<GetCurLayerFn>(exe_base + 0x2A82BC0ULL)(cm.ptr, &cur);
                 const auto* l = reinterpret_cast<const uint8_t*>(cur.ptr);
-                if (l && is_pw_layer_light_table(l)) {
-                    p.layer   = l;
-                    p.uuid.lo = *reinterpret_cast<const uint64_t*>(l + g_csp_structs.pwlayer_uuid_lo);
-                    p.uuid.hi = *reinterpret_cast<const uint64_t*>(l + g_csp_structs.pwlayer_uuid_hi);
-                    int32_t on = 0;
-                    pw_layer_get_ext_int32(l, 0x0Cu, on);
-                    p.mode = light_table_mode(on != 0, *reinterpret_cast<const int32_t*>(l + 0x1A4));
-                    pw_layer_get_ext_rgb(l, 0x0Au, p.main_rgb);
-                    pw_layer_get_ext_rgb(l, 0x0Bu, p.sub_rgb);
-                    p.opacity_pct = pct_of_256(*reinterpret_cast<const int32_t*>(l + 0x1A0));
-                }
+                if (l && is_pw_layer_light_table(l)) read_light_table_layer(l, p);
                 ok = true;
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -9473,6 +9741,7 @@ private:
         }
         release_sp_seh(cur);
         if (ok) out = p;
+        return ok;
     }
 
     void read_light_table_state(LightTablePod& out) const {
@@ -9489,7 +9758,7 @@ private:
         }
         if (!exe_base_ || !g_sym_table.map_loaded()) return;
         BoostSharedPtr cm{ nullptr, nullptr };
-        if (acquire_active_cm_seh(cm) && cm.ptr) read_light_table_pod_seh(exe_base_, cm, out);
+        if (acquire_active_cm_seh(cm) && cm.ptr) (void)read_light_table_pod_seh(exe_base_, cm, out);
         release_sp_seh(cm);
     }
 
@@ -9563,28 +9832,68 @@ private:
         }
     }
 
-    // Empty when the light table now looks as asked; otherwise why not.
-    std::wstring set_light_table_state(const std::wstring& key, const std::wstring& val) {
+    // The selected light table layers, found the way CSP's own functions find them (0x2347A50: all selected layers of the
+    // canvas, from the root down). Just `current` when it is not among them.
+    static std::vector<const void*> selected_light_table_layers(const void* current) {
+        std::vector<const void*> out;
+        if (!current) return out;
+        std::vector<void*> stack{ walk_layer_parent_seh(const_cast<void*>(current), 32) };
+        bool has_current = false;
+        for (uint32_t seen = 0; !stack.empty() && seen < 8192u; ++seen) {
+            void* l = stack.back();
+            stack.pop_back();
+            if (is_layer_selected_521_seh(l) && is_light_table_layer_521_seh(l)) {
+                has_current = has_current || l == current;
+                out.push_back(l);
+            }
+            const BoostSharedPtr *b = nullptr, *e = nullptr;
+            if (!read_layer_children_521_seh(l, b, e)) continue;
+            for (const BoostSharedPtr* it = b; it < e; ++it) {
+                if (is_live_sp_521_seh(*it) && it->ptr != l) stack.push_back(it->ptr);
+            }
+        }
+        if (!has_current) out.assign(1, current);
+        return out;
+    }
+
+    // Empty when the light table now looks as asked; otherwise why not. `checked` says what was read back.
+    std::wstring set_light_table_state(const std::wstring& key, const std::wstring& val, std::wstring& checked) {
+        checked.clear();
         LightTableReq req{};
         std::wstring why = parse_light_table_request(key, val, req);
         if (!why.empty()) return why;
-        LightTablePod now{};
-        read_light_table_state(now);
-        why = light_table_refusal(now, req.op);
-        if (!why.empty()) return why;
+        if (stroke_running()) return std::wstring(L"Nothing was changed: ") + kDrawingNow;
 
+        // One canvas from the first look to the last, whatever becomes the active one meanwhile.
+        LightTablePod before{};
         BoostSharedPtr cm{ nullptr, nullptr };
-        if (!acquire_active_cm_seh(cm) || !cm.ptr) return L"No canvas is open";
+        const bool open = exe_base_ && g_sym_table.map_loaded() && acquire_active_cm_seh(cm) && cm.ptr;
+        if (open) (void)read_light_table_pod_seh(exe_base_, cm, before);
+        why = light_table_refusal(before, req.op);
+        if (!why.empty()) {
+            release_sp_seh(cm);
+            return why;
+        }
+        const std::vector<const void*> layers = selected_light_table_layers(req.op == LightTableOp::OverallOpacity ? nullptr : before.layer);
         internal_setting_state_.store(true, std::memory_order_release);
         const LightTableCall res = invoke_light_table_521_seh(exe_base_, cm, req);
         internal_setting_state_.store(false, std::memory_order_release);
+
+        LightTablePod after{};
+        size_t taken = 0;
+        if (res == LightTableCall::Done) {
+            (void)read_light_table_pod_seh(exe_base_, cm, after);
+            for (const void* l : layers) {
+                LightTablePod one{};
+                if (read_light_table_layer_seh(l, one) && light_table_has(one, req)) ++taken;
+            }
+        }
         release_sp_seh(cm);
         if (res == LightTableCall::NotAllowed) return L"CSP does not allow it for the selected layer (it may be locked)";
         if (res == LightTableCall::UnknownCsp) return L"This version of CSP is not supported";
-        if (res != LightTableCall::Done)       return L"CSP reported an error";
         if (custom_cbs_.invalidate_render_caches_fn) custom_cbs_.invalidate_render_caches_fn();
-        read_light_table_state(now);
-        return light_table_has(now, req) ? L"" : L"CSP did not take the value (the selected layer may be locked)";
+        if (res != LightTableCall::Done)       return L"CSP reported an error";
+        return light_table_outcome(before, after, req, layers.size(), taken, checked);
     }
 
     // Unified live state reader (supports every layer.*, tool.*, tool.prop.<id>, color.*, canvas.*, timeline.*, view.*)
@@ -9644,8 +9953,10 @@ private:
             ok = set_color_state_521_seh(k, val);
             if (ok && opt_ctx) seed_live_tool_and_env_context(*opt_ctx);
         } else if (k.rfind(L"lighttable.", 0) == 0) {
-            const std::wstring why = set_light_table_state(k, val);
+            std::wstring checked;
+            const std::wstring why = set_light_table_state(k, val, checked);
             ok = why.empty();
+            if (ok) log_action_event(L"LIGHT_TABLE", k + L" = " + val + L" (" + checked + L")");
             if (!ok && opt_reason) *opt_reason = why;
             if (ok && opt_ctx) seed_live_tool_and_env_context(*opt_ctx);
         } else if (k.rfind(L"timeline.", 0) == 0) {
@@ -12026,6 +12337,10 @@ private:
         }
         if (self && msg == WM_TIMER && wp == kTimerKeyHold) {
             self->on_key_hold_timer_tick(hwnd);
+            return 0;
+        }
+        if (self && msg == WM_TIMER && wp == kTimerStrokeEnd) {
+            self->start_waiting_runs();
             return 0;
         }
         if (self && msg == WM_TIMER && wp == kTimerRecorderPoll) {
@@ -15320,6 +15635,7 @@ private:
     std::wstring          rec_log_wait_;                 // ... and its newest value, not logged yet
     std::wstring          state_refusal_;                // why the last write_live_state_by_key() was refused, when known
     const RecTestState*   rec_test_ = nullptr;
+    std::vector<WaitingRun> waiting_runs_;               // UI thread
     std::vector<ToolHistoryEntry>                  tool_history_;
     std::unordered_map<std::wstring, std::wstring> persistent_vars_;
     mutable std::unordered_map<uint32_t, ResolvedEvtInfo> evt_rev_cache_;
@@ -17023,7 +17339,8 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
                 }
                 st->engine->set_actions_and_save(st->acts, hwnd);
                 const uint32_t s = st->engine->run_action_by_index(static_cast<size_t>(st->sel_action), true);
-                st->status_banner = L"Executed " + std::to_wstring(s) + L" steps";
+                st->status_banner = (s == 0u && st->engine->runs_wait_for_stroke()) ? std::wstring(L"Starts when the pen or mouse button is up")
+                                                                                    : L"Executed " + std::to_wstring(s) + L" steps";
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }

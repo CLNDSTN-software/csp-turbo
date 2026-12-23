@@ -562,6 +562,227 @@ inline int run_actions_recording_tests() {
         for (const auto& it : E::make_csp_state_key_pick_items(true)) listed = listed || it.val == L"lighttable.color_mode";
         chk(listed, "the Studio offers the light table keys");
     }
+    // 14. Pen dynamics on CSP's objects: everything is checked first, and a value CSP does not take leaves the old ones.
+    {
+        using E = ExpandedAutoActionsEngine;
+        struct Fake {
+            alignas(16) uint8_t tm[0x60]{}, mgr[0x1E0]{}, vdata[2][0x20]{}, head[2][0x30]{}, node[2][2][0x30]{}, holder[2][2][0x18]{},
+                                fx[3][0x58]{}, curve[4][0x170]{};
+            int  edits = 0, sets = 0, spare = 1;     // spare: the curve SetOn hands out next
+            bool object = false, common = false, stubborn = false;
+        };
+        static Fake* s = nullptr;
+        static constexpr uintptr_t kHolder = 0x1111u, kSettings = 0x2222u, kCurve = 0x3333u;
+        const auto put = [](uint8_t* at, auto v) { std::memcpy(at, &v, sizeof(v)); };
+        // Tool 0 is the current one with density (0x3FD) and size (0x3E9); tool 1 is the one before.
+        const auto build = [&](Fake& k) {
+            s = &k;
+            put(k.tm + 0x40, &k.mgr[0]);
+            put(k.mgr + 0xC0, &k.vdata[0][0]);
+            put(k.mgr + 0xD0, &k.vdata[1][0]);
+            for (int t = 0; t < 2; ++t) {
+                put(k.vdata[t] + 0x08, &k.head[t][0]);
+                k.head[t][0x19] = 1;
+                put(k.head[t] + 0x08, &k.node[t][0][0]);
+                for (int n = 0; n < 2; ++n) {
+                    put(k.node[t][n] + 0x00, n == 0 ? &k.node[t][1][0] : &k.head[t][0]);
+                    put(k.node[t][n] + 0x10, &k.head[t][0]);
+                    put(k.node[t][n] + 0x20, n == 0 ? 0x3FDu : 0x3E9u);
+                    put(k.node[t][n] + 0x28, &k.holder[t][n][0]);
+                    put(k.holder[t][n], kHolder);
+                    put(k.holder[t][n] + 0x08, &k.fx[t == 0 ? n : 2][0]);
+                }
+            }
+            for (auto& f : k.fx) {
+                put(f, kSettings);
+                put(f + 0x0C, 0xF0u); put(f + 0x18, 100); put(f + 0x1C, 500);
+            }
+            for (auto& c : k.curve) put(c, kCurve);
+        };
+        E::ToolFxApi api{};
+        api.holder_vt = kHolder; api.settings_vt = kSettings; api.curve_vt = kCurve;
+        api.active_vdata  = [](void*, BoostSharedPtr* out, int32_t) -> void* { out->ptr = s->vdata[0]; return out; };
+        api.object_target = [](void*, BoostSharedPtr* out) -> void* { out->ptr = s->object ? static_cast<void*>(s->vdata[1]) : nullptr; return out; };
+        api.effector      = [](void*, int32_t pid, BoostSharedPtr*, BoostSharedPtr* out) -> int32_t {
+            if (pid != 0x3FD) return 0;
+            out->ptr = s->fx[s->common ? 2 : 0];
+            return 1;
+        };
+        api.edited = [](void*, int32_t, int32_t) { ++s->edits; };
+        api.set_on = [](void* f, uint32_t source, int32_t on) {
+            ++s->sets;
+            auto* p = static_cast<uint8_t*>(f);
+            uint32_t v = 0;
+            std::memcpy(&v, p + 8, 4);
+            v = on ? (v | source) : (v & ~source);
+            std::memcpy(p + 8, &v, 4);
+            const int i = source == kFxPressure ? 0 : source == kFxTilt ? 1 : source == kFxVelocity ? 2 : -1;
+            void* have = nullptr;
+            if (i < 0 || !on) return;
+            std::memcpy(&have, p + 0x28 + 0x10 * i, 8);
+            if (!have) { have = s->curve[s->spare++]; std::memcpy(p + 0x28 + 0x10 * i, &have, 8); }
+        };
+        api.set_minimum = [](void* f, uint32_t source, int32_t v) -> int32_t {
+            const int32_t took = std::clamp(v, 0, s->stubborn && source == kFxVelocity ? 3 : 100);
+            const size_t at = source == kFxPressure ? 0x14 : source == kFxTilt ? 0x18 : source == kFxVelocity ? 0x20 : 0x24;
+            std::memcpy(static_cast<uint8_t*>(f) + at, &took, 4);
+            return took == v;
+        };
+        api.set_maximum = [](void* f, uint32_t, int32_t v) -> int32_t { std::memcpy(static_cast<uint8_t*>(f) + 0x1C, &v, 4); return 1; };
+        api.set_points  = [](void* c, int32_t n, const double* xy) {
+            std::memcpy(static_cast<uint8_t*>(c) + 0x160, &n, 4);
+            std::memcpy(static_cast<uint8_t*>(c) + 0x60, xy, static_cast<size_t>(n) * 16u);
+        };
+        api.has_preview     = [](int32_t) -> int32_t { return 0; };
+        api.refresh_preview = [](void*) {};
+
+        ToolFx want{};
+        want.on = kFxPressure | kFxVelocity;
+        want.pressure_min = 20; want.velocity_min = 7;
+        for (const int i : { 0, 2 }) {
+            want.curve[i].count = 3;
+            want.curve[i].xy[1][0] = 0.5; want.curve[i].xy[1][1] = 0.25; want.curve[i].xy[2][0] = 1.0; want.curve[i].xy[2][1] = 1.0;
+        }
+        const auto apply = [&](Fake& k, uint32_t pid = 0x3FDu) { const wchar_t* w = E::apply_tool_fx_seh(api, k.tm, pid, want); return std::wstring(w ? w : L""); };
+        const auto untouched = [&](const Fake& k) { return k.sets == 0 && k.edits == 0; };
+        {
+            Fake k{}; build(k);
+            ToolFx now{};
+            chk(apply(k).empty() && k.edits == 1, "the tool gets the dynamics and is told once");
+            chk(E::read_tool_fx_settings_seh(kSettings, kCurve, k.fx[0], now) && !tool_fx_difference(want, now), "and holds them");
+            chk(apply(k).empty() && k.edits == 1, "the same values again change nothing");
+        }
+        { Fake k{}; build(k); k.object = true; chk(apply(k).find(L"object is selected") != std::wstring::npos && untouched(k), "not while an object is edited"); }
+        { Fake k{}; build(k); chk(apply(k, 0x43Au).find(L"no such setting") != std::wstring::npos && untouched(k), "not on a tool without the setting"); }
+        { Fake k{}; build(k); k.common = true; chk(apply(k).find(L"shared by all tools") != std::wstring::npos && untouched(k), "not on the setting all tools share"); }
+        { Fake k{}; build(k); put(k.holder[1][0] + 0x08, &k.fx[0][0]);
+          chk(apply(k).find(L"another tool") != std::wstring::npos && untouched(k), "not on settings another tool holds"); }
+        { Fake k{}; build(k); put(k.holder[0][1] + 0x08, &k.fx[0][0]);
+          chk(apply(k).find(L"another tool or setting") != std::wstring::npos && untouched(k), "not on settings another setting of the tool holds"); }
+        { Fake k{}; build(k); put(k.fx[0] + 0x28, &k.curve[0][0]); put(k.fx[1] + 0x38, &k.curve[0][0]);
+          chk(apply(k).find(L"another tool or setting") != std::wstring::npos && untouched(k), "not on a shared curve"); }
+        { Fake k{}; build(k); put(k.fx[0] + 0x28, &k.curve[0][0]); put(k.curve[0], uintptr_t{ 5 });
+          chk(apply(k).find(L"unknown kind") != std::wstring::npos && untouched(k), "not on a curve of another type"); }
+        { Fake k{}; build(k); put(k.fx[0] + 0x0C, 0x80u); chk(apply(k).find(L"does not offer") != std::wstring::npos && untouched(k), "not when the tool lacks the source"); }
+        {
+            Fake k{}; build(k);
+            want.random_min = -30;
+            chk(apply(k).find(L"no negative minimum") != std::wstring::npos && untouched(k), "a negative random minimum only where CSP keeps it");
+            want.random_min = 0;
+        }
+        {
+            Fake k{}; build(k); k.stubborn = true;
+            put(k.fx[0] + 0x14, 55);
+            ToolFx was{}, now{};
+            (void)E::read_tool_fx_settings_seh(kSettings, kCurve, k.fx[0], was);
+            const std::wstring why = apply(k);
+            chk(why.find(L"did not take a value; the old ones are back") != std::wstring::npos && k.edits == 1, "a value CSP changes is a failure");
+            chk(E::read_tool_fx_settings_seh(kSettings, kCurve, k.fx[0], now) && !tool_fx_difference(was, now) && now.on == 0u, "and nothing of it stays");
+        }
+        ToolFx other = want;
+        chk(!tool_fx_difference(want, other), "equal");
+        other.curve[2].xy[1][1] = 0.26;
+        chk(std::wstring(tool_fx_difference(want, other)) == L"velocity", "one curve point differs");
+        other = want; other.offered = kFxPressure;
+        chk(tool_fx_difference(want, other) != nullptr, "a source that is wanted but not offered differs");
+        want.on = kFxPressure;
+        chk(!tool_fx_difference(want, other), "one that is neither wanted nor offered does not");
+    }
+    // 15. An action that sets dynamics or the light table waits for the end of a stroke.
+    {
+        using E = ExpandedAutoActionsEngine;
+        static bool down = false, tail = false;
+        auto waiting = std::make_unique<E>();
+        waiting->set_toast_enabled(false);
+        TurboCustomActionCallbacks cbs{};
+        cbs.is_drawing_fn = [](bool just_ended_too) { return down || (just_ended_too && tail); };
+        waiting->set_custom_callbacks(cbs);
+        const auto step = [](Kind k, const wchar_t* lhs, const wchar_t* rhs) { ActionBlock b{}; b.kind = k; b.lhs = lhs; b.op = L"="; b.rhs = rhs; return b; };
+        std::vector<ExpandedAutoAction> list(4);
+        list[0].name = L"Light table"; list[0].skip_on_error = true;
+        list[0].blocks = { step(Kind::SetVar, L"a", L"1"), step(Kind::SetState, L"lighttable.opacity", L"40") };
+        list[1].name = L"Plain";    list[1].blocks = { step(Kind::SetVar, L"b", L"2") };
+        list[2].name = L"Caller";   list[2].blocks = { step(Kind::CallSubAction, L"light TABLE", L"") };
+        list[3].name = L"Variable"; list[3].blocks = { step(Kind::SetState, L"tool.prop.0x3FD", L"$saved") };
+        chk(E::action_needs_idle_pen(list[0], list) && !E::action_needs_idle_pen(list[1], list) && E::action_needs_idle_pen(list[2], list) &&
+            E::action_needs_idle_pen(list[3], list), "which actions wait");
+        chk(!E::step_needs_idle_pen(step(Kind::SetState, L"tool.prop.0x3FC", L"50")) && !E::step_needs_idle_pen(step(Kind::SetState, L"tool.brush_size", L"$x")) &&
+            E::step_needs_idle_pen(step(Kind::SetState, L"tool.prop.0x3FD", L"fx:1:00")), "ordinary settings run as before");
+        waiting->test_set_actions(list);
+
+        const auto ran = [](size_t from) {
+            std::string out;
+            for (const auto& l : E::test_log_from(from)) {
+                const size_t at = l.find("[RUN_START] ");
+                if (at != std::string::npos) out += l.substr(at + 12, l.find('\n') - at - 12) + "|";
+            }
+            return out;
+        };
+        size_t from = E::test_log_lines();
+        down = true;
+        chk(waiting->run_action_by_index(2) == 0u && waiting->run_action_by_index(0) == 0u && waiting->run_action_by_index(2) == 0u &&
+            waiting->runs_wait_for_stroke() && waiting->test_waiting_runs() == 2u, "asked for twice in a stroke it waits once");
+        (void)waiting->run_action_by_index(1);
+        chk(ran(from) == "Plain|", "an action without such steps runs at once");
+        waiting->test_stroke_timer();
+        chk(ran(from) == "Plain|", "nothing starts while the pen is down");
+        down = false; tail = true;
+        waiting->test_stroke_timer();
+        chk(ran(from) == "Plain|", "nor in the moment after");
+        tail = false;
+        waiting->test_stroke_timer();
+        waiting->test_stroke_timer();
+        chk(ran(from) == "Plain|Caller|Light table|" && !waiting->runs_wait_for_stroke(), "then each starts once, in the order asked for");
+        from = E::test_log_lines();
+        (void)waiting->run_action_by_index(0);
+        chk(ran(from) == "Light table|", "without a stroke it starts at once");
+        from = E::test_log_lines();
+        down = true;
+        (void)waiting->run_action_by_index(0);
+        list[0].name = L"Another";
+        waiting->test_set_actions(list);
+        down = false;
+        waiting->test_stroke_timer();
+        chk(ran(from).empty() && !waiting->runs_wait_for_stroke(), "an action that was replaced meanwhile does not start");
+        down = true;
+        (void)waiting->run_action_by_index(0);
+        waiting->drop_waiting_runs();
+        down = false;
+        waiting->test_stroke_timer();
+        chk(ran(from).empty(), "Stock Mode forgets what waits");
+        std::vector<E::WaitingRun> q;
+        E::WaitingRun key_down{}, key_up{};
+        key_down.has_key = key_up.has_key = true; key_down.key.state = L"down"; key_up.key.state = L"up";
+        E::add_waiting_run(q, key_down); E::add_waiting_run(q, key_up); E::add_waiting_run(q, key_down);
+        chk(q.size() == 2u && q[0].key.state == L"down" && q[1].key.state == L"up", "a key's down and up are two starts");
+        down = true;
+        std::wstring why;
+        chk(!waiting->test_write_state(L"lighttable.opacity", L"40", why) && why.find(L"stroke") != std::wstring::npos, "a write itself refuses during a stroke");
+        down = false;
+    }
+    // 16. The light table step says it worked only when the same layer shows it.
+    {
+        using E = ExpandedAutoActionsEngine;
+        E::LightTableReq r{};
+        E::LightTablePod before{}, after{};
+        std::wstring said;
+        (void)E::parse_light_table_request(L"lighttable.opacity", L"100", r); // what a pod that was never filled shows
+        before.canvas = &before; before.layer = &before; before.uuid = { 1u, 2u };
+        chk(E::light_table_outcome(before, {}, r, 1u, 1u, said).find(L"read back") != std::wstring::npos && said.empty(), "defaults are no answer");
+        after = before;
+        chk(E::light_table_outcome(before, after, r, 1u, 1u, said).empty() && said == L"checked on the current layer", "one layer");
+        chk(E::light_table_outcome(before, after, r, 3u, 3u, said).empty() && said == L"checked on 3 selected layers", "several layers");
+        chk(E::light_table_outcome(before, after, r, 3u, 2u, said).find(L"Only 2 of 3") == 0 && said.empty(), "a locked one among them");
+        after.uuid.hi = 3u;
+        chk(E::light_table_outcome(before, after, r, 1u, 1u, said).find(L"another layer") != std::wstring::npos, "another layer is no answer");
+        after = before; after.opacity_pct = 40;
+        chk(!E::light_table_outcome(before, after, r, 1u, 0u, said).empty(), "the old value is a failure");
+        (void)E::parse_light_table_request(L"lighttable.overall_opacity", L"50", r);
+        after = {};
+        chk(!E::light_table_outcome(before, after, r, 0u, 0u, said).empty(), "the canvas must be read as well");
+        after.canvas = &before;
+        chk(E::light_table_outcome(before, after, r, 0u, 0u, said).empty() && said == L"checked on the canvas", "overall opacity needs no layer");
+    }
     if (fails == 0) std::printf("  [PASS] Actions+ recording\n");
     return fails;
 }

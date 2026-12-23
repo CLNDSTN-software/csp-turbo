@@ -342,6 +342,7 @@ PWToolManager::FindNodeByUuid=0x2AFB950
 PWToolManager::GetActiveVData=0x2B11780
 PWToolManager::GetEffector=0x118E200
 PWToolManager::GetMainToolMgr=0x2B11380
+PWToolManager::GetObjectTarget=0x2B11E10
 PWToolManager::GetSLength=0x04A7DF0
 PWToolManager::GetVariantMgr=0x2050910
 PWToolManager::NotifyPropEdited=0x2B21B40

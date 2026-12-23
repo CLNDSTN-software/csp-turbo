@@ -180,6 +180,28 @@ inline const wchar_t* decode_tool_fx(const std::wstring& text, ToolFx& out) {
     return nullptr;
 }
 
+// Null when `now`, read back from CSP, is what was asked for; otherwise what differs. Only the sources the tool offers
+// count, and a curve only when it was asked for: CSP makes no curve for a source that was never on.
+inline const wchar_t* tool_fx_difference(const ToolFx& want, const ToolFx& now) noexcept {
+    const auto differs = [&](uint32_t source, int32_t a, int32_t b, int curve) {
+        if ((now.offered & source) == 0u) return want.is_on(source);
+        if (want.is_on(source) != now.is_on(source) || a != b) return true;
+        if (curve < 0 || want.curve[curve].count == 0) return false;
+        const ToolFxCurve& w = want.curve[curve];
+        const ToolFxCurve& n = now.curve[curve];
+        if (n.count == 0) return want.is_on(source);
+        return w.count != n.count || std::memcmp(w.xy, n.xy, static_cast<size_t>(w.count) * sizeof(w.xy[0])) != 0;
+    };
+    if (differs(kFxPressure, want.pressure_min, now.pressure_min, 0)) return L"pen pressure";
+    if (differs(kFxTilt, want.tilt_min, now.tilt_min, 1) ||
+        ((now.offered & kFxTilt) != 0u && want.tilt_max != now.tilt_max)) {
+        return L"tilt";
+    }
+    if (differs(kFxVelocity, want.velocity_min, now.velocity_min, 2)) return L"velocity";
+    if (differs(kFxRandom, want.random_min, now.random_min, -1)) return L"random";
+    return nullptr;
+}
+
 // "pen pressure = on, minimum 20%, curve with 4 points; random = on, minimum 10%"
 inline std::wstring describe_tool_fx(const ToolFx& f) {
     std::wstring out;

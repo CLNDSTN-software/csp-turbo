@@ -656,7 +656,9 @@ set_state <state_key> = <expr>
 
 Writes any Read/Write `layer.*`, `tool.*`, `tool.prop.<id>`, `color.*`, `timeline.*`, or `view.*` state key directly into Clip Studio Paint and refreshes context. Supports `toggle`, `invert`, and `flip` on all boolean keys and `color.slot`.
 
-Pen dynamics are stored as `fx:1:` followed by a long hex text: which of pen pressure, tilt, velocity and random are on, their minimum values, and the curves. Record them or read them with `get_state` instead of writing them by hand, and keep the text whole. A text that is cut or changed is refused, and so are dynamics the current tool does not offer.
+Pen dynamics are stored as `fx:1:` followed by a long hex text: which of pen pressure, tilt, velocity and random are on, their minimum values, and the curves. Record them or read them with `get_state` instead of writing them by hand, and keep the text whole. A text that is cut or changed is refused, and so are dynamics the current tool does not offer. While an object is selected with the Object tool they are refused too, because its own settings would change.
+
+An action that sets pen dynamics or the light table never starts in the middle of a stroke: it starts, once, when the pen or mouse button is up.
 
 Example:
 
