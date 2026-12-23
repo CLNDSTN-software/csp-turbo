@@ -149,6 +149,7 @@ public:
     static constexpr size_t kMaxEmergencyCallbacks = 8;
 
     static constexpr uint64_t kBootGuardHealthyMs    = 15000ULL;
+    static constexpr DWORD    kMiniDumpTimeoutMs     = 10000u; // longest a crash waits for its dump
 
     static const wchar_t* version_trace_path() noexcept {
         return (s_version_trace_override[0] != L'\0') ? s_version_trace_override : paths::version_trace_path();
@@ -245,8 +246,13 @@ public:
         s_init_tick_ms = tick_ms;
     }
 
-    static void write_minidump_for_test(EXCEPTION_POINTERS* ep, const wchar_t* trace_file_path) noexcept {
-        write_minidump_and_prune_seh(ep, trace_file_path);
+    // `block_until`: the helper thread waits for this event before it does anything.
+    static void write_minidump_for_test(EXCEPTION_POINTERS* ep, const wchar_t* trace_file_path,
+                                        DWORD timeout_ms = kMiniDumpTimeoutMs, HANDLE block_until = nullptr) noexcept {
+        write_minidump_on_helper(ep, trace_file_path, timeout_ms, block_until);
+    }
+    static bool is_minidump_running_for_test() noexcept {
+        return s_dump_running.load(std::memory_order_acquire) != 0u;
     }
 
     static bool is_boot_guard_armed_for_test() noexcept {
@@ -977,7 +983,6 @@ public:
 
 private:
     struct CrashScratchBuf {
-        struct DmpEnt { wchar_t name[MAX_PATH]; uint64_t ft; };
         CONTEXT          ctx_copy{};
         uint64_t         frames[24]{};
         char             buf[1024]{};
@@ -985,14 +990,30 @@ private:
         char             hook_buf[128]{};
         char             shield_buf[320]{};
         char             utc[32]{};
-        DmpEnt           ents[16]{};
-        WIN32_FIND_DATAW fd{};
-        wchar_t          dump_dir[MAX_PATH]{};
-        wchar_t          dmp_path[MAX_PATH]{};
-        wchar_t          pat[MAX_PATH]{};
-        wchar_t          delp[MAX_PATH]{};
     };
     static inline CrashScratchBuf s_scratch{};
+
+    // Everything the dump helper thread uses. After a timeout the crash handler goes on while the helper may still
+    // run, so this is separate from s_scratch, and the exception is a copy: the original is on the crashing stack.
+    struct MiniDumpJob {
+        struct DmpEnt { wchar_t name[MAX_PATH]; uint64_t ft; };
+        DWORD              crash_tid   = 0u;
+        HANDLE             done        = nullptr;
+        HANDLE             block_until = nullptr; // tests only
+        EXCEPTION_RECORD   record{};
+        CONTEXT            context{};
+        EXCEPTION_POINTERS pointers{};
+        wchar_t            trace_path[MAX_PATH]{};
+        char               buf[256]{};
+        DmpEnt             ents[16]{};
+        WIN32_FIND_DATAW   fd{};
+        wchar_t            dump_dir[MAX_PATH]{};
+        wchar_t            dmp_path[MAX_PATH]{};
+        wchar_t            pat[MAX_PATH]{};
+        wchar_t            delp[MAX_PATH]{};
+    };
+    static inline MiniDumpJob           s_dump_job{};
+    static inline std::atomic<uint32_t> s_dump_running{0u}; // 1 = s_dump_job belongs to a dump
 
     // dbghelp.h declares MINIDUMP_EXCEPTION_INFORMATION under pshpack4.h. With the default packing dbghelp reads
     // the pointer from the wrong place, fails and leaves an empty file.
@@ -1166,10 +1187,11 @@ private:
         CloseHandle(h);
     }
 
-    static void write_minidump_and_prune(EXCEPTION_POINTERS* ep, const wchar_t* trace_file_path) noexcept {
-        if (!s_minidump_enabled.load(std::memory_order_acquire) || !ep) return;
-        char* note = s_scratch.buf;
-        constexpr size_t kNoteCap = sizeof(s_scratch.buf);
+    // Runs on the helper thread and touches nothing but s_dump_job.
+    static void write_minidump_and_prune() noexcept {
+        const wchar_t* trace_file_path = s_dump_job.trace_path;
+        char* note = s_dump_job.buf;
+        constexpr size_t kNoteCap = sizeof(s_dump_job.buf);
         // Dynamically loaded only on fatal crash -> zero static dbghelp.dll PE import!
         HMODULE hDbg = LoadLibraryW(L"dbghelp.dll");
         auto fn_dump = hDbg ? reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(hDbg, "MiniDumpWriteDump")) : nullptr;
@@ -1179,7 +1201,7 @@ private:
             if (hDbg) FreeLibrary(hDbg);
             return;
         }
-        wchar_t* dump_dir = s_scratch.dump_dir;
+        wchar_t* dump_dir = s_dump_job.dump_dir;
         dump_dir[0] = L'\0';
         if (trace_file_path && trace_file_path[0]) {
             wcsncpy_s(dump_dir, MAX_PATH, trace_file_path, _TRUNCATE);
@@ -1199,7 +1221,7 @@ private:
 
         SYSTEMTIME st{};
         GetSystemTime(&st);
-        wchar_t* dmp_path = s_scratch.dmp_path;
+        wchar_t* dmp_path = s_dump_job.dmp_path;
         std::swprintf(dmp_path, MAX_PATH, L"%s\\csp_turbo_crash_%lu_%04u%02u%02uT%02u%02u%02uZ.dmp",
                       dump_dir, static_cast<unsigned long>(GetCurrentProcessId()),
                       st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
@@ -1211,8 +1233,8 @@ private:
             trace_minidump_result(trace_file_path, note);
         } else {
             MiniDumpExceptionInfoPod mei{};
-            mei.ThreadId          = GetCurrentThreadId();
-            mei.ExceptionPointers = ep;
+            mei.ThreadId          = s_dump_job.crash_tid; // not this helper thread
+            mei.ExceptionPointers = &s_dump_job.pointers;
             mei.ClientPointers    = FALSE;
             // MiniDumpNormal (0) | MiniDumpWithThreadInfo (0x1000)
             DWORD first_err = 0u, retry_err = 0u;
@@ -1238,51 +1260,112 @@ private:
         }
 
         // Keep newest 3 minidumps
-        wchar_t* pat = s_scratch.pat;
+        wchar_t* pat = s_dump_job.pat;
         std::swprintf(pat, MAX_PATH, L"%s\\csp_turbo_crash_*.dmp", dump_dir);
-        auto* ents = s_scratch.ents;
+        auto* ents = s_dump_job.ents;
         size_t cnt = 0;
-        std::memset(&s_scratch.fd, 0, sizeof(s_scratch.fd));
-        HANDLE hFind = FindFirstFileW(pat, &s_scratch.fd);
+        std::memset(&s_dump_job.fd, 0, sizeof(s_dump_job.fd));
+        HANDLE hFind = FindFirstFileW(pat, &s_dump_job.fd);
         if (hFind != INVALID_HANDLE_VALUE) {
             do {
-                if ((s_scratch.fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
-                if (s_scratch.fd.nFileSizeLow == 0u && s_scratch.fd.nFileSizeHigh == 0u) {
+                if ((s_dump_job.fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+                if (s_dump_job.fd.nFileSizeLow == 0u && s_dump_job.fd.nFileSizeHigh == 0u) {
                     // Older versions left empty dumps: they must not count as one of the three newest.
-                    std::swprintf(s_scratch.delp, MAX_PATH, L"%s\\%s", dump_dir, s_scratch.fd.cFileName);
-                    DeleteFileW(s_scratch.delp);
+                    std::swprintf(s_dump_job.delp, MAX_PATH, L"%s\\%s", dump_dir, s_dump_job.fd.cFileName);
+                    DeleteFileW(s_dump_job.delp);
                     continue;
                 }
                 if (cnt < 16u) {
-                    wcsncpy_s(ents[cnt].name, s_scratch.fd.cFileName, _TRUNCATE);
-                    ents[cnt].ft = (static_cast<uint64_t>(s_scratch.fd.ftLastWriteTime.dwHighDateTime) << 32) |
-                                   s_scratch.fd.ftLastWriteTime.dwLowDateTime;
+                    wcsncpy_s(ents[cnt].name, s_dump_job.fd.cFileName, _TRUNCATE);
+                    ents[cnt].ft = (static_cast<uint64_t>(s_dump_job.fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                                   s_dump_job.fd.ftLastWriteTime.dwLowDateTime;
                     ++cnt;
                 }
-            } while (FindNextFileW(hFind, &s_scratch.fd));
+            } while (FindNextFileW(hFind, &s_dump_job.fd));
             FindClose(hFind);
         }
         for (size_t i = 0; i < cnt; ++i) {
             for (size_t j = i + 1u; j < cnt; ++j) {
                 if (ents[j].ft > ents[i].ft) {
-                    const CrashScratchBuf::DmpEnt tmp = ents[i];
+                    const MiniDumpJob::DmpEnt tmp = ents[i];
                     ents[i] = ents[j];
                     ents[j] = tmp;
                 }
             }
         }
         for (size_t i = 3u; i < cnt; ++i) {
-            wchar_t* delp = s_scratch.delp;
+            wchar_t* delp = s_dump_job.delp;
             std::swprintf(delp, MAX_PATH, L"%s\\%s", dump_dir, ents[i].name);
             DeleteFileW(delp);
         }
         FreeLibrary(hDbg);
     }
 
-    static void write_minidump_and_prune_seh(EXCEPTION_POINTERS* ep, const wchar_t* trace_file_path) noexcept {
+    static void write_minidump_and_prune_seh() noexcept {
         __try {
-            write_minidump_and_prune(ep, trace_file_path);
+            write_minidump_and_prune();
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    static DWORD WINAPI minidump_thread_proc(LPVOID) noexcept {
+        const HANDLE done = s_dump_job.done; // the job may belong to another dump as soon as s_dump_running is 0
+        if (s_dump_job.block_until) WaitForSingleObject(s_dump_job.block_until, INFINITE);
+        write_minidump_and_prune_seh();
+        s_dump_running.store(0u, std::memory_order_release);
+        SetEvent(done);
+        return 0u;
+    }
+
+    static bool copy_exception_to_job_seh(const EXCEPTION_POINTERS* ep) noexcept {
+        __try {
+            if (!ep->ExceptionRecord || !ep->ContextRecord) return false;
+            s_dump_job.record  = *ep->ExceptionRecord;
+            s_dump_job.context = *ep->ContextRecord;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+        s_dump_job.record.ExceptionRecord = nullptr; // a nested record is on the crashing stack as well
+        s_dump_job.context.ContextFlags &= ~(CONTEXT_XSTATE & ~CONTEXT_AMD64); // that part lies behind the CONTEXT and is not copied
+        s_dump_job.pointers.ExceptionRecord = &s_dump_job.record;
+        s_dump_job.pointers.ContextRecord   = &s_dump_job.context;
+        return true;
+    }
+
+    // Writes the dump on a helper thread and waits for it at most `timeout_ms`. Loading dbghelp needs the loader
+    // lock, and the thread that holds it may be waiting for the crashing one: on this thread that would freeze
+    // Clip Studio for good. A new thread cannot start either while the lock is held, so that case ends in the timeout.
+    static void write_minidump_on_helper(EXCEPTION_POINTERS* ep, const wchar_t* trace_file_path,
+                                         DWORD timeout_ms, HANDLE block_until = nullptr) noexcept {
+        if (!s_minidump_enabled.load(std::memory_order_acquire) || !ep) return;
+        if (s_dump_running.exchange(1u, std::memory_order_acq_rel) != 0u) {
+            trace_minidump_result(trace_file_path, "MiniDump: skipped, an earlier dump is still running\r\n");
+            return;
+        }
+        if (!copy_exception_to_job_seh(ep)) {
+            s_dump_running.store(0u, std::memory_order_release);
+            trace_minidump_result(trace_file_path, "MiniDump: skipped, exception not readable\r\n");
+            return;
+        }
+        s_dump_job.crash_tid   = GetCurrentThreadId();
+        s_dump_job.block_until = block_until;
+        wcsncpy_s(s_dump_job.trace_path, trace_file_path ? trace_file_path : L"", _TRUNCATE);
+        // An event and not the thread handle: a finished thread still needs the loader lock to exit.
+        const HANDLE done   = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        s_dump_job.done     = done;
+        const HANDLE thread = done ? CreateThread(nullptr, 0, &minidump_thread_proc, nullptr, 0, nullptr) : nullptr;
+        if (!thread) {
+            if (done) CloseHandle(done);
+            s_dump_running.store(0u, std::memory_order_release);
+            trace_minidump_result(trace_file_path, "MiniDump: skipped, no thread\r\n");
+            return;
+        }
+        CloseHandle(thread);
+        if (WaitForSingleObject(done, timeout_ms) == WAIT_OBJECT_0) {
+            CloseHandle(done);
+        } else {
+            // The helper may still finish: it keeps the job, and `done` stays open for it.
+            trace_minidump_result(trace_file_path, "MiniDump: timed out\r\n");
         }
     }
 
@@ -1469,7 +1552,8 @@ private:
         }
 
         if (ep && code != 0xC0000374u) {
-            write_minidump_and_prune_seh(ep, trace_p);
+            write_minidump_on_helper(ep, trace_p, kMiniDumpTimeoutMs);
+            s_last_dump_ms = GetTickCount64(); // a slow dump must not make the same fault look like a new one
         }
 
         const uint64_t uptime_ms = GetTickCount64() - s_init_tick_ms;

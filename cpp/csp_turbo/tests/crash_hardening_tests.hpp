@@ -164,14 +164,17 @@ inline bool read_minidump_exception(const std::string& dmp, uint32_t* out_tid, u
     return false;
 }
 
-inline int minidump_test_filter(EXCEPTION_POINTERS* ep, const wchar_t* trace_path) noexcept {
-    VersionAndTraceManager::write_minidump_for_test(ep, trace_path);
+inline int minidump_test_filter(EXCEPTION_POINTERS* ep, const wchar_t* trace_path, DWORD timeout_ms, HANDLE block_until) noexcept {
+    VersionAndTraceManager::write_minidump_for_test(ep, trace_path, timeout_ms, block_until);
     return EXCEPTION_EXECUTE_HANDLER;
 }
-__declspec(noinline) inline void raise_and_dump(uint32_t code, const wchar_t* trace_path) noexcept {
+__declspec(noinline) inline void raise_and_dump(
+    uint32_t code, const wchar_t* trace_path,
+    DWORD timeout_ms = VersionAndTraceManager::kMiniDumpTimeoutMs, HANDLE block_until = nullptr
+) noexcept {
     __try {
         RaiseException(code, 0u, 0u, nullptr);
-    } __except (minidump_test_filter(GetExceptionInformation(), trace_path)) {
+    } __except (minidump_test_filter(GetExceptionInformation(), trace_path, timeout_ms, block_until)) {
     }
 }
 
@@ -855,6 +858,36 @@ inline int run_crash_hardening_tests(const char* argv0) {
         chk(GetFileAttributesW(old_real.c_str()) != INVALID_FILE_ATTRIBUTES, "T9 empty dumps do not push out a real one");
         chk(list_files(t9_dir, L"csp_turbo_crash_2_empty*.dmp").empty(), "T9 empty dumps are removed");
         chk(read_text_file_u8(trace).find("MiniDump: ok") != std::string::npos, "T9 trace names the dump result");
+    }
+    // T9b: a helper thread that cannot go on (loader lock held elsewhere) must not keep the crash waiting
+    {
+        const std::wstring t9_dir = test_root + L"\\t9b";
+        const std::wstring trace  = t9_dir + L"\\crash_trace.log";
+        history_util::ensure_directory_recursive(t9_dir);
+        HANDLE go = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        chk(go != nullptr, "T9b event");
+        DWORD crash_tid = 0u;
+        const uint64_t t0 = GetTickCount64();
+        std::thread([&]() {
+            crash_tid = GetCurrentThreadId();
+            raise_and_dump(0xE0C0DE02u, trace.c_str(), 200u, go);
+        }).join();
+        const uint64_t waited = GetTickCount64() - t0;
+        chk(waited >= 150u && waited < 5000u, "T9b the crash waits for the given time only");
+        chk(read_text_file_u8(trace).find("MiniDump: timed out") != std::string::npos, "T9b trace names the timeout");
+        chk(VersionAndTraceManager::is_minidump_running_for_test(), "T9b the helper still owns its data");
+        raise_and_dump(0xE0C0DE03u, trace.c_str(), 200u);
+        chk(read_text_file_u8(trace).find("an earlier dump is still running") != std::string::npos,
+            "T9b a second crash does not touch the running dump");
+        // The crashing thread is gone by now: the late dump must still be written from valid data.
+        SetEvent(go);
+        for (int i = 0; i < 1000 && VersionAndTraceManager::is_minidump_running_for_test(); ++i) Sleep(10);
+        chk(!VersionAndTraceManager::is_minidump_running_for_test(), "T9b the helper finishes");
+        const auto dumps = list_files(t9_dir, L"csp_turbo_crash_*.dmp");
+        uint32_t tid = 0u, code = 0u;
+        chk(dumps.size() == 1u && read_minidump_exception(read_text_file_u8(dumps[0]), &tid, &code) &&
+            tid == crash_tid && code == 0xE0C0DE02u, "T9b the late dump names the thread that crashed");
+        if (go) CloseHandle(go);
     }
 
     // T10/T11: brush packets without a stroke. FakeCsp behaves like Clip Studio's brush tool: MouseDown begins

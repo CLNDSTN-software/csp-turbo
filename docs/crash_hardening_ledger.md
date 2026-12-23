@@ -21,7 +21,7 @@
 
 - **VEH-assisted UEF (`version_and_trace.hpp`)**: `AddVectoredExceptionHandler(0, ...)` re-asserts `SetUnhandledExceptionFilter` right before OS unwind so host/CRT filter overwrites cannot suppress crash reporting, handles non-recoverable `STATUS_STACK_OVERFLOW` and `STATUS_HEAP_CORRUPTION` directly (with per-thread `SetThreadStackGuarantee(32768)` and zero heap allocation on heap corruption), and serializes simultaneous crashing threads through an atomic crash gate.
 - **Atomic x64 Hook Publishing (`hook_x64.hpp/.cpp`)**: executable trampolines and `VirtualProtect` RWX->RX hardening are published before writing inline jumps with `FlushInstructionCache`, with deterministic rollback if patching or allocation fails.
-- **Crash dumps (`version_and_trace.hpp`)**: the exception record passed to `MiniDumpWriteDump` has the 4-byte packing of `dbghelp.h` (checked at compile time). If the dump fails it is tried once more without the exception, the result goes into the crash trace as `MiniDump: ...`, and empty dumps are deleted so that they never take the place of the three newest real ones.
+- **Crash dumps (`version_and_trace.hpp`)**: the exception record passed to `MiniDumpWriteDump` has the 4-byte packing of `dbghelp.h` (checked at compile time). The dump runs on a helper thread and the crash waits for it at most 10 seconds, so a held loader lock cannot freeze Clip Studio Paint. If the dump fails it is tried once more without the exception, the result goes into the crash trace as `MiniDump: ...`, and empty dumps are deleted so that they never take the place of the three newest real ones.
 
 ---
 
