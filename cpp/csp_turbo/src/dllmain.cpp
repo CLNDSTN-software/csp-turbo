@@ -10453,6 +10453,13 @@ static TurboCustomActionCallbacks make_expanded_action_custom_cbs() noexcept {
     cbs.is_temp_loop_active_fn = []() -> bool {
         return g_temp_loop.is_loop_active(g_cfg, g_cfg_ext);
     };
+    cbs.is_drawing_fn = [](bool just_ended_too) -> bool {
+        // lmb_down_hint: mouse button and Windows Ink contact. The brush state: strokes from any input, Wintab too, with a
+        // moment after the last tile. The button itself: whatever reached no hook of ours.
+        const auto& s = timeline_3d_state();
+        return s.is_brush_down_active() || (just_ended_too && s.is_active_brush_stroke(150ULL)) || s.lmb_down_hint.load(std::memory_order_relaxed) ||
+               (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    };
     cbs.invalidate_render_caches_fn = []() {
         g_comp_cache.clear();
         timeline_3d_state().bump_3d_edit_epoch();

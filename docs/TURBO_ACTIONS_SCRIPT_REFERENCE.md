@@ -38,10 +38,10 @@ if layer.name equals "Lineart" exact_case=1
 
 ### Action recording and native shortcuts
 
-- **Record** captures live Clip Studio Paint menu commands, sub-tool switches, tool settings, layer selections, layer property changes, color changes, timeline edits, and view toggle changes directly into blocks. Auto actions you play from Clip Studio Paint's palette and your own Actions+ actions are recorded as one step each.
+- **Record** captures live Clip Studio Paint menu commands, sub-tool switches, tool settings, layer selections, layer property changes, how a light table layer is shown (color mode, colors, opacity), color changes, timeline edits, and view toggle changes directly into blocks. Auto actions you play from Clip Studio Paint's palette and your own Actions+ actions are recorded as one step each.
 - One command is one step: a layer it selects, a frame it moves to, or a setting it changes is not recorded a second time.
 - Consecutive edits to the same property (such as dragging an opacity slider) and consecutive sub-tool switches while picking a brush are coalesced into a single step. Pressing `Ctrl+Z` while recording removes the step that made the undone change, and `Ctrl+Y` puts it back. Undoing something that is not a step, such as a brush stroke, removes nothing.
-- Not recorded: brush strokes, zooming and rotating the view, showing or hiding palettes, the values you choose in a dialog, and changes to a layer that is not the selected one (such as its eye icon).
+- Not recorded: brush strokes, zooming and rotating the view, showing or hiding palettes, the values you choose in a dialog (except the light table colors), which light table layer you select, and changes to a layer that is not the selected one (such as its eye icon).
 - `csp_turbo_actions.log` lists every recorded step (`[REC]`) and why something was left out (`[REC_SKIP]`).
 - Actions+ registers each action into Clip Studio Paint's native **File -> Shortcut Settings...** dialog under its menu category, so you can bind any action to a native Clip Studio Paint shortcut key or stylus button.
 
@@ -153,6 +153,20 @@ For any boolean Read/Write key, `set_state` accepts `true`, `on`, `1`, `yes` to 
 | `layer.is_folder` | Read-only | `true` if the active layer is a folder or animation folder. |
 | `layer.in_anim_folder` | Read-only | `true` if the active layer is inside an animation folder. |
 
+### Light table (Animation cels palette)
+
+These keys belong to the layer that is selected on the light table. They are empty, and `set_state` fails with a reason, when no light table layer is selected. Only `lighttable.overall_opacity` works without one.
+
+| Key | Access | Values and notes |
+| --- | --- | --- |
+| `lighttable.color_mode` | Read/Write | `Color` (`0`), `Half color` (`half`, `1`), or `Monochrome` (`mono`, `2`), as in the palette's color menu. |
+| `lighttable.color` | Read/Write | Layer color as `#RRGGBB` (**Change layer color** in the palette's menu). As in Clip Studio Paint, setting it on a layer shown in `Color` also turns the layer color on. |
+| `lighttable.sub_color` | Read/Write | Sub color as `#RRGGBB` (**Change sub color** in the palette's menu). |
+| `lighttable.opacity` | Read/Write | Opacity of the selected light table layer, `0` through `100`. |
+| `lighttable.overall_opacity` | Read/Write | Opacity of the whole light table, `0` through `100`. |
+
+When several light table layers are selected, `set_state` changes all of them. Each change is one Clip Studio Paint undo step.
+
 ### Selected tool
 
 | Key | Access | Values and notes |
@@ -190,7 +204,7 @@ Writing any tool setting calls Clip Studio Paint's native `PWToolManager::SetPar
 | `tool.area_scaling` | Read/Write | `0x13F6` | Boolean. |
 | `tool.tolerance` | Read/Write | `0x1400` | Number (Color margin / Tolerance). |
 | `tool.fill_anti_alias` | Read/Write | `0x140A` | Boolean (Fill anti-aliasing). |
-| `tool.prop.<id>` | Read/Write | `<id>` | Reads or writes any numeric Clip Studio Paint tool property ID (decimal or `0x` hex, such as `tool.prop.0x046B` for particle size). The ID is used exactly as written: up to v1.0.6 this table listed wrong IDs for eight settings (opacity was `0x0406`, which is hardness), so check scripts that use them. Automatically detects the holder type (`Int32`, `Uint32`, `Double`, `SLength`, or `RgbColor` as `#RRGGBB`). |
+| `tool.prop.<id>` | Read/Write | `<id>` | Reads or writes any numeric Clip Studio Paint tool property ID (decimal or `0x` hex, such as `tool.prop.0x046B` for particle size). The ID is used exactly as written: up to v1.0.6 this table listed wrong IDs for eight settings (opacity was `0x0406`, which is hardness), so check scripts that use them. Automatically detects the holder type (`Int32`, `Uint32`, `Double`, `SLength`, or `RgbColor` as `#RRGGBB`). The pen dynamics of a setting (the button beside brush size, density, opacity and so on) have an ID of their own, one higher in most cases, such as `tool.prop.0x03FD` for brush density. |
 
 ### Drawing color
 
@@ -641,6 +655,10 @@ set_state <state_key> = <expr>
 ```
 
 Writes any Read/Write `layer.*`, `tool.*`, `tool.prop.<id>`, `color.*`, `timeline.*`, or `view.*` state key directly into Clip Studio Paint and refreshes context. Supports `toggle`, `invert`, and `flip` on all boolean keys and `color.slot`.
+
+Pen dynamics are stored as `fx:1:` followed by a long hex text: which of pen pressure, tilt, velocity and random are on, their minimum values, and the curves. Record them or read them with `get_state` instead of writing them by hand, and keep the text whole. A text that is cut or changed is refused, and so are dynamics the current tool does not offer. While an object is selected with the Object tool they are refused too, because its own settings would change.
+
+An action that sets pen dynamics or the light table never starts in the middle of a stroke: it starts, once, when the pen or mouse button is up.
 
 Example:
 

@@ -630,6 +630,21 @@ def main() -> None:
         if not args.quiet:
             print(f"[PASS] {name:34s} @ RVA 0x{rva:07X} ({len(expected)} bytes verified byte-for-byte)")
 
+    # The CSP functions behind the light table steps are called, not hooked; the engine checks their first 16 bytes before it calls.
+    aa_src = (repo_root / "cpp" / "csp_turbo" / "src" / "expanded_auto_actions.hpp").read_text(encoding="utf-8")
+    called = re.findall(r"static constexpr Entry (k\w+)\s*\{ (0x[0-9A-Fa-f]+)u, \{ ([^}]+) \} \};", aa_src)
+    assert len(called) == 8, f"Expected 8 light table entry points, found {len(called)}"
+    for name, rva_s, body in called:
+        expected = bytes(int(x, 16) for x in body.split(","))
+        off = pe.rva_to_off(int(rva_s, 16))
+        assert len(expected) == 16 and off is not None and pe.data[off : off + 16] == expected, f"Light table entry {name} mismatch at {rva_s}"
+    # The same for pen dynamics (first 8 bytes).
+    called = re.findall(r"\{ (0x[0-9A-Fa-f]+)ULL, \{ ((?:0x[0-9A-F]{2}, ){7}0x[0-9A-F]{2}) \} \}, // (PW\w+::\w+)", aa_src)
+    assert len(called) == 8, f"Expected 8 pen dynamics entry points, found {len(called)}"
+    for rva_s, body, name in called:
+        off = pe.rva_to_off(int(rva_s, 16))
+        assert off is not None and pe.data[off : off + 8] == bytes(int(x, 16) for x in body.split(",")), f"Pen dynamics entry {name} mismatch at {rva_s}"
+
     # Verify profiles/csp_<sha8>.map matches live PE byte-for-byte
     map_path = repo_root / "profiles" / f"csp_{sha[:8]}.map"
     assert map_path.exists(), f"Missing symbol map: {map_path}"

@@ -40,6 +40,7 @@
 // ============================================================================
 
 #include "auto_tool_switch.hpp"
+#include "csp_tool_dynamics.hpp"
 #include "csp_tool_prop_names.hpp"
 #include "config_and_stats.hpp"
 #include "csp_native_palette_host.hpp"
@@ -358,6 +359,7 @@ struct TurboCustomActionCallbacks {
     bool (*get_active_doc_root_sp_fn)(void** out_ptr, void** out_ctrl)  = nullptr;
     bool (*is_temp_loop_active_fn)()                                    = nullptr;
     void (*invalidate_render_caches_fn)()                               = nullptr;
+    bool (*is_drawing_fn)(bool just_ended_too)                          = nullptr; // a pen or button is down (or was a moment ago)
 };
 
 // ============================================================================
@@ -1900,6 +1902,7 @@ inline const ConditionCriterionDef* get_condition_criteria(int& out_count) noexc
         { L"LAYER PROPS",   L"Layer Opacity",         L"layer.opacity",           L"<",        L"100",      L"Checks the selected layer's opacity percentage (0-100).",                            RGB(0x4C, 0x8D, 0xD6) },
         { L"LAYER PROPS",   L"Layer Color Tag",       L"layer.color_tag",         L"equals",   L"Red",      L"Checks palette color tag (No Tag, Red, Orange, Yellow, Green, Blue, Purple).",       RGB(0x4C, 0x8D, 0xD6) },
         { L"LAYER PROPS",   L"Expression Color",      L"layer.expr_color",        L"equals",   L"Color",    L"Checks layer expression color (Color, Gray, Monochrome).",                           RGB(0x4C, 0x8D, 0xD6) },
+        { L"LAYER PROPS",   L"Light Table Color Mode",L"lighttable.color_mode",   L"equals",   L"Half color", L"Checks how the selected light table layer is shown (Color, Half color, Monochrome).",  RGB(0x4C, 0x8D, 0xD6) },
         { L"LAYER PROPS",   L"Layer UUID",            L"layer.uuid",              L"equals",   L"",         L"Checks the exact 32-hex UUID of the selected layer (use Get UUID).",                 RGB(0x4C, 0x8D, 0xD6) },
         // Timeline & Animation
         { L"TIMELINE",      L"Current Frame",         L"timeline.frame",          L">=",       L"1",        L"Checks the current 1-based animation timeline playhead frame number.",               RGB(0x8E, 0x67, 0xC8) },
@@ -2013,6 +2016,11 @@ inline std::wstring friendly_subject(const std::wstring& s) {
     if (l == L"color.is_transparent")     return L"transparent color";
     if (l == L"color.main_hex")           return L"main color hex";
     if (l == L"color.sub_hex")            return L"sub color hex";
+    if (l == L"lighttable.color_mode")    return L"light table color mode";
+    if (l == L"lighttable.color")         return L"light table layer color";
+    if (l == L"lighttable.sub_color")     return L"light table sub color";
+    if (l == L"lighttable.opacity")       return L"light table layer opacity";
+    if (l == L"lighttable.overall_opacity") return L"overall light table opacity";
     if (l == L"canvas.has_selection")     return L"active selection";
     if (l == L"timeline.is_playing")      return L"timeline playback";
     if (l == L"timeline.frame")           return L"current frame";
@@ -2097,7 +2105,7 @@ inline std::wstring format_block_plain_english(const ActionBlock& b) {
             }
             if (o.empty() && b.rhs.empty()) return L"If " + s + L" ...";
             if (b.rhs.empty()) return L"If " + s + L" " + o + L" ...";
-            return L"If " + s + L" " + o + L" \"" + b.rhs + L"\"" + case_sfx;
+            return L"If " + s + L" " + o + L" \"" + shown_state_value(b.rhs) + L"\"" + case_sfx;
         }
         case ActionBlockKind::ElseIf: {
             if (b.lhs.empty() && b.op.empty() && b.rhs.empty()) return L"Otherwise, if (pick condition...)";
@@ -2109,7 +2117,7 @@ inline std::wstring format_block_plain_english(const ActionBlock& b) {
             }
             if (o.empty() && b.rhs.empty()) return L"Otherwise, if " + s + L" ...";
             if (b.rhs.empty()) return L"Otherwise, if " + s + L" " + o + L" ...";
-            return L"Otherwise, if " + s + L" " + o + L" \"" + b.rhs + L"\"" + case_sfx;
+            return L"Otherwise, if " + s + L" " + o + L" \"" + shown_state_value(b.rhs) + L"\"" + case_sfx;
         }
         case ActionBlockKind::Else:
             return L"Otherwise (if the rule above didn't match)";
@@ -2132,7 +2140,7 @@ inline std::wstring format_block_plain_english(const ActionBlock& b) {
             }
             if (o.empty() && b.rhs.empty()) return L"While " + s + L" ...";
             if (b.rhs.empty()) return L"While " + s + L" " + o + L" ...";
-            return L"While " + s + L" " + o + L" \"" + b.rhs + L"\"";
+            return L"While " + s + L" " + o + L" \"" + shown_state_value(b.rhs) + L"\"";
         }
         case ActionBlockKind::UndoGroup:
             if (b.lhs.empty()) return L"Group into one Undo step";
@@ -2208,7 +2216,7 @@ inline std::wstring format_block_plain_english(const ActionBlock& b) {
             }
             if (o.empty() && b.rhs.empty()) return std::wstring(kw) + s + L" ...";
             if (b.rhs.empty()) return std::wstring(kw) + s + L" " + o + L" ...";
-            return std::wstring(kw) + s + L" " + o + L" \"" + b.rhs + L"\"" + case_sfx;
+            return std::wstring(kw) + s + L" " + o + L" \"" + shown_state_value(b.rhs) + L"\"" + case_sfx;
         }
         case ActionBlockKind::GetState: {
             const std::wstring vn = strip_var_sigil(b.rhs);
@@ -2221,6 +2229,9 @@ inline std::wstring format_block_plain_english(const ActionBlock& b) {
             if (b.lhs.empty() && b.rhs.empty()) return rec_pfx + L"Set CSP state";
             if (b.rhs.empty()) return rec_pfx + L"Set " + friendly_subject(b.lhs) + L" = ...";
             if (b.lhs.empty()) return rec_pfx + L"Set state = " + b.rhs;
+            if (is_tool_fx_value(b.rhs)) {
+                return rec_pfx + L"Set " + tool_fx_subject(friendly_subject(b.lhs)) + L": " + shown_state_value(b.rhs);
+            }
             return rec_pfx + L"Set " + friendly_subject(b.lhs) + L" = " + b.rhs;
         case ActionBlockKind::RestorePreviousTool: {
             const std::wstring sb = trim_w(b.lhs);
@@ -2796,6 +2807,11 @@ inline std::vector<ScriptDiagnostic> validate_script(const std::wstring& script)
                     const size_t eq = rest.find(L'=');
                     if (eq == std::wstring::npos || trim_w(rest.substr(0, eq)).empty() || trim_w(rest.substr(eq + 1)).empty()) {
                         push_diag(true, L"Expected 'set_state <state> = <value>', e.g.: set_state tool.brush_size = 15");
+                    } else if (is_tool_fx_value(rest.substr(eq + 1))) {
+                        ToolFx f{};
+                        if (const wchar_t* why = decode_tool_fx(rest.substr(eq + 1), f)) {
+                            push_diag(true, std::wstring(L"Pen dynamics cannot be used: ") + why + L".");
+                        }
                     }
                 } else if (kw == L"set" || kw == L"let") {
                     const size_t eq = rest.find(L'=');
@@ -3031,7 +3047,8 @@ struct ActionRecorder {
     bool can_be_undone(size_t idx) const {
         if (idx >= captured.size()) return false;
         const auto& b = captured[idx];
-        return b.kind != ActionBlockKind::SetState || b.lhs.rfind(L"layer.", 0) == 0 || b.lhs.rfind(L"timeline.", 0) == 0;
+        return b.kind != ActionBlockKind::SetState || b.lhs.rfind(L"layer.", 0) == 0 || b.lhs.rfind(L"timeline.", 0) == 0 ||
+               b.lhs.rfind(L"lighttable.", 0) == 0;
     }
 
     // A new entry can reuse the address of one that is gone; and any new edit ends CSP's redo history.
@@ -3276,6 +3293,7 @@ public:
     static constexpr UINT_PTR kTimerKeyHold          = 2;
     static constexpr UINT_PTR kTimerRecorderPoll     = 3;
     static constexpr UINT_PTR kTimerTimelineParity   = 4;
+    static constexpr UINT_PTR kTimerStrokeEnd        = 5;
     static constexpr uint64_t kKeyHoldMs         = 250ULL;
     static constexpr uint64_t kKeyLongHoldMs     = 650ULL;
     static constexpr uint64_t kKeyDoubleTapMs    = 350ULL;
@@ -3805,7 +3823,10 @@ public:
         bool now_recording = false;
         bool should_save = false;
         std::vector<ExpandedAutoAction> save_copy;
-        if (is_recording_fast()) rec_flush_pending(); // a change made just before Stop still counts
+        if (is_recording_fast()) { // a change made just before Stop still counts
+            rec_flush_pending();
+            rec_log_flush(true);
+        }
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (recorder_.active) {
@@ -3912,7 +3933,10 @@ public:
         const bool is_internal = internal_selecting_layer_.load(std::memory_order_acquire);
         // A selection a command or an action makes is part of that step, not one of its own.
         const bool rec_layer = !is_internal && rec_ready() && rec_scope_.depth == 0 && in_action_exec_.load(std::memory_order_relaxed) == 0;
-        if (rec_layer) rec_flush_pending();
+        if (rec_layer) {
+            rec_flush_pending();
+            rec_log_flush(true);
+        }
         {
             std::lock_guard<std::mutex> lk(mtx_);
             const bool rec_active = (rec_layer && recorder_.active && !recorder_.paused);
@@ -4130,6 +4154,7 @@ public:
         int                      depth     = 0;
         bool                     tool_cmd  = false;  // changes the tool or a tool setting: those steps replace the command
         bool                     tool_step = false;  // ... and one was recorded
+        bool                     light_table_cmd = false; // changes how a light table layer is shown: recorded by its result
         bool                     has_block = false;  // record `block` instead of the command
         ActionBlock              block;
         std::vector<const void*> edits;              // undo entries CSP made meanwhile
@@ -4142,6 +4167,7 @@ public:
     void rec_flush_pending() {
         rec_check_tool(false);
         rec_poll_changes();
+        rec_log_flush(false);
     }
 
     bool on_csp_command_enter(uint32_t evt_id) noexcept {
@@ -4155,7 +4181,9 @@ public:
             RecScope s{};
             s.depth = 1;
             ResolvedEvtInfo info{};
-            s.tool_cmd = resolve_evt_id_cached(evt_id, info) && rec_is_tool_command(info);
+            const bool known = resolve_evt_id_cached(evt_id, info);
+            s.tool_cmd        = known && rec_is_tool_command(info);
+            s.light_table_cmd = known && rec_is_light_table_look_command(info);
             rec_scope_ = std::move(s);
             return true;
         } catch (...) {
@@ -4212,6 +4240,12 @@ public:
             if (ran && s.has_block) {
                 std::lock_guard<std::mutex> lk(mtx_);
                 idx = recorder_.push_block(s.block);
+            } else if (ran && s.light_table_cmd) {
+                const std::vector<size_t> steps = rec_poll_changes();
+                if (steps.empty()) log_action_event(L"REC_SKIP", L"light table command that changed nothing");
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (s.merged && s.edits.empty()) recorder_.share_top_edit(steps);
+                for (const void* entry : s.edits) recorder_.link_edit(steps, entry);
             } else if (ran && evt_id != 0u) {
                 idx = rec_push_command(evt_id, s);
             }
@@ -4249,7 +4283,8 @@ public:
                 // The poll may have seen the new value before CSP committed it (dragging a slider).
                 const size_t last = recorder_.captured.size() - 1;
                 const auto&  b    = recorder_.captured[last];
-                if (b.kind == ActionBlockKind::SetState && b.lhs.rfind(L"layer.", 0) == 0 && recorder_.awaits_edit(last) &&
+                if (b.kind == ActionBlockKind::SetState &&
+                    (b.lhs.rfind(L"layer.", 0) == 0 || b.lhs.rfind(L"lighttable.", 0) == 0) && recorder_.awaits_edit(last) &&
                     last < recorder_.meta.size() && GetTickCount64() - recorder_.meta[last].touched_ms <= 3000ULL) {
                     steps.push_back(last);
                 }
@@ -4308,9 +4343,32 @@ public:
         if (sh && IsWindow(sh)) PostMessageW(sh, WM_APP + 0x73, 0, 0);
     }
 
+    // Dragging a slider or a curve point changes one step many times a second: the log gets the first value, then at most
+    // one line a second, and always the last value.
+    void rec_log_step(size_t idx, const std::wstring& key, std::wstring line) {
+        const uint64_t now = GetTickCount64();
+        if (idx == rec_log_idx_ && key == rec_log_key_ && now - rec_log_ms_ < 1000ULL) {
+            rec_log_wait_ = std::move(line);
+            return;
+        }
+        rec_log_flush(true);
+        log_action_event(L"REC", line);
+        rec_log_idx_ = idx;
+        rec_log_key_ = key;
+        rec_log_ms_  = now;
+    }
+    void rec_log_flush(bool now_please) {
+        if (rec_log_wait_.empty()) return;
+        const uint64_t now = GetTickCount64();
+        if (!now_please && now - rec_log_ms_ < 1000ULL) return;
+        log_action_event(L"REC", rec_log_wait_);
+        rec_log_wait_.clear();
+        rec_log_ms_ = now;
+    }
+
     // Shows and logs the step that was just added or changed.
     void rec_note_step(size_t idx) {
-        std::wstring text;
+        std::wstring text, key;
         size_t total = 0;
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -4318,9 +4376,10 @@ public:
             ActionBlock b = recorder_.captured[idx];
             b.recorded = false;
             text  = actions_dsl::format_block_plain_english(b);
+            key   = b.lhs;
             total = recorder_.captured.size();
         }
-        log_action_event(L"REC", std::to_wstring(idx + 1) + L": " + text);
+        rec_log_step(idx, key, std::to_wstring(idx + 1) + L": " + text);
         if (toast_enabled_.load(std::memory_order_relaxed)) show_subtle_toast(L"Rec (" + std::to_wstring(total) + L"): " + text);
         rec_refresh_ui();
     }
@@ -4389,12 +4448,129 @@ public:
                (_stricmp(info.guid.c_str(), kGuidCsp) != 0 && _stricmp(info.guid.c_str(), kGuidPw) != 0);
     }
 
+    // The items of the light table's colour menu. Two of them open a colour dialog: played back as commands they would ask again.
+    static bool rec_is_light_table_look_command(const ResolvedEvtInfo& info) noexcept {
+        const std::string& a = info.ascii_lower;
+        return a == "layerlighttablecolor" || a == "layerlighttablehalfcolor" || a == "layerlighttablemonochrome" ||
+               a == "layerlighttablemaincolor" || a == "layerlighttablesubcolor";
+    }
+
     // CSP blend modes and colour tags without a name of their own are stored so that playback can read them.
     static std::wstring rec_blend_value(int32_t bm) {
         const std::wstring l = blend_mode_label(bm);
         return parse_blend_mode_name(l) == bm ? l : std::to_wstring(bm);
     }
     static std::wstring rec_quoted(const std::wstring& s) { return L"\"" + s + L"\""; } // text, not a formula ("A + B")
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Light table (Animation cels palette). An image on the light table is a layer of its own, and the selected one is the
+    // canvas' current layer. Its look is the ordinary layer colour effect: off = "Color"; on = "Monochrome", or "Half color"
+    // when CSP also gave the layer blend mode 37.
+    // ------------------------------------------------------------------------------------------------------------
+    static constexpr int32_t kLightTableHalfColorBlend = 37;
+
+    enum class LightTableOp : int32_t { None = 0, Mode, MainColor, SubColor, Opacity, OverallOpacity };
+
+    struct LightTableReq {
+        LightTableOp op    = LightTableOp::None;
+        int32_t      value = 0;    // mode 0..2, or percent
+        uint32_t     rgb   = 0u;   // 0xRRGGBB
+    };
+
+    struct LightTablePod {
+        const void*  canvas      = nullptr;   // the document, to tell its overall opacity from another one's
+        const void*  layer       = nullptr;   // the selected light table layer, if any
+        LayerUuidKey uuid{};
+        int32_t      mode        = 0;
+        uint32_t     main_rgb    = 0x3E8CECu; // what CSP shows for a layer that never had colours
+        uint32_t     sub_rgb     = 0xFFFFFFu;
+        int32_t      opacity_pct = 100;
+        int32_t      overall_pct = 50;
+    };
+
+    static int32_t light_table_mode(bool layer_color_on, int32_t blend) noexcept {
+        return !layer_color_on ? 0 : ((blend == kLightTableHalfColorBlend) ? 1 : 2);
+    }
+    static const wchar_t* light_table_mode_label(int32_t mode) noexcept {
+        return (mode == 1) ? L"Half color" : ((mode == 2) ? L"Monochrome" : L"Color");
+    }
+    static std::wstring rgb_hex(uint32_t rgb) {
+        wchar_t hex[16]{};
+        std::swprintf(hex, 16, L"#%06X", rgb & 0xFFFFFFu);
+        return hex;
+    }
+
+    // Empty when `val` can be set; otherwise why not.
+    static std::wstring parse_light_table_request(const std::wstring& key_raw, const std::wstring& val, LightTableReq& out) {
+        out = {};
+        const std::wstring key = actions_dsl::lower_w(key_raw);
+        if (key == L"lighttable.color_mode") {
+            const std::wstring v = actions_dsl::lower_w(actions_dsl::trim_w(val));
+            if (v == L"color" || v == L"colour" || v == L"0")                                        out.value = 0;
+            else if (v == L"half color" || v == L"half colour" || v == L"half_color" || v == L"half" || v == L"1") out.value = 1;
+            else if (v == L"monochrome" || v == L"mono" || v == L"2")                                out.value = 2;
+            else return L"Unknown light table color mode \"" + val + L"\" (use Color, Half color or Monochrome)";
+            out.op = LightTableOp::Mode;
+            return L"";
+        }
+        if (key == L"lighttable.color" || key == L"lighttable.sub_color") {
+            uint8_t r = 0, g = 0, b = 0;
+            if (!parse_hex_rgb(val, r, g, b)) return L"Not a color: \"" + val + L"\" (use #RRGGBB)";
+            out.rgb = (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b;
+            out.op  = (key == L"lighttable.color") ? LightTableOp::MainColor : LightTableOp::SubColor;
+            return L"";
+        }
+        if (key == L"lighttable.opacity" || key == L"lighttable.overall_opacity") {
+            double pct = 0.0;
+            if (!actions_dsl::parse_num(val, pct) || !std::isfinite(pct)) return L"Not a number: \"" + val + L"\" (use 0 to 100)";
+            out.value = static_cast<int32_t>(std::llround(std::clamp(pct, 0.0, 100.0)));
+            out.op    = (key == L"lighttable.opacity") ? LightTableOp::Opacity : LightTableOp::OverallOpacity;
+            return L"";
+        }
+        return L"Unknown light table setting: " + key_raw;
+    }
+
+    // Empty when the step can run on what is open and selected now; otherwise why not.
+    static std::wstring light_table_refusal(const LightTablePod& now, LightTableOp op) {
+        if (!now.canvas) return L"No canvas is open";
+        if (op != LightTableOp::OverallOpacity && !now.layer) {
+            return L"No light table layer is selected (select one in the Animation cels palette first)";
+        }
+        return L"";
+    }
+
+    static bool light_table_has(const LightTablePod& p, const LightTableReq& r) noexcept {
+        switch (r.op) {
+            case LightTableOp::Mode:           return p.mode == r.value;
+            case LightTableOp::MainColor:      return p.main_rgb == r.rgb;
+            case LightTableOp::SubColor:       return p.sub_rgb == r.rgb;
+            case LightTableOp::Opacity:        return p.opacity_pct == r.value;
+            case LightTableOp::OverallOpacity: return p.overall_pct == r.value;
+            default:                           return false;
+        }
+    }
+
+    // Empty when the value is there. `count` selected layers were read back one by one, `taken` of them have it. A read
+    // that failed has no canvas or layer in it, and its defaults never pass for an answer.
+    static std::wstring light_table_outcome(const LightTablePod& before, const LightTablePod& after, const LightTableReq& req,
+                                            size_t count, size_t taken, std::wstring& checked) {
+        checked.clear();
+        if (!after.canvas) return L"The result could not be read back";
+        if (req.op == LightTableOp::OverallOpacity) {
+            if (!light_table_has(after, req)) return L"CSP did not take the value";
+            checked = L"checked on the canvas";
+            return L"";
+        }
+        if (!after.layer || after.uuid.lo != before.uuid.lo || after.uuid.hi != before.uuid.hi) {
+            return L"The result could not be checked: another layer is selected now";
+        }
+        if (!light_table_has(after, req)) return L"CSP did not take the value (the selected layer may be locked)";
+        if (taken < count) {
+            return L"Only " + std::to_wstring(taken) + L" of " + std::to_wstring(count) + L" selected light table layers took the value (the others may be locked)";
+        }
+        checked = (count > 1u) ? L"checked on " + std::to_wstring(count) + L" selected layers" : std::wstring(L"checked on the current layer");
+        return L"";
+    }
 
     // Unit tests drive the recorder with made-up CSP state.
     struct RecTestState {
@@ -4405,6 +4581,9 @@ public:
         int32_t      layer_blend = 0, layer_opacity = 100;
         bool         layer_visible = true;
         uint8_t      main_r = 0, main_g = 0, main_b = 0;
+        uint64_t     lt_canvas = 1ULL, lt_layer = 0ULL;   // the light table: document, selected image (0 = none)
+        int32_t      lt_mode = 0, lt_opacity = 100, lt_overall = 50;
+        uint32_t     lt_color = 0x3E8CECu, lt_sub = 0xFFFFFFu;
     };
     void test_rec_begin(const RecTestState* st, size_t target) {
         rec_test_  = st;
@@ -4438,7 +4617,24 @@ public:
         evt_rev_cache_[evt_id] = info;
     }
     void test_rec_tick() { rec_flush_pending(); }
+    void test_rec_tool_setting(const std::wstring& key, const std::wstring& val) { rec_push_tool_setting(key, val, GetTickCount64()); }
+    static void test_log(const std::wstring& msg) { log_action_event(L"TEST", msg); }
+    static size_t test_log_lines() { std::lock_guard<std::mutex> lk(action_log_mtx()); return action_log_pending().size(); }
+    static std::vector<std::string> test_log_from(size_t at) {
+        std::lock_guard<std::mutex> lk(action_log_mtx());
+        const auto& q = action_log_pending();
+        return { q.begin() + static_cast<ptrdiff_t>(std::min(at, q.size())), q.end() };
+    }
+    void test_set_actions(const std::vector<ExpandedAutoAction>& list) { std::lock_guard<std::mutex> lk(mtx_); actions_ = list; }
+    static std::string test_last_log_line() {
+        std::lock_guard<std::mutex> lk(action_log_mtx());
+        return action_log_pending().empty() ? std::string() : action_log_pending().back();
+    }
+    static bool test_read_tool_fx(const uint8_t* exe_base, const uint8_t* holder, ToolFx& out) { return read_tool_fx_seh(exe_base, holder, out); }
     size_t test_rec_steps() const { std::lock_guard<std::mutex> lk(mtx_); return recorder_.captured.size(); }
+    size_t test_waiting_runs() const { return waiting_runs_.size(); }
+    void   test_stroke_timer() { start_waiting_runs(); }
+    bool test_write_state(const std::wstring& key, const std::wstring& val, std::wstring& why) { return write_live_state_by_key(key, val, nullptr, &why); }
     static uint32_t test_tool_prop_id(const std::wstring& key) {
         uint32_t id = 0u;
         ToolHolderKind k{};
@@ -4473,8 +4669,12 @@ public:
             std::wstring val_str;
             if (!format_tool_prop_for_recording_seh(static_cast<uint32_t>(prop_id), holder, key, val_str) || key.empty() || val_str.empty()) {
                 const std::wstring nm = tool_prop_display_name(static_cast<uint32_t>(prop_id));
-                log_action_event(L"REC_SKIP", L"tool setting " + std::to_wstring(prop_id) + (nm.empty() ? L"" : (L" (" + nm + L")")) +
-                                              L" has a kind of value that cannot be stored");
+                if (prop_id != last_rec_skip_prop_ || now - last_rec_skip_log_ >= 1000ULL) {
+                    last_rec_skip_prop_ = prop_id;
+                    last_rec_skip_log_  = now;
+                    log_action_event(L"REC_SKIP", L"tool setting " + std::to_wstring(prop_id) + (nm.empty() ? L"" : (L" (" + nm + L")")) +
+                                                  L" has a kind of value that cannot be stored");
+                }
                 if (toast_enabled_.load(std::memory_order_relaxed) && now - last_rec_skip_toast_ > 2000ULL) {
                     last_rec_skip_toast_ = now;
                     show_subtle_toast(L"Rec: " + (nm.empty() ? std::wstring(L"this tool setting") : nm) + L" cannot be recorded");
@@ -4483,15 +4683,19 @@ public:
             }
             if (prop_id == 0x03E8) last_rec_brush_size_tick_ = now;
 
-            size_t idx = actions_dsl::ActionRecorder::kNoStep;
-            {
-                std::lock_guard<std::mutex> lk(mtx_);
-                idx = recorder_.record_state_set(key, val_str, now);
-            }
-            if (idx == actions_dsl::ActionRecorder::kNoStep) return;
-            if (rec_scope_.depth > 0) rec_scope_.tool_step = true;
-            rec_note_step(idx);
+            rec_push_tool_setting(key, val_str, now);
         } catch (...) {}
+    }
+
+    void rec_push_tool_setting(const std::wstring& key, const std::wstring& val, uint64_t now) {
+        size_t idx = actions_dsl::ActionRecorder::kNoStep;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            idx = recorder_.record_state_set(key, val, now);
+        }
+        if (idx == actions_dsl::ActionRecorder::kNoStep) return;
+        if (rec_scope_.depth > 0) rec_scope_.tool_step = true;
+        rec_note_step(idx);
     }
 
     // Hook callback from PWTimeLine::SetFrame (0x2062BB0) when not playing -> captures timeline scrubbing/frame jumps!
@@ -5038,6 +5242,76 @@ public:
         return total;
     }
 
+    // ---- Playback never changes pen dynamics or the light table under a running stroke ------------------------------
+    // An action with such a step that is started while the pen or a button is down waits for it to come up, then starts
+    // from its first step, so it finds the tool, layer and canvas of that moment. Asked for again meanwhile it still runs
+    // once; the down, hold and up events of one key count as different.
+    struct WaitingRun {
+        size_t                        idx = 0;
+        std::wstring                  name;               // the list may change before it runs
+        bool                          allow_prompts   = true;
+        bool                          respect_enabled = false;
+        bool                          has_key         = false;
+        actions_dsl::KeyEventSnapshot key{};
+    };
+    static constexpr const wchar_t* kDrawingNow = L"a stroke is being drawn";
+
+    static void add_waiting_run(std::vector<WaitingRun>& list, WaitingRun run) {
+        for (WaitingRun& w : list) {
+            if (w.idx == run.idx && w.name == run.name && w.has_key == run.has_key && w.key.state == run.key.state && w.key.vk == run.key.vk) {
+                w = std::move(run);
+                return;
+            }
+        }
+        if (list.size() < 32u) list.push_back(std::move(run));
+    }
+
+    // Before an action starts, a stroke that has only just ended counts as well: CSP may still be laying its last tiles.
+    // Between steps it must not: the tiles may be this action's own (a fill, then the dynamics).
+    bool stroke_running(bool just_ended_too = false) const noexcept { return custom_cbs_.is_drawing_fn && custom_cbs_.is_drawing_fn(just_ended_too); }
+    bool runs_wait_for_stroke() const noexcept { return !waiting_runs_.empty(); }
+
+    // Steps whose target is only known at run time (a variable in the key or value) count as well.
+    static bool step_needs_idle_pen(const ActionBlock& b) {
+        if (b.kind != ActionBlockKind::SetState) return false;
+        const std::wstring key = actions_dsl::lower_w(actions_dsl::strip_var_sigil(b.lhs));
+        if (key.find(L'$') != std::wstring::npos || key.rfind(L"lighttable.", 0) == 0) return true;
+        return key.rfind(L"tool.prop.", 0) == 0 && (is_tool_fx_value(b.rhs) || b.rhs.find(L'$') != std::wstring::npos);
+    }
+    static bool action_needs_idle_pen(const ExpandedAutoAction& act, const std::vector<ExpandedAutoAction>& all, int depth = 0) {
+        for (const ActionBlock& b : act.blocks) {
+            if (step_needs_idle_pen(b)) return true;
+            if (b.kind != ActionBlockKind::CallSubAction || depth >= 16) continue;
+            for (const auto& a : all) {
+                if (actions_dsl::lower_w(a.name) != actions_dsl::lower_w(b.lhs)) continue;
+                if (action_needs_idle_pen(a, all, depth + 1)) return true;
+                break;
+            }
+        }
+        return false;
+    }
+
+    void start_waiting_runs() {
+        if (waiting_runs_.empty() || stroke_running(true)) return;
+        if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) KillTimer(mh, kTimerStrokeEnd);
+        std::vector<WaitingRun> runs;
+        runs.swap(waiting_runs_);
+        for (const WaitingRun& w : runs) {
+            bool same = false;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                same = w.idx < actions_.size() && actions_[w.idx].name == w.name;
+            }
+            if (same) run_action_by_index(w.idx, w.allow_prompts, w.respect_enabled, w.has_key ? &w.key : nullptr);
+            else      log_action_event(L"RUN_SKIP", w.name + L": the list of actions changed while it waited");
+        }
+    }
+
+    void drop_waiting_runs() noexcept {
+        waiting_runs_.clear();
+        if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) KillTimer(mh, kTimerStrokeEnd);
+    }
+
     uint32_t run_action_by_index(
         size_t                               idx,
         bool                                 allow_prompts   = true,
@@ -5045,6 +5319,7 @@ public:
         const actions_dsl::KeyEventSnapshot* key_snap        = nullptr
     ) {
         ExpandedAutoAction copy;
+        bool wait = false;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (idx >= actions_.size()) return 0;
@@ -5053,8 +5328,21 @@ public:
                 log_action_event(L"RUN_SKIP_DISABLED", copy.name);
                 return 0;
             }
+            wait = in_action_exec_.load(std::memory_order_relaxed) == 0 && (stroke_running(true) || !waiting_runs_.empty()) &&
+                   action_needs_idle_pen(copy, actions_);
             last_error_block_idx_ = -1;
             last_error_msg_.clear();
+        }
+        if (wait) {
+            WaitingRun w{};
+            w.idx = idx; w.name = copy.name; w.allow_prompts = allow_prompts; w.respect_enabled = respect_enabled;
+            w.has_key = key_snap != nullptr;
+            if (key_snap) w.key = *key_snap;
+            add_waiting_run(waiting_runs_, std::move(w));
+            log_action_event(L"RUN_WAIT", copy.name + L": starts when the stroke ends");
+            ensure_msg_window();
+            if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) SetTimer(mh, kTimerStrokeEnd, 25, nullptr);
+            return 0;
         }
         // Triggers that fire by themselves (layer, document, key hold) pass no prompts; key triggers pass the key.
         const bool by_hand = allow_prompts && (!key_snap || copy.trigger == ActionTriggerKind::ManualHotkey ||
@@ -5127,6 +5415,7 @@ public:
         if (palette_host_.is_visible())    mask |= 1u;
         if (my_actions_host_.is_visible()) mask |= 2u;
         if (is_recording_fast()) toggle_recording(); // keeps the steps so far
+        drop_waiting_runs();
         pending_parity_sync_.store(false, std::memory_order_release);
         if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
             KillTimer(mh, kTimerLayerTrigger);
@@ -5157,6 +5446,7 @@ public:
         if (is_recording_fast()) {
             try { toggle_recording(); } catch (...) { recording_active_.store(false, std::memory_order_release); }
         }
+        drop_waiting_runs();
         HWND th = toast_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
         if (th && IsWindow(th)) DestroyWindow(th);
         HWND mh = msg_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
@@ -5388,11 +5678,12 @@ private:
         try {
             SYSTEMTIME st{};
             GetSystemTime(&st);
-            char u8[512]{};
-            WideCharToMultiByte(CP_UTF8, 0, msg.c_str(), -1, u8, sizeof(u8), nullptr, nullptr);
+            char u8[1024]{}; // 340 characters always fit; a longer text would leave the buffer without its end
+            const std::wstring shown = msg.size() > 340u ? msg.substr(0, 337) + L"..." : msg;
+            WideCharToMultiByte(CP_UTF8, 0, shown.c_str(), -1, u8, sizeof(u8), nullptr, nullptr);
             char t8[64]{};
             WideCharToMultiByte(CP_UTF8, 0, tag, -1, t8, sizeof(t8), nullptr, nullptr);
-            char line[640]{};
+            char line[1152]{};
             const int n = std::snprintf(line, sizeof(line), "[%04u-%02u-%02uT%02u:%02u:%02uZ] [%s] %s\n",
                                         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, t8, u8);
             if (n > 0) {
@@ -6157,6 +6448,55 @@ private:
         }
     }
 
+public: // for the unit tests
+    static constexpr uint64_t kFxHolderVt   = 0x4B666E0ULL; // boost::any holder of shared_ptr<PWBrushEffectorSettings>
+    static constexpr uint64_t kFxSettingsVt = 0x4D5B090ULL; // PWBrushEffectorSettings
+    static constexpr uint64_t kFxCurveVt    = 0x4D26C38ULL; // PWBrushEffectorGraphData
+
+    // Pen dynamics. The fields are the ones PWBrushEffectorSettings::ToBlob 0x2E57FD0 saves; each curve has its points at
+    // +0x60 and their count at +0x160. Read directly, so nothing in CSP runs for it.
+    static bool read_tool_fx_settings_seh(uintptr_t settings_vt, uintptr_t curve_vt, const uint8_t* fx, ToolFx& out) noexcept {
+        out = {};
+        if (!fx || reinterpret_cast<uintptr_t>(fx) < 0x10000ULL) return false;
+        __try {
+            if (*reinterpret_cast<const uintptr_t*>(fx) != settings_vt) return false;
+            out.on           = *reinterpret_cast<const uint32_t*>(fx + 0x08);
+            out.offered      = *reinterpret_cast<const uint32_t*>(fx + 0x0C);
+            out.pressure_min = *reinterpret_cast<const int32_t*>(fx + 0x14);
+            out.tilt_min     = *reinterpret_cast<const int32_t*>(fx + 0x18);
+            out.tilt_max     = *reinterpret_cast<const int32_t*>(fx + 0x1C);
+            out.velocity_min = *reinterpret_cast<const int32_t*>(fx + 0x20);
+            out.random_min   = *reinterpret_cast<const int32_t*>(fx + 0x24);
+            for (int i = 0; i < 3; ++i) {
+                const auto* g = *reinterpret_cast<const uint8_t* const*>(fx + 0x28 + 0x10 * i);
+                if (!g) continue;
+                if (reinterpret_cast<uintptr_t>(g) < 0x10000ULL || *reinterpret_cast<const uintptr_t*>(g) != curve_vt) return false;
+                const int32_t n = *reinterpret_cast<const int32_t*>(g + 0x160);
+                if (n < 0 || n > kFxMaxCurvePoints) return false;
+                out.curve[i].count = n;
+                std::memcpy(out.curve[i].xy, g + 0x60, static_cast<size_t>(n) * 16u);
+            }
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+private:
+    static bool read_tool_fx_seh(const uint8_t* exe_base, const uint8_t* holder, ToolFx& out) noexcept {
+        out = {};
+        if (!exe_base || !holder || reinterpret_cast<uintptr_t>(holder) < 0x10000ULL) return false;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(exe_base);
+        const uint8_t*  fx   = nullptr;
+        __try {
+            if (*reinterpret_cast<const uintptr_t*>(holder) != base + kFxHolderVt) return false;
+            fx = *reinterpret_cast<const uint8_t* const*>(holder + 0x08);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+        return read_tool_fx_settings_seh(base + kFxSettingsVt, base + kFxCurveVt, fx, out);
+    }
+
     static std::wstring format_tool_holder_val_str(const ToolHolderValPod& pod) {
         switch (pod.kind) {
             case ToolHolderKind::Int32:   return std::to_wstring(pod.i32);
@@ -6180,7 +6520,15 @@ private:
         out_key.clear();
         out_val.clear();
         ToolHolderValPod pod{};
-        if (!read_tool_holder_pod_seh(exe_base_, holder, pod)) return false;
+        if (!read_tool_holder_pod_seh(exe_base_, holder, pod)) {
+            ToolFx fx{};
+            if (!read_tool_fx_seh(exe_base_, holder, fx)) return false;
+            wchar_t kbuf[32]{};
+            std::swprintf(kbuf, 32, L"tool.prop.0x%X", pid);
+            out_key = kbuf;
+            out_val = encode_tool_fx(fx);
+            return !out_val.empty();
+        }
 
         switch (pid) {
             case 0x03E8u: out_key = L"tool.brush_size";       out_val = actions_dsl::format_num(pod.dbl); return true;
@@ -6226,9 +6574,12 @@ private:
         if (!call_get_main_tm_seh(tm) || !tm.ptr) return L"";
         const uint8_t* h = find_tool_prop_holder_on_tm_seh(tm.ptr, pid);
         ToolHolderValPod pod{};
+        ToolFx fx{};
         std::wstring res;
         if (h && read_tool_holder_pod_seh(exe_base_, h, pod)) {
             res = format_tool_holder_val_str(pod);
+        } else if (h && read_tool_fx_seh(exe_base_, h, fx)) {
+            res = encode_tool_fx(fx);
         } else if (h) {
             uint32_t raw_u = 0;
             if (read_dynamic_tool_prop_u32_seh(tm.ptr, pid, raw_u)) res = std::to_wstring(raw_u);
@@ -6660,6 +7011,17 @@ private:
             std::swprintf(hex, 16, L"#%02X%02X%02X", env.sub_r, env.sub_g, env.sub_b);
             ctx.vars[L"color.sub_hex"]        = hex;
         }
+        LightTablePod lt{};
+        read_light_table_state(lt);
+        const auto set_or_drop = [&](const wchar_t* key, bool have, const std::wstring& v) {
+            if (have) ctx.vars[key] = v;
+            else      ctx.vars.erase(key);
+        };
+        set_or_drop(L"lighttable.color_mode",      lt.layer != nullptr,  light_table_mode_label(lt.mode));
+        set_or_drop(L"lighttable.color",           lt.layer != nullptr,  rgb_hex(lt.main_rgb));
+        set_or_drop(L"lighttable.sub_color",       lt.layer != nullptr,  rgb_hex(lt.sub_rgb));
+        set_or_drop(L"lighttable.opacity",         lt.layer != nullptr,  std::to_wstring(lt.opacity_pct));
+        set_or_drop(L"lighttable.overall_opacity", lt.canvas != nullptr, std::to_wstring(lt.overall_pct));
         ctx.vars[L"canvas.has_selection"]     = env.has_selection ? L"true" : L"false";
         ctx.vars[L"timeline.is_playing"]      = env.tl_playing    ? L"true" : L"false";
         ctx.vars[L"timeline.frame"]           = std::to_wstring(env.tl_frame_1b);
@@ -8758,6 +9120,227 @@ private:
         return ok;
     }
 
+public:
+    // The CSP functions pen dynamics are written with. Unit tests put their own in place.
+    struct ToolFxApi {
+        uintptr_t holder_vt = 0, settings_vt = 0, curve_vt = 0;
+        void*   (__fastcall* active_vdata)(void* tm, BoostSharedPtr* out, int32_t shifted)                   = nullptr;
+        void*   (__fastcall* object_target)(void* tm, BoostSharedPtr* out)                                  = nullptr;
+        int32_t (__fastcall* effector)(void* tm, int32_t pid, BoostSharedPtr* vdata, BoostSharedPtr* out)   = nullptr;
+        void    (__fastcall* edited)(void* tm, int32_t pid, int32_t shifted)                                = nullptr;
+        void    (__fastcall* set_on)(void* fx, uint32_t source, int32_t on)                                 = nullptr;
+        int32_t (__fastcall* set_minimum)(void* fx, uint32_t source, int32_t percent)                       = nullptr;
+        int32_t (__fastcall* set_maximum)(void* fx, uint32_t source, int32_t percent)                       = nullptr;
+        void    (__fastcall* set_points)(void* curve, int32_t count, const double* xy)                      = nullptr;
+        int32_t (__fastcall* has_preview)(int32_t pid)                                                      = nullptr;
+        void    (__fastcall* refresh_preview)(void* tm)                                                     = nullptr;
+    };
+
+    static bool resolve_tool_fx_api_seh(uint8_t* exe_base, ToolFxApi& api) noexcept {
+        struct Fn { uint64_t rva; uint8_t head[8]; };
+        static constexpr Fn kFns[] = {
+            { 0x2B11780ULL, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74 } }, // PWToolManager::GetActiveVData
+            { 0x2B11E10ULL, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C } }, // PWToolManager::GetObjectTarget
+            { 0x118E200ULL, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C } }, // PWToolManager::GetEffector
+            { 0x2B21B40ULL, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C } }, // PWToolManager::NotifyPropEdited
+            { 0x2E58610ULL, { 0x40, 0x53, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x8B } }, // PWBrushEffectorSettings::SetOn
+            { 0x2E585B0ULL, { 0x45, 0x33, 0xC9, 0x81, 0xFA, 0x80, 0x00, 0x00 } }, // PWBrushEffectorSettings::SetMinimum
+            { 0x2E58570ULL, { 0xB8, 0x01, 0x00, 0x00, 0x00, 0x41, 0x83, 0xF8 } }, // PWBrushEffectorSettings::SetMaximum
+            { 0x252CFF0ULL, { 0x89, 0x91, 0x60, 0x01, 0x00, 0x00, 0x48, 0x63 } }, // PWBrushEffectorGraphData::SetPoints
+        };
+        api = {};
+        if (!exe_base) return false;
+        __try {
+            for (const Fn& fn : kFns) {
+                if (std::memcmp(exe_base + fn.rva, fn.head, sizeof(fn.head)) != 0) return false;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+        const uintptr_t base = reinterpret_cast<uintptr_t>(exe_base);
+        api.holder_vt   = base + kFxHolderVt;
+        api.settings_vt = base + kFxSettingsVt;
+        api.curve_vt    = base + kFxCurveVt;
+        api.active_vdata    = reinterpret_cast<decltype(api.active_vdata)>(exe_base + 0x2B11780ULL);
+        api.object_target   = reinterpret_cast<decltype(api.object_target)>(exe_base + 0x2B11E10ULL);
+        api.effector        = reinterpret_cast<decltype(api.effector)>(exe_base + 0x118E200ULL);
+        api.edited          = reinterpret_cast<decltype(api.edited)>(exe_base + 0x2B21B40ULL);
+        api.set_on          = reinterpret_cast<decltype(api.set_on)>(exe_base + 0x2E58610ULL);
+        api.set_minimum     = reinterpret_cast<decltype(api.set_minimum)>(exe_base + 0x2E585B0ULL);
+        api.set_maximum     = reinterpret_cast<decltype(api.set_maximum)>(exe_base + 0x2E58570ULL);
+        api.set_points      = reinterpret_cast<decltype(api.set_points)>(exe_base + 0x252CFF0ULL);
+        api.has_preview     = reinterpret_cast<decltype(api.has_preview)>(exe_base + 0x2D344A0ULL);
+        api.refresh_preview = reinterpret_cast<decltype(api.refresh_preview)>(exe_base + 0x2B24D40ULL);
+        return true;
+    }
+
+    // Does anything else CSP keeps at hand hold these settings, or one of their curves? CSP makes a settings object for each
+    // sub tool and setting (0x2E567F0 beside every place that stores one; resetting copies deeply, 0x31404A0), so normally
+    // nothing does. Exception seen: 0x4A2D70 gives the dual brush's dynamics to the brush itself in the same tool.
+    // Looks through the tool manager's own list of tools: shared +0xB0, current +0xC0, the two before +0xD0 / +0xE0,
+    // temporary +0x1C0. True also when it cannot tell.
+    static bool tool_fx_is_shared_seh(const ToolFxApi& api, void* tm_ptr, const uint8_t* active, uint32_t pid, const uint8_t* fx) noexcept {
+        __try {
+            const auto* mgr = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(tm_ptr) + 0x40);
+            if (!mgr || !active || !fx) return true;
+            const uint8_t* lists[6] = { active };
+            static constexpr size_t kSlots[5] = { 0xB0, 0xC0, 0xD0, 0xE0, 0x1C0 };
+            for (int i = 0; i < 5; ++i) lists[i + 1] = *reinterpret_cast<const uint8_t* const*>(mgr + kSlots[i]);
+            for (int i = 0; i < 6; ++i) {
+                if (!lists[i] || (i > 0 && lists[i] == active)) continue;
+                const auto* head = *reinterpret_cast<const uint8_t* const*>(lists[i] + 0x08);
+                if (!head) continue;
+                const uint8_t* stack[64]{};
+                int depth = 0, seen = 0;
+                stack[depth++] = *reinterpret_cast<const uint8_t* const*>(head + 0x08);
+                while (depth > 0) {
+                    const uint8_t* n = stack[--depth];
+                    if (!n || n[0x19] != 0) continue;
+                    if (++seen > 4096 || depth > 61) return true;
+                    stack[depth++] = *reinterpret_cast<const uint8_t* const*>(n + 0x00);
+                    stack[depth++] = *reinterpret_cast<const uint8_t* const*>(n + 0x10);
+                    const auto* h = *reinterpret_cast<const uint8_t* const*>(n + 0x28);
+                    if (!h || *reinterpret_cast<const uintptr_t*>(h) != api.holder_vt) continue;
+                    if (i == 0 && *reinterpret_cast<const uint32_t*>(n + 0x20) == pid) continue;
+                    const auto* other = *reinterpret_cast<const uint8_t* const*>(h + 0x08);
+                    if (other == fx) return true;
+                    if (!other) continue;
+                    for (int a = 0; a < 3; ++a) {
+                        const auto* mine = *reinterpret_cast<const uint8_t* const*>(fx + 0x28 + 0x10 * a);
+                        for (int b = 0; mine && b < 3; ++b) {
+                            if (mine == *reinterpret_cast<const uint8_t* const*>(other + 0x28 + 0x10 * b)) return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return true;
+        }
+    }
+
+    // One pass over the settings object with CSP's own setters. False when one of them did not take its value.
+    static bool write_tool_fx_seh(const ToolFxApi& api, uint8_t* fx, uint32_t offered, const ToolFx& f) noexcept {
+        __try {
+            const int32_t minimum[4] = { f.pressure_min, f.tilt_min, f.velocity_min, f.random_min };
+            bool ok = true;
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t source = kFxPressure << i;
+                if ((offered & source) == 0u) continue;
+                const bool on = f.is_on(source);
+                api.set_on(fx, source, on ? 1 : 0); // makes the curve when there is none yet
+                ok = api.set_minimum(fx, source, minimum[i]) != 0 && ok; // 0: CSP put another number there
+                if (source == kFxTilt) ok = api.set_maximum(fx, source, f.tilt_max) != 0 && ok;
+                if (i == 3 || f.curve[i].count == 0) continue;
+                void* curve = *reinterpret_cast<void* const*>(fx + 0x28 + 0x10 * i);
+                if (curve && *reinterpret_cast<const uintptr_t*>(curve) == api.curve_vt) {
+                    api.set_points(curve, f.curve[i].count, &f.curve[i].xy[0][0]);
+                } else {
+                    ok = ok && !curve && !on;
+                }
+            }
+            return ok;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    // Sets pen dynamics the way CSP's own dialog does. Opening it (0x11A07C0) takes the active tool's settings object
+    // through GetActiveVData 0x11A0988 and GetEffector 0x11A0C66 and keeps that very object (0x48B098); each change calls
+    // the setters on it (0x48BC3F, 0x48C04D, 0x48C18C, 0x48C1AE), and the handler of the event that follows (0x116C400)
+    // tells the tool manager (0x116C60B), unless an object selected on the canvas is being edited (0x116C565).
+    // Everything is checked before the first change, and the old values go back when one is not taken.
+    // Returns null when the tool has the values, otherwise why it does not.
+    static const wchar_t* apply_tool_fx_seh(const ToolFxApi& api, void* tm_ptr, uint32_t pid, const ToolFx& f) noexcept {
+        if (!tm_ptr) return L"no tool is active";
+        BoostSharedPtr target{ nullptr, nullptr }, active{ nullptr, nullptr }, lent{ nullptr, nullptr }, settings{ nullptr, nullptr };
+        const wchar_t* why = nullptr;
+        __try {
+            ToolFx before{}, now{};
+            const uint8_t* own = nullptr;
+            uint8_t*       fx  = nullptr;
+            api.object_target(tm_ptr, &target);
+            if (target.ptr) {
+                why = L"an object is selected on the canvas, and its own settings would change";
+            }
+            if (!why) {
+                api.active_vdata(tm_ptr, &active, 0);
+                if (!active.ptr) why = L"no tool is active";
+            }
+            if (!why) {
+                own = pw_variant_find_prop_holder_seh(reinterpret_cast<const uint8_t*>(active.ptr), pid);
+                api.active_vdata(tm_ptr, &lent, 0); // GetEffector gives this reference back
+                const int32_t found = api.effector(tm_ptr, static_cast<int32_t>(pid), &lent, &settings);
+                lent = { nullptr, nullptr };
+                fx = reinterpret_cast<uint8_t*>(settings.ptr);
+                if (found == 0 || !fx) {
+                    why = L"the current tool has no such setting";
+                } else if (!own || *reinterpret_cast<const uintptr_t*>(own) != api.holder_vt ||
+                           *reinterpret_cast<uint8_t* const*>(own + 0x08) != fx) {
+                    why = L"this setting is shared by all tools";
+                } else if (tool_fx_is_shared_seh(api, tm_ptr, reinterpret_cast<const uint8_t*>(active.ptr), pid, fx)) {
+                    why = L"another tool or setting uses the same pen dynamics";
+                } else if (!read_tool_fx_settings_seh(api.settings_vt, api.curve_vt, fx, before) || tool_fx_problem(before)) {
+                    why = L"the tool's present pen dynamics are of an unknown kind";
+                } else if ((f.on & f.offered & kFxAllSources & ~before.offered) != 0u) {
+                    why = L"the current tool does not offer these pen dynamics";
+                } else if (f.random_min < 0 && (before.offered & kFxRandom) != 0u &&
+                           (*reinterpret_cast<const uint32_t*>(fx + 0x10) & 1u) == 0u) {
+                    why = L"this setting takes no negative minimum for random";
+                }
+            }
+            if (!why && tool_fx_difference(f, before)) {
+                if (!write_tool_fx_seh(api, fx, before.offered, f) ||
+                    !read_tool_fx_settings_seh(api.settings_vt, api.curve_vt, fx, now) || tool_fx_difference(f, now)) {
+                    const bool back = write_tool_fx_seh(api, fx, before.offered, before) &&
+                                      read_tool_fx_settings_seh(api.settings_vt, api.curve_vt, fx, now) && !tool_fx_difference(before, now);
+                    why = back ? L"Clip Studio Paint did not take a value; the old ones are back"
+                               : L"Clip Studio Paint did not take a value, and the old ones could not all be put back: check the setting";
+                }
+                api.edited(tm_ptr, static_cast<int32_t>(pid), 0);
+                if (api.has_preview(static_cast<int32_t>(pid)) != 0) api.refresh_preview(tm_ptr);
+                if (!why) {
+                    // What the tool holds once everything in CSP has heard of the change.
+                    own = pw_variant_find_prop_holder_seh(reinterpret_cast<const uint8_t*>(active.ptr), pid);
+                    if (!own || *reinterpret_cast<const uintptr_t*>(own) != api.holder_vt ||
+                        !read_tool_fx_settings_seh(api.settings_vt, api.curve_vt, *reinterpret_cast<const uint8_t* const*>(own + 0x08), now) ||
+                        tool_fx_difference(f, now)) {
+                        why = L"Clip Studio Paint changed the values again";
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            why = L"Clip Studio Paint reported an error: check the setting";
+        }
+        release_sp_seh(settings);
+        release_sp_seh(active);
+        release_sp_seh(target);
+        return why;
+    }
+
+private:
+    bool set_tool_fx(uint32_t pid, const std::wstring& val, std::wstring& refusal) const noexcept {
+        ToolFx f{};
+        const wchar_t* why = decode_tool_fx(val, f);
+        if (!why && stroke_running()) why = kDrawingNow;
+        if (!why) {
+            ToolFxApi api{};
+            BoostSharedPtr tm{ nullptr, nullptr };
+            if (!exe_base_ || !g_sym_table.map_loaded() || !fn_get_main_tm_ || !call_get_main_tm_seh(tm) || !tm.ptr) {
+                why = L"no tool is active";
+            } else if (!resolve_tool_fx_api_seh(exe_base_, api)) {
+                why = L"this Clip Studio Paint version is not supported";
+            } else {
+                internal_setting_tool_prop_.store(true, std::memory_order_release);
+                why = apply_tool_fx_seh(api, tm.ptr, pid, f);
+                internal_setting_tool_prop_.store(false, std::memory_order_release);
+            }
+            release_sp_seh(tm);
+        }
+        if (why) refusal = why;
+        return why == nullptr;
+    }
+
     // Native CSP 5.2.1.0 PWToolManager::SetParameter<T> dispatcher (supports ALL tool properties + brush preview refresh!)
     bool set_tool_prop_by_id_521_seh(uint32_t pid, ToolHolderKind default_kind, const std::wstring& val_raw) const noexcept {
         if (!exe_base_ || !g_sym_table.map_loaded() || !fn_get_main_tm_ || pid == 0u) return false;
@@ -9099,6 +9682,220 @@ private:
         return false;
     }
 
+    // RGBColor (three words, each the 8-bit value repeated four times) in a layer's extended property.
+    static bool pw_layer_get_ext_rgb(const uint8_t* layer, uint32_t prop_id, uint32_t& out_rgb) noexcept {
+        const uint8_t* h = pw_layer_find_ext_holder(layer, prop_id);
+        if (!h) return false;
+        const auto* c = reinterpret_cast<const uint32_t*>(h + 0x08);
+        out_rgb = ((c[0] >> 24) << 16) | ((c[1] >> 24) << 8) | (c[2] >> 24);
+        return true;
+    }
+
+    static int32_t pct_of_256(int32_t raw) noexcept { return (std::clamp(raw, 0, 256) * 100 + 128) / 256; }
+
+    static void read_light_table_layer(const uint8_t* l, LightTablePod& p) noexcept {
+        p.layer   = l;
+        p.uuid.lo = *reinterpret_cast<const uint64_t*>(l + g_csp_structs.pwlayer_uuid_lo);
+        p.uuid.hi = *reinterpret_cast<const uint64_t*>(l + g_csp_structs.pwlayer_uuid_hi);
+        int32_t on = 0;
+        pw_layer_get_ext_int32(l, 0x0Cu, on);
+        p.mode = light_table_mode(on != 0, *reinterpret_cast<const int32_t*>(l + 0x1A4));
+        pw_layer_get_ext_rgb(l, 0x0Au, p.main_rgb);
+        pw_layer_get_ext_rgb(l, 0x0Bu, p.sub_rgb);
+        p.opacity_pct = pct_of_256(*reinterpret_cast<const int32_t*>(l + 0x1A0));
+    }
+    static bool read_light_table_layer_seh(const void* layer, LightTablePod& out) noexcept {
+        if (!is_light_table_layer_521_seh(layer)) return false;
+        __try {
+            read_light_table_layer(reinterpret_cast<const uint8_t*>(layer), out);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    // What the palette reads (0x5AACF0, 0xAC9A10, 0x2A84150), straight from memory. Leaves `out` empty when nothing is open.
+    static bool read_light_table_pod_seh(uint8_t* exe_base, const BoostSharedPtr& cm, LightTablePod& out) noexcept {
+        BoostSharedPtr cur{ nullptr, nullptr };
+        LightTablePod p{};
+        bool ok = false;
+        __try {
+            // CanvasModel +0x100 (document) -> +0xA0 -> map +0x60, property 0x2C8: opacity of the whole light table.
+            const auto* doc  = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(cm.ptr) + 0x100);
+            const auto* data = doc ? *reinterpret_cast<const uint8_t* const*>(doc + 0xA0) : nullptr;
+            if (data) {
+                p.canvas = data;
+                // The map is laid out like a layer's, which sits at +0x68.
+                int32_t raw = *reinterpret_cast<const int32_t*>(exe_base + 0x5B7F448ULL); // CSP's own default
+                pw_layer_get_ext_int32(data - 8, 0x2C8u, raw);
+                p.overall_pct = pct_of_256(raw);
+
+                using GetCurLayerFn = BoostSharedPtr*(__fastcall*)(void*, BoostSharedPtr*);
+                reinterpret_cast<GetCurLayerFn>(exe_base + 0x2A82BC0ULL)(cm.ptr, &cur);
+                const auto* l = reinterpret_cast<const uint8_t*>(cur.ptr);
+                if (l && is_pw_layer_light_table(l)) read_light_table_layer(l, p);
+                ok = true;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ok = false;
+        }
+        release_sp_seh(cur);
+        if (ok) out = p;
+        return ok;
+    }
+
+    void read_light_table_state(LightTablePod& out) const {
+        out = {};
+        if (rec_test_) {
+            out.canvas      = reinterpret_cast<const void*>(static_cast<uintptr_t>(rec_test_->lt_canvas));
+            out.layer       = reinterpret_cast<const void*>(static_cast<uintptr_t>(rec_test_->lt_layer));
+            out.mode        = rec_test_->lt_mode;
+            out.main_rgb    = rec_test_->lt_color;
+            out.sub_rgb     = rec_test_->lt_sub;
+            out.opacity_pct = rec_test_->lt_opacity;
+            out.overall_pct = rec_test_->lt_overall;
+            return;
+        }
+        if (!exe_base_ || !g_sym_table.map_loaded()) return;
+        BoostSharedPtr cm{ nullptr, nullptr };
+        if (acquire_active_cm_seh(cm) && cm.ptr) (void)read_light_table_pod_seh(exe_base_, cm, out);
+        release_sp_seh(cm);
+    }
+
+    enum class LightTableCall : int32_t { Done = 0, NotAllowed, UnknownCsp, Fault };
+
+    // The functions behind the palette's colour menu (URCanvasController vtable 0x4B69988, slots 0x918..0x938) and its opacity
+    // slider. Each takes the canvas by value and gives that reference back itself; the colour is copied. Each puts one entry on
+    // the undo history (mode and overall opacity: none when nothing changes). All but the last apply to every selected
+    // light table layer. The two "can" functions are what CSP greys the menu items out with.
+    static LightTableCall invoke_light_table_521_seh(uint8_t* exe_base, BoostSharedPtr& cm, const LightTableReq& req) noexcept {
+        struct Rgb { uint32_t r, g, b; };
+        using CanModeFn  = int32_t(__fastcall*)(BoostSharedPtr*, int32_t* color, int32_t* half, int32_t* mono);
+        using CanColorFn = int32_t(__fastcall*)(BoostSharedPtr*, Rgb* now, int32_t only_current, int32_t light_table);
+        using SetModeFn  = void(__fastcall*)(BoostSharedPtr*, int32_t color, int32_t half, int32_t mono);
+        using SetColorFn = void(__fastcall*)(BoostSharedPtr*, const Rgb*, int32_t only_current, int32_t light_table, int32_t in_auto_action);
+        using OpacityFn  = void(__fastcall*)(BoostSharedPtr*, int32_t raw, int32_t light_table);
+        using OverallFn  = void(__fastcall*)(BoostSharedPtr*, int32_t raw);
+        struct Entry { uint32_t rva; uint8_t head[16]; };
+        static constexpr Entry kCanMode  { 0x5AACF0u, { 0x4C,0x89,0x4C,0x24,0x20,0x4C,0x89,0x44,0x24,0x18,0x48,0x89,0x54,0x24,0x10,0x48 } };
+        static constexpr Entry kSetMode  { 0x60EDA0u, { 0x48,0x8B,0xC4,0x48,0x89,0x58,0x10,0x48,0x89,0x70,0x18,0x48,0x89,0x78,0x20,0x55 } };
+        static constexpr Entry kCanMain  { 0x5AB4B0u, { 0x48,0x89,0x5C,0x24,0x18,0x44,0x89,0x4C,0x24,0x20,0x48,0x89,0x54,0x24,0x10,0x48 } };
+        static constexpr Entry kSetMain  { 0x60F6B0u, { 0x48,0x89,0x5C,0x24,0x18,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57 } };
+        static constexpr Entry kCanSub   { 0x5ABDC0u, { 0x48,0x89,0x5C,0x24,0x18,0x44,0x89,0x4C,0x24,0x20,0x48,0x89,0x54,0x24,0x10,0x48 } };
+        static constexpr Entry kSetSub   { 0x6153D0u, { 0x48,0x89,0x5C,0x24,0x18,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57 } };
+        static constexpr Entry kOpacity  { 0x5B3700u, { 0x48,0x89,0x5C,0x24,0x20,0x55,0x56,0x57,0x48,0x8D,0xAC,0x24,0x50,0xFF,0xFF,0xFF } };
+        static constexpr Entry kOverall  { 0x60F2D0u, { 0x48,0x89,0x5C,0x24,0x18,0x57,0x48,0x83,0xEC,0x70,0x48,0x8B,0x05,0x1F,0xA4,0x57 } };
+        if (!exe_base || !cm.ptr || !cm.ctrl) return LightTableCall::Fault;
+        BoostSharedPtr probe{ nullptr, nullptr };
+        __try {
+            const auto known = [&](const Entry& e) { return std::memcmp(exe_base + e.rva, e.head, sizeof(e.head)) == 0; };
+            const auto lend  = [&](BoostSharedPtr& sp) { probe = sp; sp_addref_seh(probe); return &probe; };
+            switch (req.op) {
+                case LightTableOp::Mode: {
+                    if (!known(kCanMode) || !known(kSetMode)) return LightTableCall::UnknownCsp;
+                    int32_t c = 0, h = 0, m = 0;
+                    if (!reinterpret_cast<CanModeFn>(exe_base + kCanMode.rva)(lend(cm), &c, &h, &m)) return LightTableCall::NotAllowed;
+                    lend(cm);
+                    reinterpret_cast<SetModeFn>(exe_base + kSetMode.rva)(&probe, req.value == 0, req.value == 1, req.value == 2);
+                    return LightTableCall::Done;
+                }
+                case LightTableOp::MainColor:
+                case LightTableOp::SubColor: {
+                    const bool   sub = (req.op == LightTableOp::SubColor);
+                    const Entry& can = sub ? kCanSub : kCanMain;
+                    const Entry& set = sub ? kSetSub : kSetMain;
+                    if (!known(can) || !known(set)) return LightTableCall::UnknownCsp;
+                    Rgb now{};
+                    if (!reinterpret_cast<CanColorFn>(exe_base + can.rva)(lend(cm), &now, 0, 1)) return LightTableCall::NotAllowed;
+                    const Rgb want{ ((req.rgb >> 16) & 0xFFu) * 0x01010101u, ((req.rgb >> 8) & 0xFFu) * 0x01010101u, (req.rgb & 0xFFu) * 0x01010101u };
+                    lend(cm);
+                    reinterpret_cast<SetColorFn>(exe_base + set.rva)(&probe, &want, 0, 1, 1);
+                    return LightTableCall::Done;
+                }
+                case LightTableOp::Opacity: {
+                    if (!known(kOpacity)) return LightTableCall::UnknownCsp;
+                    lend(cm);
+                    reinterpret_cast<OpacityFn>(exe_base + kOpacity.rva)(&probe, (req.value * 256 + 50) / 100, 1);
+                    return LightTableCall::Done;
+                }
+                case LightTableOp::OverallOpacity: {
+                    if (!known(kOverall)) return LightTableCall::UnknownCsp;
+                    lend(cm);
+                    reinterpret_cast<OverallFn>(exe_base + kOverall.rva)(&probe, (req.value * 256 + 50) / 100);
+                    return LightTableCall::Done;
+                }
+                default:
+                    return LightTableCall::NotAllowed;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return LightTableCall::Fault;
+        }
+    }
+
+    // The selected light table layers, found the way CSP's own functions find them (0x2347A50: all selected layers of the
+    // canvas, from the root down). Just `current` when it is not among them.
+    static std::vector<const void*> selected_light_table_layers(const void* current) {
+        std::vector<const void*> out;
+        if (!current) return out;
+        std::vector<void*> stack{ walk_layer_parent_seh(const_cast<void*>(current), 32) };
+        bool has_current = false;
+        for (uint32_t seen = 0; !stack.empty() && seen < 8192u; ++seen) {
+            void* l = stack.back();
+            stack.pop_back();
+            if (is_layer_selected_521_seh(l) && is_light_table_layer_521_seh(l)) {
+                has_current = has_current || l == current;
+                out.push_back(l);
+            }
+            const BoostSharedPtr *b = nullptr, *e = nullptr;
+            if (!read_layer_children_521_seh(l, b, e)) continue;
+            for (const BoostSharedPtr* it = b; it < e; ++it) {
+                if (is_live_sp_521_seh(*it) && it->ptr != l) stack.push_back(it->ptr);
+            }
+        }
+        if (!has_current) out.assign(1, current);
+        return out;
+    }
+
+    // Empty when the light table now looks as asked; otherwise why not. `checked` says what was read back.
+    std::wstring set_light_table_state(const std::wstring& key, const std::wstring& val, std::wstring& checked) {
+        checked.clear();
+        LightTableReq req{};
+        std::wstring why = parse_light_table_request(key, val, req);
+        if (!why.empty()) return why;
+        if (stroke_running()) return std::wstring(L"Nothing was changed: ") + kDrawingNow;
+
+        // One canvas from the first look to the last, whatever becomes the active one meanwhile.
+        LightTablePod before{};
+        BoostSharedPtr cm{ nullptr, nullptr };
+        const bool open = exe_base_ && g_sym_table.map_loaded() && acquire_active_cm_seh(cm) && cm.ptr;
+        if (open) (void)read_light_table_pod_seh(exe_base_, cm, before);
+        why = light_table_refusal(before, req.op);
+        if (!why.empty()) {
+            release_sp_seh(cm);
+            return why;
+        }
+        const std::vector<const void*> layers = selected_light_table_layers(req.op == LightTableOp::OverallOpacity ? nullptr : before.layer);
+        internal_setting_state_.store(true, std::memory_order_release);
+        const LightTableCall res = invoke_light_table_521_seh(exe_base_, cm, req);
+        internal_setting_state_.store(false, std::memory_order_release);
+
+        LightTablePod after{};
+        size_t taken = 0;
+        if (res == LightTableCall::Done) {
+            (void)read_light_table_pod_seh(exe_base_, cm, after);
+            for (const void* l : layers) {
+                LightTablePod one{};
+                if (read_light_table_layer_seh(l, one) && light_table_has(one, req)) ++taken;
+            }
+        }
+        release_sp_seh(cm);
+        if (res == LightTableCall::NotAllowed) return L"CSP does not allow it for the selected layer (it may be locked)";
+        if (res == LightTableCall::UnknownCsp) return L"This version of CSP is not supported";
+        if (custom_cbs_.invalidate_render_caches_fn) custom_cbs_.invalidate_render_caches_fn();
+        if (res != LightTableCall::Done)       return L"CSP reported an error";
+        return light_table_outcome(before, after, req, layers.size(), taken, checked);
+    }
+
     // Unified live state reader (supports every layer.*, tool.*, tool.prop.<id>, color.*, canvas.*, timeline.*, view.*)
     std::wstring query_live_state_value_raw(const std::wstring& key_raw) const {
         const std::wstring k = actions_dsl::lower_w(actions_dsl::strip_var_sigil(key_raw));
@@ -9115,8 +9912,10 @@ private:
     bool write_live_state_by_key(
         const std::wstring&       key_raw,
         const std::wstring&       val_raw,
-        actions_dsl::EvalContext* opt_ctx = nullptr
+        actions_dsl::EvalContext* opt_ctx    = nullptr,
+        std::wstring*             opt_reason = nullptr   // why it failed, when there is more to say than that it did
     ) {
+        state_refusal_.clear();
         const std::wstring k  = actions_dsl::lower_w(actions_dsl::strip_var_sigil(key_raw));
         std::wstring val      = actions_dsl::trim_w(val_raw);
         const std::wstring vl = actions_dsl::lower_w(val);
@@ -9147,11 +9946,18 @@ private:
             uint32_t pid = 0;
             ToolHolderKind def_kind = ToolHolderKind::Unknown;
             if (resolve_tool_prop_key(k, pid, def_kind)) {
-                ok = set_tool_prop_by_id_521_seh(pid, def_kind, val);
+                ok = is_tool_fx_value(val) ? set_tool_fx(pid, val, state_refusal_) : set_tool_prop_by_id_521_seh(pid, def_kind, val);
                 if (ok && opt_ctx) seed_live_tool_and_env_context(*opt_ctx);
             }
         } else if (k.rfind(L"color.", 0) == 0) {
             ok = set_color_state_521_seh(k, val);
+            if (ok && opt_ctx) seed_live_tool_and_env_context(*opt_ctx);
+        } else if (k.rfind(L"lighttable.", 0) == 0) {
+            std::wstring checked;
+            const std::wstring why = set_light_table_state(k, val, checked);
+            ok = why.empty();
+            if (ok) log_action_event(L"LIGHT_TABLE", k + L" = " + val + L" (" + checked + L")");
+            if (!ok && opt_reason) *opt_reason = why;
             if (ok && opt_ctx) seed_live_tool_and_env_context(*opt_ctx);
         } else if (k.rfind(L"timeline.", 0) == 0) {
             ok = set_timeline_state_521_seh(k, val);
@@ -9493,10 +10299,12 @@ private:
         bool           view_snap_obj    = false;
         bool           view_snap_ctrl   = false;
         bool           view_snap_canvas = false;
+        LightTablePod  light_table{};
     };
 
     void read_recorder_state_snap(RecorderLiveStateSnap& out) const {
         out = {};
+        read_light_table_state(out.light_table);
         if (rec_test_) {
             out.layer_uuid.lo = rec_test_->layer;
             out.layer_uuid.hi = 1ULL;
@@ -9619,6 +10427,19 @@ private:
                 if (cur.layer_mask_lnk  != prev.layer_mask_lnk)  emit(L"layer.mask_linked",    bstr(cur.layer_mask_lnk));
                 if (cur.layer_show_mask != prev.layer_show_mask) emit(L"layer.show_mask_area", bstr(cur.layer_show_mask));
                 if (cur.layer_edit_mask != prev.layer_edit_mask) emit(L"layer.editing_mask",   bstr(cur.layer_edit_mask));
+            }
+
+            // 1b) Light table: another image or document looks different without a change by the user.
+            const LightTablePod& lt = cur.light_table;
+            const LightTablePod& lp = prev.light_table;
+            if (lt.layer && lt.layer == lp.layer && lt.uuid == lp.uuid) {
+                if (lt.mode != lp.mode)               emit(L"lighttable.color_mode", light_table_mode_label(lt.mode));
+                if (lt.main_rgb != lp.main_rgb)       emit(L"lighttable.color", rgb_hex(lt.main_rgb));
+                if (lt.sub_rgb != lp.sub_rgb)         emit(L"lighttable.sub_color", rgb_hex(lt.sub_rgb));
+                if (lt.opacity_pct != lp.opacity_pct) emit(L"lighttable.opacity", std::to_wstring(lt.opacity_pct));
+            }
+            if (lt.canvas && lt.canvas == lp.canvas && lt.overall_pct != lp.overall_pct) {
+                emit(L"lighttable.overall_opacity", std::to_wstring(lt.overall_pct));
             }
 
             // 2) Active Color Slot / Main RGB / Sub RGB edits
@@ -10079,7 +10900,7 @@ private:
                 const std::wstring var = actions_dsl::strip_var_sigil(b.rhs);
                 const std::wstring val = ctx.lookup(key);
                 if (!var.empty()) ctx.vars[var] = val;
-                log.push_back(L"GET_STATE:" + key + L"->" + var + L"=" + val);
+                log.push_back(L"GET_STATE:" + key + L"->" + var + L"=" + shown_state_value(val));
             } else if (b.kind == ActionBlockKind::SetState) {
                 const std::wstring key = actions_dsl::strip_var_sigil(actions_dsl::interpolate_vars(b.lhs, ctx));
                 std::wstring val = actions_dsl::eval_expr(b.rhs, ctx);
@@ -10091,7 +10912,7 @@ private:
                         : ((cur == L"true" || cur == L"1" || cur == L"on") ? L"false" : L"true");
                 }
                 ctx.vars[key] = val;
-                log.push_back(L"SET_STATE:" + key + L"=" + val);
+                log.push_back(L"SET_STATE:" + key + L"=" + shown_state_value(val));
             } else if (b.kind == ActionBlockKind::SwitchSubTool) {
                 const std::wstring next_tool = actions_dsl::interpolate_vars(b.rhs, ctx);
                 const std::wstring cur_tool  = ctx.lookup(L"tool.name");
@@ -10295,14 +11116,20 @@ private:
                     ctx.vars[var] = val;
                     persist_if_global(var, val);
                 }
-                log_action_event(L"GET_STATE", key + L" -> $" + var + L" = " + val);
+                log_action_event(L"GET_STATE", key + L" -> $" + var + L" = " + shown_state_value(val));
             } else if (b.kind == ActionBlockKind::SetState) {
                 const std::wstring key      = actions_dsl::strip_var_sigil(actions_dsl::interpolate_vars(b.lhs, ctx));
                 const bool literal = b.recorded && actions_dsl::lower_w(key) == L"layer.name"; // "$1", "A + B" are names here
                 const std::wstring val_eval = literal ? actions_dsl::unquote_w(b.rhs) : actions_dsl::eval_expr(b.rhs, ctx);
-                step_ok = literal ? execute_layer_op_official(L"name", val_eval) : write_live_state_by_key(key, val_eval, &ctx);
-                log_action_event(step_ok ? L"SET_STATE_OK" : L"SET_STATE_FAIL", key + L" = " + val_eval);
-                if (!step_ok) fail_reason = L"Could not set CSP state: " + key + L" = " + val_eval;
+                std::wstring why;
+                step_ok = literal ? execute_layer_op_official(L"name", val_eval) : write_live_state_by_key(key, val_eval, &ctx, &why);
+                const std::wstring shown = shown_state_value(val_eval);
+                log_action_event(step_ok ? L"SET_STATE_OK" : L"SET_STATE_FAIL", key + L" = " + shown);
+                if (!step_ok && is_tool_fx_value(val_eval)) {
+                    fail_reason = L"Could not set " + tool_fx_subject(actions_dsl::friendly_subject(key)) + L": " + state_refusal_;
+                } else if (!step_ok) {
+                    fail_reason = L"Could not set CSP state: " + key + L" = " + shown + (why.empty() ? L"" : L": " + why);
+                }
             } else if (b.kind == ActionBlockKind::PromptInput) {
                 const std::wstring vn = actions_dsl::strip_var_sigil(b.lhs);
                 const std::wstring ans = allow_prompts ? show_input_prompt_modal(b.rhs, b.op, query_csp_theme(exe_base_)) : b.op;
@@ -11512,6 +12339,10 @@ private:
             self->on_key_hold_timer_tick(hwnd);
             return 0;
         }
+        if (self && msg == WM_TIMER && wp == kTimerStrokeEnd) {
+            self->start_waiting_runs();
+            return 0;
+        }
         if (self && msg == WM_TIMER && wp == kTimerRecorderPoll) {
             self->rec_flush_pending();
             return 0;
@@ -11578,6 +12409,12 @@ private:
               L"  layer.visible / locked / lock_alpha / clipped / reference / draft\r\n"
               L"  layer.layer_color / has_mask / mask_enabled / mask_linked / editing_mask\r\n"
               L"  layer.is_empty / has_pixels / is_folder / in_anim_folder\r\n\r\n"
+              L"LIGHT TABLE VARIABLES (empty when no light table layer is selected):\r\n"
+              L"  lighttable.color_mode       Color, Half color or Monochrome\r\n"
+              L"  lighttable.color            Layer color as #RRGGBB\r\n"
+              L"  lighttable.sub_color        Sub color as #RRGGBB\r\n"
+              L"  lighttable.opacity          Opacity of the selected light table layer (0..100)\r\n"
+              L"  lighttable.overall_opacity  Opacity of the whole light table (0..100)\r\n\r\n"
               L"SELECTED TOOL & TOOL SETTINGS VARIABLES:\r\n"
               L"  tool.name          Active sub-tool name (e.g. \"LO Pen\", \"G-pen\")\r\n"
               L"  tool.group         Sub-tool group name\r\n"
@@ -12063,10 +12900,13 @@ private:
               L"            layer.lock_alpha, layer.clipped, layer.reference, layer.draft,\r\n"
               L"            layer.color_tag, layer.layer_color, layer.expr_color,\r\n"
               L"            layer.mask_enabled, layer.mask_linked, layer.show_mask_area, layer.editing_mask\r\n"
+              L"  Light table: lighttable.color_mode (Color/Half color/Monochrome), lighttable.color,\r\n"
+              L"            lighttable.sub_color, lighttable.opacity, lighttable.overall_opacity\r\n"
               L"  Tool:     tool.name, tool.uuid, tool.brush_size, tool.opacity, tool.anti_alias,\r\n"
               L"            tool.blend, tool.stabilization, tool.density, tool.hardness,\r\n"
               L"            tool.color_mixing, tool.post_correction, tool.vector_eraser,\r\n"
               L"            tool.enable_snap, tool.dual_brush, tool.tolerance, tool.prop.0x<ID>\r\n"
+              L"            Pen dynamics are recorded as tool.prop.0x<ID> = fx:1:... (keep that text whole)\r\n"
               L"  Color:    color.slot (Main/Sub/Transparent), color.is_transparent,\r\n"
               L"            color.main_hex (#RRGGBB), color.sub_hex (#RRGGBB)\r\n"
               L"  Timeline: timeline.frame, timeline.start_frame, timeline.end_frame, timeline.fps,\r\n"
@@ -12544,6 +13384,7 @@ public:
             return k.rfind(L"layer.", 0) == 0 ||
                    k.rfind(L"tool.", 0) == 0 ||
                    k.rfind(L"color.", 0) == 0 ||
+                   k.rfind(L"lighttable.", 0) == 0 ||
                    k.rfind(L"canvas.", 0) == 0 ||
                    k.rfind(L"timeline.", 0) == 0 ||
                    k.rfind(L"view.", 0) == 0;
@@ -12600,6 +13441,11 @@ public:
         add(L"layer.mask_linked",    L"[Layer] Mask Linked to Layer");
         add(L"layer.show_mask_area", L"[Layer] Show Mask Area");
         add(L"layer.editing_mask",   L"[Layer] Editing Mask Target");
+        add(L"lighttable.color_mode",      L"[Light Table] Color Mode (Color/Half color/Monochrome)");
+        add(L"lighttable.color",           L"[Light Table] Layer Color (#RRGGBB)");
+        add(L"lighttable.sub_color",       L"[Light Table] Sub Color (#RRGGBB)");
+        add(L"lighttable.opacity",         L"[Light Table] Layer Opacity (0-100%)");
+        add(L"lighttable.overall_opacity", L"[Light Table] Overall Opacity (0-100%)");
         if (!writable_only) {
             add(L"layer.kind",           L"[Layer] Layer Type (Read-Only)");
             add(L"layer.parent_name",    L"[Layer] Parent Folder Name (Read-Only)");
@@ -12728,7 +13574,15 @@ public:
             };
             if (allow_toggle) sp.rhs_items.push_back({ L"toggle", L"toggle  (Swap Main <-> Sub)" });
             sp.rhs_hint = allow_toggle ? L"Main, Sub, Transparent, or toggle" : L"Main, Sub, or Transparent";
-        } else if (lo_lhs == L"color.main_hex" || lo_lhs == L"color.sub_hex") {
+        } else if (lo_lhs == L"lighttable.color_mode") {
+            sp.rhs_items = {
+                { L"Color",      L"Color" },
+                { L"Half color", L"Half color" },
+                { L"Monochrome", L"Monochrome" },
+            };
+            sp.rhs_hint = L"Color, Half color, or Monochrome";
+        } else if (lo_lhs == L"color.main_hex" || lo_lhs == L"color.sub_hex" ||
+                   lo_lhs == L"lighttable.color" || lo_lhs == L"lighttable.sub_color") {
             sp.rhs_items = {
                 { L"#000000", L"#000000  (Black)" },
                 { L"#FFFFFF", L"#FFFFFF  (White)" },
@@ -12756,6 +13610,7 @@ public:
             };
             sp.rhs_hint = L"Color, Gray, or Monochrome";
         } else if (lo_lhs == L"layer.opacity" || lo_lhs == L"tool.opacity" ||
+                   lo_lhs == L"lighttable.opacity" || lo_lhs == L"lighttable.overall_opacity" ||
                    lo_lhs == L"tool.density" || lo_lhs == L"tool.hardness") {
             sp.rhs_items = make_opacity_pick_items();
             sp.rhs_hint  = L"0 to 100  (e.g. 50)";
@@ -14488,6 +15343,7 @@ private:
                                 set_fmt(re_pos + s, re_pos + i, c_op, c_bg);
                             } else if (!tok.empty() && (tok[0] == L'$' || lo.rfind(L"layer.", 0) == 0 ||
                                        lo.rfind(L"tool.", 0) == 0 || lo.rfind(L"color.", 0) == 0 ||
+                                       lo.rfind(L"lighttable.", 0) == 0 ||
                                        lo.rfind(L"canvas.", 0) == 0 || lo.rfind(L"timeline.", 0) == 0 ||
                                        lo.rfind(L"view.", 0) == 0 || lo.rfind(L"global.", 0) == 0 ||
                                        lo.rfind(L"key.", 0) == 0 ||
@@ -14771,7 +15627,15 @@ private:
     bool                  rec_in_tool_select_ = false;
     DWORD                 rec_tid_ = 0u;
     uint64_t              last_rec_skip_toast_ = 0ULL;
+    uint64_t              last_rec_skip_log_   = 0ULL;
+    int32_t               last_rec_skip_prop_  = 0;
+    size_t                rec_log_idx_ = static_cast<size_t>(-1); // the step the log named last ...
+    std::wstring          rec_log_key_;
+    uint64_t              rec_log_ms_ = 0ULL;
+    std::wstring          rec_log_wait_;                 // ... and its newest value, not logged yet
+    std::wstring          state_refusal_;                // why the last write_live_state_by_key() was refused, when known
     const RecTestState*   rec_test_ = nullptr;
+    std::vector<WaitingRun> waiting_runs_;               // UI thread
     std::vector<ToolHistoryEntry>                  tool_history_;
     std::unordered_map<std::wstring, std::wstring> persistent_vars_;
     mutable std::unordered_map<uint32_t, ResolvedEvtInfo> evt_rev_cache_;
@@ -15036,7 +15900,7 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
                 const auto fspec = get_inspector_field_spec(sb.kind, live_lhs, live_op, st->acts, st->sel_action);
                 L.sel_is_cond = fspec.use_cond_pickers;
                 for (int i = 0; i < 3; ++i) {
-                    L.ed_enabled[i]   = fspec.enabled[i];
+                    L.ed_enabled[i]   = fspec.enabled[i] && !(i == 2 && is_tool_fx_value(sb.rhs));
                     L.has_pick[i]     = fspec.has_pick(i);
                     L.ed_uuid_kind[i] = fspec.enabled[i] ? fspec.uuid_btn[i] : UuidGrabKind::None;
                     int right_cur = L.ed_box[i].right - 1;
@@ -15165,10 +16029,12 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
             st->ed_hint[2] = fspec.rhs_hint;
             SetWindowTextW(st->ed_lhs, b.lhs.c_str());
             SetWindowTextW(st->ed_op,  b.op.c_str());
-            SetWindowTextW(st->ed_rhs, b.rhs.c_str());
+            // Saved pen dynamics are shown in words and are not for typing; the step keeps the stored value.
+            const bool fx_value = is_tool_fx_value(b.rhs);
+            SetWindowTextW(st->ed_rhs, shown_state_value(b.rhs).c_str());
             for (int i = 0; i < 3; ++i) {
                 if (eds[i]) {
-                    EnableWindow(eds[i], fspec.enabled[i] ? TRUE : FALSE);
+                    EnableWindow(eds[i], (fspec.enabled[i] && !(i == 2 && fx_value)) ? TRUE : FALSE);
                     InvalidateRect(eds[i], nullptr, FALSE);
                 }
             }
@@ -15214,6 +16080,13 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
         }
     };
 
+    // The whole text: a value cut at 255 characters would be saved that way.
+    auto edit_text = [](HWND ed) {
+        std::wstring t(static_cast<size_t>(std::max(0, GetWindowTextLengthW(ed))) + 1u, L'\0');
+        t.resize(static_cast<size_t>(std::max(0, GetWindowTextW(ed, t.data(), static_cast<int>(t.size())))));
+        return t;
+    };
+
     auto apply_block_editor_to_sel = [&]() {
         if (!st->ed_lhs) return;
         if (st->sel_action < 0 || st->sel_action >= static_cast<int>(st->acts.size())) return;
@@ -15223,10 +16096,9 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
         std::wstring nl = sb.lhs;
         std::wstring no = sb.op;
         std::wstring nr = sb.rhs;
-        wchar_t buf[256]{};
-        if (IsWindowEnabled(st->ed_lhs)) { GetWindowTextW(st->ed_lhs, buf, 256); nl = buf; }
-        if (IsWindowEnabled(st->ed_op))  { GetWindowTextW(st->ed_op,  buf, 256); no = buf; }
-        if (IsWindowEnabled(st->ed_rhs)) { GetWindowTextW(st->ed_rhs, buf, 256); nr = buf; }
+        if (IsWindowEnabled(st->ed_lhs)) nl = edit_text(st->ed_lhs);
+        if (IsWindowEnabled(st->ed_op))  no = edit_text(st->ed_op);
+        if (IsWindowEnabled(st->ed_rhs)) nr = edit_text(st->ed_rhs);
         if (sb.lhs != nl || sb.op != no || sb.rhs != nr) {
             sb.lhs = nl;
             sb.op  = no;
@@ -15766,8 +16638,7 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
                     bool block_changed = false;
                     const bool was_dirty = st->dirty;
                     if (ed_cur && IsWindowEnabled(ed_cur)) {
-                        wchar_t buf[256]{};
-                        GetWindowTextW(ed_cur, buf, 256);
+                        const std::wstring buf = edit_text(ed_cur);
                         std::wstring& dst = (fi == 0) ? sb.lhs : ((fi == 1) ? sb.op : sb.rhs);
                         if (dst != buf) {
                             if (st->edit_undo_action != st->sel_action ||
@@ -15796,8 +16667,9 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
                         }
                         if (st->ed_rhs) {
                             const bool was_en = (IsWindowEnabled(st->ed_rhs) != FALSE);
-                            if (was_en != fspec.enabled[2]) {
-                                EnableWindow(st->ed_rhs, fspec.enabled[2] ? TRUE : FALSE);
+                            const bool want_en = fspec.enabled[2] && !is_tool_fx_value(sb.rhs);
+                            if (was_en != want_en) {
+                                EnableWindow(st->ed_rhs, want_en ? TRUE : FALSE);
                                 edit_area_dirty = true;
                             }
                         }
@@ -16467,7 +17339,8 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
                 }
                 st->engine->set_actions_and_save(st->acts, hwnd);
                 const uint32_t s = st->engine->run_action_by_index(static_cast<size_t>(st->sel_action), true);
-                st->status_banner = L"Executed " + std::to_wstring(s) + L" steps";
+                st->status_banner = (s == 0u && st->engine->runs_wait_for_stroke()) ? std::wstring(L"Starts when the pen or mouse button is up")
+                                                                                    : L"Executed " + std::to_wstring(s) + L" steps";
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -16910,7 +17783,7 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
                                         push_undo(L"Pick live state value");
                                         blks[idx].rhs = live;
                                         st->dirty = true;
-                                        st->status_banner = L"Picked live " + actions_dsl::friendly_subject(subj) + L": " + live;
+                                        st->status_banner = L"Picked live " + actions_dsl::friendly_subject(subj) + L": " + shown_state_value(live);
                                     } else {
                                         st->status_banner = L"No live CSP value available for " + subj;
                                     }
@@ -16928,7 +17801,7 @@ inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT m
                                                                 (live == L"true" ? L" is ON" : L" is OFF");
                                         } else {
                                             blks[idx].rhs = live;
-                                            st->status_banner = L"Picked live " + actions_dsl::friendly_subject(subj) + L": " + live;
+                                            st->status_banner = L"Picked live " + actions_dsl::friendly_subject(subj) + L": " + shown_state_value(live);
                                         }
                                         st->dirty = true;
                                     } else {
