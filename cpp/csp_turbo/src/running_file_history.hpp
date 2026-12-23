@@ -64,6 +64,27 @@ using TileEntryLockReadFn   = uint8_t*(__fastcall*)(void* tile_entry);
 using TileEntryUnlockReadFn = void(__fastcall*)(void* tile_entry);
 using HistoryIdleTriggerFn  = bool(*)(void* ctx);
 
+// The drawing in front: its history id and its file, always as a pair. A path that belongs to another id is dropped,
+// so the pair can lack a path but can never name the wrong file.
+class ActiveDocument {
+public:
+    const std::string&  id()   const noexcept { return id_; }
+    const std::wstring& path() const noexcept { return path_; }
+
+    void set(std::string doc_id, std::wstring path) {
+        if (!history_util::path_matches_doc_id(doc_id, path)) path.clear();
+        id_   = std::move(doc_id);
+        path_ = std::move(path);
+    }
+
+private:
+    std::string  id_;
+    std::wstring path_;
+};
+// It takes the place of the two separate members that an already running session was built with.
+static_assert(sizeof(ActiveDocument) == sizeof(std::string) + sizeof(std::wstring),
+              "ActiveDocument must keep the memory layout of the separate id and path members");
+
 class RunningFileHistoryEngine {
 public:
     static constexpr uint32_t kDirtyRingSize    = 16384; // power of 2
@@ -510,6 +531,14 @@ public:
             worker_thread_ = CreateThread(nullptr, 0, &RunningFileHistoryEngine::worker_proc, this, 0, nullptr);
         }
 
+        // The pair may come from an older version that could mix up two drawings: passing it through the setter drops a
+        // path that belongs to another drawing.
+        {
+            auto ax = get_aux();
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            set_active_document_locked(ax.get(), active_doc_.id(), active_doc_.path());
+        }
+
         // Re-extract layer ExternalIDs from stored checkpoints (recovering from old _PW_ID bug!)
         // and immediately index the currently active canvas layer tree.
         enqueue_layer_map_bootstrap();
@@ -545,6 +574,24 @@ public:
         get_aux()->test_sim_pen_down.store(down, std::memory_order_release);
     }
 
+    void flush_dirty_tiles_for_test() { flush_dirty_tiles_on_ui_thread(); }
+
+    // Runs the idle backup as if enough edits and enough quiet time had passed.
+    void run_idle_backup_for_test() {
+        auto ax = get_aux();
+        ax->commits_since_cp.store(25u, std::memory_order_relaxed);
+        ax->last_idle_trigger_ms.store(0ULL, std::memory_order_relaxed);
+        ax->last_idle_trigger_edit_tick.store(0ULL, std::memory_order_relaxed);
+        last_edit_tick_.store(1ULL, std::memory_order_relaxed);
+        on_idle_backup_timer_on_ui_thread();
+    }
+
+    void get_active_document_for_test(std::string& out_id, std::wstring& out_path) {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        out_id   = active_doc_.id();
+        out_path = active_doc_.path();
+    }
+
     void wait_for_bg_idle_for_test(uint32_t timeout_ms = 5000) noexcept {
         const uint64_t t0 = GetTickCount64();
         while (GetTickCount64() - t0 < timeout_ms) {
@@ -577,8 +624,8 @@ public:
             } else if (!offscreen_spans_.empty()) {
                 mem_u = offscreen_spans_[0].layer_uuid_hex;
             }
-            if (!active_doc_id_.empty()) act_doc = active_doc_id_;
-            auto it = !active_doc_id_.empty() ? doc_layer_ext_map_.find(active_doc_id_) : doc_layer_ext_map_.begin();
+            if (!active_doc_.id().empty()) act_doc = active_doc_.id();
+            auto it = !active_doc_.id().empty() ? doc_layer_ext_map_.find(active_doc_.id()) : doc_layer_ext_map_.begin();
             if (it == doc_layer_ext_map_.end()) it = doc_layer_ext_map_.begin();
             if (it != doc_layer_ext_map_.end()) {
                 n_ext_first = it->second.size();
@@ -963,6 +1010,11 @@ public:
         return ax ? ax->store_mutation_seq.load(std::memory_order_acquire) : 0ULL;
     }
 
+    // Start of the file name of a recovered or restored copy.
+    static std::wstring recovered_copy_stem(const std::wstring& display_name) {
+        return history_util::strip_extension(display_name.empty() ? std::wstring(history_util::kUnknownDrawingName) : display_name);
+    }
+
     static bool is_clip_finalized_public(const std::wstring& clip_path) noexcept {
         return is_clip_finalized_with_sqli(clip_path);
     }
@@ -998,8 +1050,7 @@ public:
             doc_latest_cp_[doc_id]     = cp1;
             doc_layer_ext_map_[doc_id] = std::move(m);
             populate_base_grid_locked(get_aux().get(), doc_id, meta.layers);
-            active_doc_id_             = doc_id;
-            active_doc_path_           = base_clip;
+            set_active_document_locked(get_aux().get(), doc_id, base_clip);
             get_aux()->doc_map_epoch.fetch_add(1, std::memory_order_release);
         }
 
@@ -1177,7 +1228,7 @@ public:
             ax->pod_spans.clear();
             doc_latest_cp_.clear();
             doc_layer_ext_map_.clear();
-            active_doc_id_.clear();
+            set_active_document_locked(ax.get(), {}, {});
 
             for (size_t d = 0; d < num_docs; ++d) {
                 const std::string did = "doc_" + std::to_string(d);
@@ -1489,6 +1540,7 @@ public:
             }
         }
 
+        auto ax = get_aux();
         std::lock_guard<std::mutex> lk(state_mtx_);
         OpenChunkInfo info{};
         info.path               = path;
@@ -1500,8 +1552,8 @@ public:
         open_chunks_[db_chunk]  = std::move(info);
 
         if (!is_internal_backup) {
-            active_doc_id_   = did;
-            active_doc_path_ = path;
+            set_active_document_locked(ax.get(), did, path);
+            ax->doc_opened_seq[did] = ++ax->next_opened_seq;
         }
         return is_write_mode && !is_internal_backup;
     }
@@ -1517,8 +1569,9 @@ public:
             if (it == open_chunks_.end()) return;
             info = std::move(it->second);
             open_chunks_.erase(it);
-            cur_doc_id   = active_doc_id_;
-            cur_doc_path = active_doc_path_;
+            // Only a first guess for Clip Studio's own backups: the layers in the backup decide later, in the background.
+            cur_doc_id   = active_doc_.id();
+            cur_doc_path = active_doc_.path();
         }
 
         if (info.is_write && !info.is_internal_backup && info.open_tick_ms > 0ULL) {
@@ -1672,10 +1725,15 @@ public:
         flush_dirty_tiles_on_ui_thread();
         std::string doc_id;
         std::wstring doc_path;
+        auto ax = get_aux();
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
-            doc_id   = active_doc_id_;
-            doc_path = active_doc_path_;
+            front_document_locked(ax.get(), doc_id, doc_path);
+        }
+        // The path is normally known already. If not, the store may have it, but this is the UI thread: never wait for it.
+        if (!doc_id.empty() && doc_path.empty() && store_.try_document_path(doc_id, doc_path)) {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            remember_doc_path_locked(ax.get(), doc_id, doc_path);
         }
         if (doc_id.empty() || doc_path.empty() || GetFileAttributesW(doc_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
             return false;
@@ -1754,7 +1812,7 @@ private:
     };
 
     struct BgTask {
-        enum class Kind : uint8_t { SnapshotCheckpoint, WriteTileCommit, Prune, LoadLayerMap, CompactCheckpoint, AttachCommitPreview, VerifyAtomicGuard };
+        enum class Kind : uint8_t { SnapshotCheckpoint, WriteTileCommit, Prune, LoadLayerMap, CompactCheckpoint, AttachCommitPreview, VerifyAtomicGuard, RepairIdentities };
         Kind                          kind = Kind::WriteTileCommit;
         std::string                   doc_id;
         std::wstring                  original_path;
@@ -2051,6 +2109,9 @@ private:
         std::unordered_map<std::string, std::array<uint8_t, 16>> last_committed_tree_hash_by_doc; // guarded by state_mtx_
         std::unordered_map<std::string, std::unordered_map<std::string, LayerBaseGrid>> doc_layer_base_grid; // guarded by state_mtx_
         uint32_t                            last_walk_folder_skips = 0u;
+        std::unordered_map<std::string, std::wstring> doc_paths;      // guarded by state_mtx_: history id -> its own file
+        std::unordered_map<std::string, uint64_t>     doc_opened_seq; // guarded by state_mtx_: order of the last open or save
+        uint64_t                                      next_opened_seq = 0ULL; // guarded by state_mtx_
 
         // Deferred preview-only micro-slice when a large tile flush hits the 2 ms budget or pen-down (UI-thread only)
         struct DeferredPreviewPending {
@@ -2094,6 +2155,13 @@ private:
         std::memcpy(ax->active_doc_id_pod, doc_id.data(), n);
         ax->active_doc_id_pod[n] = '\0';
         ax->active_cp_id_pod.store(cp_id, std::memory_order_release);
+    }
+
+    // Nobody is known to own the strokes on screen. Better no rescue file than one in another drawing's history.
+    static void withdraw_emergency_doc_pod(AuxState* ax) noexcept {
+        if (!ax) return;
+        ax->active_doc_id_pod[0] = '\0';
+        ax->active_cp_id_pod.store(0, std::memory_order_release);
     }
 
     static void publish_emergency_spans_locked(AuxState* ax) noexcept {
@@ -2388,19 +2456,6 @@ private:
         std::wstring                      recovery_canvas_name;
         bool                              has_recovery_info = false;
     };
-
-    static bool paths_equal_ci(const std::wstring& a, const std::wstring& b) noexcept {
-        if (a.size() != b.size()) return false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            wchar_t ca = a[i], cb = b[i];
-            if (ca == L'/') ca = L'\\';
-            if (cb == L'/') cb = L'\\';
-            if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca + 32);
-            if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb + 32);
-            if (ca != cb) return false;
-        }
-        return true;
-    }
 
     // Verify that a .clip file has been completely finalized by CSP's outer chunk writer:
     //   1) Valid CSFCHUNK + CHNKHead header with non-zero CHNKSQLi offset (>= 0x50)
@@ -3744,6 +3799,13 @@ private:
                 cur_doc_ep = ax->doc_map_epoch.fetch_add(1, std::memory_order_release) + 1ULL;
             }
 
+            // The spans above now belong to another canvas, so the drawing they are filed under has to change with them.
+            if (prev_root != root) {
+                std::string front_id;
+                int64_t     front_cp = 0;
+                resolve_matching_doc_id_locked(ax.get(), front_id, front_cp);
+            }
+
             // Identify any brand-new / resized / re-origined spans to proactively CoW-seed
             // Skip cold O(docs*layers) scan when doc_layer_base_grid is empty or neither tree nor doc epoch changed!
             if (!ax->doc_layer_base_grid.empty() &&
@@ -3985,8 +4047,72 @@ private:
         }
     }
 
+    // Every place that learns both a history's id and its file reports it here.
+    static void remember_doc_path_locked(AuxState* ax, const std::string& doc_id, const std::wstring& path) {
+        if (ax && history_util::path_matches_doc_id(doc_id, path)) ax->doc_paths[doc_id] = path;
+    }
+
+    // The one place that changes the drawing in front. Without a path of its own it takes the remembered one. If there is
+    // none either, the path stays empty: never the one of the drawing that was in front before.
+    void set_active_document_locked(AuxState* ax, std::string doc_id, std::wstring path = {}) {
+        remember_doc_path_locked(ax, doc_id, path);
+        if (!history_util::path_matches_doc_id(doc_id, path)) {
+            path.clear();
+            if (ax) {
+                auto it = ax->doc_paths.find(doc_id);
+                if (it != ax->doc_paths.end()) path = it->second;
+            }
+            if (path.empty() && doc_id == active_doc_.id()) path = active_doc_.path();
+        }
+        active_doc_.set(std::move(doc_id), std::move(path));
+    }
+
+    // Id and file of the drawing on screen. Looks at the layers first, because the file that was opened last is not
+    // always the one being drawn on.
+    void front_document_locked(AuxState* ax, std::string& out_doc_id, std::wstring& out_path) {
+        if ((ax && !ax->pod_spans.empty()) || !offscreen_spans_.empty()) {
+            int64_t cp = 0;
+            resolve_matching_doc_id_locked(ax, out_doc_id, cp);
+        }
+        out_doc_id = active_doc_.id();
+        out_path   = active_doc_.path();
+    }
+
+    // Higher means opened or saved later. 0: not in this session.
+    static uint64_t opened_seq_locked(const AuxState* ax, const std::string& doc_id) {
+        if (!ax) return 0ULL;
+        auto it = ax->doc_opened_seq.find(doc_id);
+        return (it != ax->doc_opened_seq.end()) ? it->second : 0ULL;
+    }
+
+    // Whose layers these are. `front_id` wins a tie, since a copy of a drawing has the same layer ids. Returns an empty
+    // id when the layers of `front_id` are known and none of them is here: then it is a canvas without a history yet.
+    std::string owner_of_layers_locked(
+        const AuxState* ax, const std::vector<ClipLayerExternalMap>& layers, const std::string& front_id
+    ) const {
+        auto hits_in = [&](const std::unordered_map<std::string, std::pair<std::string, std::string>>& m) {
+            size_t n = 0u;
+            for (const auto& l : layers) if (m.find(l.layer_uuid_hex) != m.end()) ++n;
+            return n;
+        };
+        if (layers.empty()) return front_id;
+        const auto front = doc_layer_ext_map_.find(front_id);
+        const bool front_known = (front != doc_layer_ext_map_.end() && !front->second.empty());
+        std::string best = front_id;
+        size_t best_hits = front_known ? hits_in(front->second) : 0u;
+        for (const auto& kv : doc_layer_ext_map_) {
+            const size_t h = hits_in(kv.second);
+            if (h == 0u || h < best_hits) continue;
+            if (h == best_hits && (best == front_id || opened_seq_locked(ax, kv.first) <= opened_seq_locked(ax, best))) continue;
+            best_hits = h;
+            best      = kv.first;
+        }
+        return (best_hits == 0u && front_known) ? std::string() : best;
+    }
+
     // Zero-copy, O(1)-cached resolution of the matching (doc_id, cp_id) for offscreen_spans_.
     // Never allocates an unordered_set of all layer UUIDs and never copies doc_layer_ext_map_[best_doc]!
+    // Also moves the pair of the drawing in front and the owner of a crash rescue file, so that all three agree.
     void resolve_matching_doc_id_locked(
         AuxState*    ax,
         std::string& out_doc_id,
@@ -3994,7 +4120,10 @@ private:
     ) {
         out_doc_id.clear();
         out_cp_id = 0;
-        if (doc_layer_ext_map_.empty()) return;
+        if (doc_layer_ext_map_.empty()) {
+            withdraw_emergency_doc_pod(ax);
+            return;
+        }
 
         const uint64_t cur_ep = ax ? ax->doc_map_epoch.load(std::memory_order_acquire) : 0ULL;
         if (ax && cur_ep != 0ULL && ax->cached_match_epoch == cur_ep &&
@@ -4005,6 +4134,7 @@ private:
                 cit != doc_latest_cp_.end() && cit->second > 0) {
                 out_doc_id = ax->cached_match_doc_id;
                 out_cp_id  = cit->second;
+                if (active_doc_.id() != out_doc_id) set_active_document_locked(ax, out_doc_id);
                 publish_emergency_doc_pod(ax, out_doc_id, out_cp_id);
                 return;
             }
@@ -4032,32 +4162,32 @@ private:
             return c;
         };
 
+        // A copy of a drawing (Save As, a restored version) has the same layer ids, so the layers alone cannot tell the two
+        // apart. The one opened or saved last wins then: after Save As, CSP keeps drawing in the new file.
+        auto comparable = [&](const std::string& id) -> bool {
+            auto mit = doc_layer_ext_map_.find(id);
+            auto cit = doc_latest_cp_.find(id);
+            return mit != doc_layer_ext_map_.end() && !mit->second.empty() && cit != doc_latest_cp_.end() && cit->second > 0;
+        };
         auto pick_best = [&](size_t step, std::string& best_doc, size_t& best_hits) {
             best_doc.clear();
             best_hits = 0u;
-            if (!active_doc_id_.empty()) {
-                auto mit = doc_layer_ext_map_.find(active_doc_id_);
-                auto cit = doc_latest_cp_.find(active_doc_id_);
-                if (mit != doc_layer_ext_map_.end() && !mit->second.empty() &&
-                    cit != doc_latest_cp_.end() && cit->second > 0) {
-                    const size_t h = count_matches_strided(mit->second, step);
-                    if (h > 0u || n_spans == 0u) {
-                        best_doc  = active_doc_id_;
-                        best_hits = h;
-                    }
-                }
+            if (n_spans == 0u) {
+                if (comparable(active_doc_.id())) best_doc = active_doc_.id();
+                return;
             }
-            if (n_spans > 0u) {
-                for (const auto& kv : doc_layer_ext_map_) {
-                    if (kv.first == best_doc || kv.second.empty()) continue;
-                    auto cit = doc_latest_cp_.find(kv.first);
-                    if (cit == doc_latest_cp_.end() || cit->second <= 0) continue;
-                    const size_t h = count_matches_strided(kv.second, step);
-                    if (h > best_hits) {
-                        best_hits = h;
-                        best_doc  = kv.first;
-                    }
+            for (const auto& kv : doc_layer_ext_map_) {
+                if (kv.second.empty()) continue;
+                auto cit = doc_latest_cp_.find(kv.first);
+                if (cit == doc_latest_cp_.end() || cit->second <= 0) continue;
+                const size_t h = count_matches_strided(kv.second, step);
+                if (h == 0u || h < best_hits) continue;
+                if (h == best_hits) {
+                    const uint64_t a = opened_seq_locked(ax, kv.first), b = opened_seq_locked(ax, best_doc);
+                    if (a < b || (a == b && kv.first != active_doc_.id())) continue;
                 }
+                best_hits = h;
+                best_doc  = kv.first;
             }
         };
 
@@ -4071,9 +4201,7 @@ private:
         }
 
         if (!best_doc.empty()) {
-            if (best_doc != active_doc_id_) {
-                active_doc_id_ = best_doc;
-            }
+            if (best_doc != active_doc_.id()) set_active_document_locked(ax, best_doc);
             out_doc_id = best_doc;
             out_cp_id  = doc_latest_cp_[best_doc];
             if (ax && cur_ep != 0ULL) {
@@ -4082,6 +4210,11 @@ private:
                 ax->cached_match_cp_id  = out_cp_id;
             }
             if (ax) publish_emergency_doc_pod(ax, out_doc_id, out_cp_id);
+        } else {
+            withdraw_emergency_doc_pod(ax);
+            // The layers of the drawing thought to be in front are known and none of them is on screen: this is a canvas
+            // without a history yet. If they are not known, its first checkpoint may still be on the way.
+            if (n_spans > 0u && comparable(active_doc_.id())) set_active_document_locked(ax, {});
         }
     }
 
@@ -4775,14 +4908,15 @@ private:
             std::string  doc_id;
             std::wstring orig_path;
             int64_t      base_cp = 0;
+            int64_t      latest_cid = 0;
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
-                doc_id    = active_doc_id_;
-                orig_path = active_doc_path_;
+                front_document_locked(ax.get(), doc_id, orig_path);
                 auto cit  = doc_latest_cp_.find(doc_id);
                 if (cit != doc_latest_cp_.end()) base_cp = cit->second;
+                auto lit  = ax->last_commit_id_by_doc.find(doc_id);
+                if (lit != ax->last_commit_id_by_doc.end()) latest_cid = lit->second;
             }
-            const int64_t latest_cid = ax->last_commit_id.load(std::memory_order_acquire);
             if (!doc_id.empty() && base_cp > 0 && latest_cid > 0) {
                 BgTask task{};
                 task.kind          = BgTask::Kind::CompactCheckpoint;
@@ -4824,6 +4958,10 @@ private:
         BgTask t{};
         t.kind = BgTask::Kind::LoadLayerMap;
         enqueue_bg_task(std::move(t));
+        // After the layer maps, so that the first strokes of the session do not wait for it.
+        BgTask r{};
+        r.kind = BgTask::Kind::RepairIdentities;
+        enqueue_bg_task(std::move(r));
     }
 
     static DWORD WINAPI worker_proc(LPVOID param) {
@@ -4846,14 +4984,16 @@ private:
 
             for (;;) {
                 BgTask task{};
+                auto ax = try_get_aux();
                 {
                     std::lock_guard<std::mutex> lk(bg_mtx_);
                     if (bg_queue_.empty()) break;
                     task = std::move(bg_queue_.front());
                     bg_queue_.pop_front();
+                    // Set under the queue lock: otherwise a waiter can see an empty queue and an idle worker
+                    // while this task has not started yet.
+                    if (ax) ax->bg_executing.store(true, std::memory_order_release);
                 }
-                auto ax = try_get_aux();
-                if (ax) ax->bg_executing.store(true, std::memory_order_release);
                 process_bg_task(task);
                 if (ax) ax->bg_executing.store(false, std::memory_order_release);
             }
@@ -4906,6 +5046,34 @@ private:
         }
     }
 
+    // Once per start: gives histories that an older version filed under another drawing's name their own name back.
+    void repair_document_identities_bg(AuxState* ax) {
+        static constexpr uint64_t kMaxMs = 1500ULL; // edits wait in the queue meanwhile
+        const uint64_t t0 = GetTickCount64();
+        const HistoryIdentityRepair r = store_.repair_document_identities(
+            [](const std::wstring& clip, std::wstring& out_file, std::wstring& out_canvas) {
+                ClipMetadata meta{};
+                if (!extract_clip_metadata(clip, meta) || !meta.has_recovery_info) return false;
+                out_file   = meta.recovery_file_path;
+                out_canvas = meta.recovery_canvas_name;
+                return true;
+            },
+            [&]() { return !stop_worker_.load(std::memory_order_acquire) && (GetTickCount64() - t0) < kMaxMs; });
+        if (!r.found.empty()) {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            for (const auto& f : r.found) remember_doc_path_locked(ax, f.first, f.second);
+            if (active_doc_.path().empty()) set_active_document_locked(ax, active_doc_.id());
+        }
+        if (r.changed && ax) ax->store_mutation_seq.fetch_add(1, std::memory_order_release);
+        if (r.wrong > 0u || r.unknown > 0u) {
+            bug_report::record_event(
+                bug_report::EvtSrc::Diag,
+                "History names checked: wrong=%u from_rows=%u from_backups=%u unknown=%u time_up=%d ms=%llu",
+                r.wrong, r.from_rows, r.from_recovery, r.unknown, r.out_of_time ? 1 : 0,
+                static_cast<unsigned long long>(GetTickCount64() - t0));
+        }
+    }
+
     void process_bg_task(const BgTask& task) {
         auto ax = get_aux();
         struct PendingDecGuard {
@@ -4926,7 +5094,10 @@ private:
             std::string cur_active;
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
-                cur_active = active_doc_id_;
+                // Every known file, not only those whose layers are loaded below.
+                for (const auto& d : docs) remember_doc_path_locked(ax.get(), d.doc_id, d.file_path);
+                cur_active = active_doc_.id();
+                if (active_doc_.path().empty()) set_active_document_locked(ax.get(), cur_active);
             }
             const size_t max_docs = std::min<size_t>(docs.size(), 8u);
             std::vector<HistoryDocSummary> targets;
@@ -4964,7 +5135,7 @@ private:
                     continue;
                 }
                 const auto snaps = store_.list_timeline_for_document(d.doc_id, 40);
-                const bool is_unsaved_doc = (d.file_path.size() >= 8u && is_inside_dir_ci(d.file_path, L"Unsaved\\"));
+                const bool is_unsaved_doc = history_util::is_unsaved_canvas_path(d.file_path);
                 std::wstring best_stock_preview_cp;
                 std::wstring fallback_preview_cp;
                 for (const auto& s : snaps) {
@@ -4974,9 +5145,12 @@ private:
                     ClipMetadata meta{};
                     if (!extract_clip_metadata(cp_path, meta) || meta.layers.empty()) continue;
 
-                    // Skip legacy misattributed RecoveryBackup rows whose RecoveryInfo.FilePath disagrees with doc.file_path!
-                    if (meta.has_recovery_info && !d.file_path.empty() && !is_unsaved_doc) {
-                        if (meta.recovery_file_path.empty() || !paths_equal_ci(meta.recovery_file_path, d.file_path)) {
+                    // Skip backups that were filed under the wrong drawing. The id decides, not the stored path: that one
+                    // can be missing, and then good backups would be skipped.
+                    if (meta.has_recovery_info) {
+                        if (!meta.recovery_file_path.empty()) {
+                            if (history_util::doc_id_from_path(meta.recovery_file_path) != d.doc_id) continue;
+                        } else if (!d.file_path.empty() && !is_unsaved_doc) {
                             continue;
                         }
                     }
@@ -5024,6 +5198,16 @@ private:
                 return;
             }
 
+            // Only Clip Studio's own backups may lie somewhere else than the drawing they are for. Any other copy comes
+            // from the drawing's own file, or its history would get the contents of another drawing.
+            if (task.reason != "idle_structural" && !history_util::path_matches_doc_id(task.doc_id, task.source_clip)) {
+                bug_report::record_event(
+                    bug_report::EvtSrc::Diag,
+                    "History checkpoint refused: the file belongs to another drawing (doc=%s file=%s)",
+                    task.doc_id.c_str(), history_util::doc_id_from_path(task.source_clip).c_str());
+                return;
+            }
+
             // Wait (on background thread only!) until CSP's outer .clip writer finishes writing
             // CHNKSQLi + CHNKFoot and backpatching CHNKHead+0x30 (sq_off != 0).
             // PWDBSQLiteChunk::Close fires BEFORE the outer writer writes CHNKFoot/CHNKHead, so
@@ -5067,13 +5251,25 @@ private:
                         const std::wstring cname = !meta.recovery_canvas_name.empty()
                             ? meta.recovery_canvas_name
                             : (!stem.empty() ? stem : L"Untitled");
-                        eff_doc_id = history_util::doc_id_from_path(L"unsaved://" + (!stem.empty() ? stem : cname));
-                        eff_orig   = L"Unsaved\\" + cname + L".clip";
+                        eff_doc_id = history_util::unsaved_canvas_doc_id(!stem.empty() ? stem : cname);
+                        eff_orig   = history_util::unsaved_canvas_path(cname);
                     }
-                } else if (eff_doc_id.empty()) {
-                    const std::wstring cname = !stem.empty() ? stem : L"Untitled";
-                    eff_doc_id = history_util::doc_id_from_path(L"unsaved://" + cname);
-                    eff_orig   = L"Unsaved\\" + cname + L".clip";
+                } else {
+                    // The backup does not say whose it is, and it need not be for the drawing in front. Its layers tell.
+                    {
+                        std::lock_guard<std::mutex> lk(state_mtx_);
+                        eff_doc_id = owner_of_layers_locked(ax.get(), meta.layers, eff_doc_id);
+                        if (eff_doc_id != task.doc_id) eff_orig.clear();
+                        auto pit = ax->doc_paths.find(eff_doc_id);
+                        if (pit != ax->doc_paths.end()) eff_orig = pit->second;
+                    }
+                    if (eff_doc_id.empty()) {
+                        const std::wstring cname = !stem.empty() ? stem : L"Untitled";
+                        eff_doc_id = history_util::unsaved_canvas_doc_id(cname);
+                        eff_orig   = history_util::unsaved_canvas_path(cname);
+                    } else if (!history_util::path_matches_doc_id(eff_doc_id, eff_orig)) {
+                        eff_orig = store_.document_path(eff_doc_id);
+                    }
                 }
             }
             if (eff_doc_id.empty()) return;
@@ -5128,9 +5324,16 @@ private:
                     }
                     ax->last_committed_tree_hash_by_doc.erase(eff_doc_id);
                     ax->doc_map_epoch.fetch_add(1, std::memory_order_release);
-                    if (active_doc_id_.empty()) {
-                        active_doc_id_   = eff_doc_id;
-                        active_doc_path_ = eff_orig;
+                    remember_doc_path_locked(ax.get(), eff_doc_id, eff_orig);
+                    // A crash files the unsaved strokes under the published drawing. That is the one on screen, not
+                    // simply the one whose checkpoint finished last.
+                    if (!ax->pod_spans.empty() || !offscreen_spans_.empty()) {
+                        std::string front_id;
+                        int64_t     front_cp = 0;
+                        resolve_matching_doc_id_locked(ax.get(), front_id, front_cp);
+                    } else {
+                        if (active_doc_.id().empty()) set_active_document_locked(ax.get(), eff_doc_id, eff_orig);
+                        if (active_doc_.id() == eff_doc_id) publish_emergency_doc_pod(ax.get(), eff_doc_id, cp_id);
                     }
                     ax->last_cp_doc_id    = eff_doc_id;
                     ax->last_cp_file_size = src_size;
@@ -5138,7 +5341,6 @@ private:
                     ax->last_cp_tick_ms   = now_tick;
                     ax->last_cp_reason    = task.reason;
                 }
-                publish_emergency_doc_pod(ax.get(), eff_doc_id, cp_id);
                 if (task.reason == "open" || task.reason == "save" || task.reason == "idle_structural") {
                     if (task.reason != "open" &&
                         last_edit_tick_.load(std::memory_order_acquire) <= ax->last_enqueued_cp_edit_tick.load(std::memory_order_acquire)) {
@@ -5168,7 +5370,7 @@ private:
                 auto it = ax->last_commit_id_by_doc.find(task.doc_id);
                 if (it != ax->last_commit_id_by_doc.end()) target_cid = it->second;
             }
-            if (target_cid <= 0) target_cid = ax->last_commit_id.load(std::memory_order_acquire);
+            // No edit of this drawing in this session: nothing to compact. The last edit of another one is not a substitute.
             if (task.doc_id.empty() || task.checkpoint_id <= 0 || target_cid <= 0) return;
 
             const std::wstring doc_dir = store_.checkpoints_dir() + L"\\" + utf8_to_wide(task.doc_id);
@@ -5211,13 +5413,12 @@ private:
                 ? &rec_preview
                 : nullptr;
 
-            std::wstring eff_orig = task.original_path;
-            if (eff_orig.empty()) {
-                for (const auto& d : store_.list_documents()) {
-                    if (d.doc_id == task.doc_id) { eff_orig = d.file_path; break; }
-                }
+            // The history keeps the file it has. The task's path only fills a gap, and only if it belongs to this drawing.
+            std::wstring eff_orig = store_.document_path(task.doc_id);
+            if (eff_orig.empty() && history_util::path_matches_doc_id(task.doc_id, task.original_path)) {
+                eff_orig = task.original_path;
             }
-            const int64_t src_mtime = history_util::file_mtime_epoch_sec(eff_orig);
+            const int64_t src_mtime = eff_orig.empty() ? 0 : history_util::file_mtime_epoch_sec(eff_orig);
             const int64_t cp_id = store_.register_checkpoint(task.doc_id, eff_orig, dst_cp, "bg_compact", src_mtime, cp_prev_ptr);
             if (cp_id > 0) {
                 if (!cp_prev_ptr) {
@@ -5235,6 +5436,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(state_mtx_);
                     doc_latest_cp_[task.doc_id] = cp_id;
+                    remember_doc_path_locked(ax.get(), task.doc_id, eff_orig);
                     if (!new_map.empty()) {
                         doc_layer_ext_map_[task.doc_id] = std::move(new_map);
                         populate_base_grid_locked(ax.get(), task.doc_id, cmp_meta.layers);
@@ -5393,6 +5595,8 @@ private:
                     }
                 }
             }
+        } else if (task.kind == BgTask::Kind::RepairIdentities) {
+            repair_document_identities_bg(ax.get());
         } else if (task.kind == BgTask::Kind::VerifyAtomicGuard) {
             if (!task.atomic_guard_path.empty() && !task.source_clip.empty()) {
                 static constexpr DWORD kGuardDelaysMs[] = { 0u, 40u, 80u, 150u, 250u, 400u, 600u };
@@ -5557,7 +5761,7 @@ private:
             std::string first_err;
             for (const auto& it : items) {
                 const int64_t now = history_util::utc_now_epoch_sec();
-                const std::wstring base = history_util::strip_extension(it.display_name.empty() ? L"document" : it.display_name);
+                const std::wstring base = recovered_copy_stem(it.display_name);
                 const std::wstring out_clip = make_unique_recovered_clip_path(store_.recovered_dir(), base, L"recovered", now);
                 std::string err;
                 ClipSpliceStats sp_stats{};
@@ -7479,7 +7683,7 @@ private:
         }
         const auto doc  = st->docs[static_cast<size_t>(st->sel_doc)];
         const auto snap = st->snaps[static_cast<size_t>(st->sel_snap)];
-        const std::wstring base = history_util::strip_extension(doc.display_name.empty() ? L"document" : doc.display_name);
+        const std::wstring base = recovered_copy_stem(doc.display_name);
         const std::wstring out_p = make_unique_recovered_clip_path(st->engine->store_.recovered_dir(), base, L"restored", snap.created_epoch);
         std::string err;
         ClipSpliceStats sp_stats{};
@@ -8429,8 +8633,7 @@ private:
 
     std::mutex state_mtx_;
     std::unordered_map<void*, OpenChunkInfo> open_chunks_;
-    std::string  active_doc_id_;
-    std::wstring active_doc_path_;
+    ActiveDocument active_doc_; // guarded by state_mtx_, changed only through set_active_document_locked()
     uint64_t     last_topo_hash_   = 0;
     uint32_t     last_layer_count_ = 0;
     std::vector<OffscreenSpan> offscreen_spans_;

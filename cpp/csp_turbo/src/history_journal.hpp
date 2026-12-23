@@ -135,6 +135,17 @@ struct PendingRecoveryItem {
     std::wstring atomic_backup_path;  // non-empty if crash occurred mid-Ctrl+S!
 };
 
+// Result of the check that every history carries its own drawing's name.
+struct HistoryIdentityRepair {
+    uint32_t wrong         = 0;     // rows whose path belonged to another drawing
+    uint32_t from_rows     = 0;     // right path found in another row
+    uint32_t from_recovery = 0;     // right path found in one of its own Clip Studio backups
+    uint32_t unknown       = 0;     // rows left without a path
+    bool     changed       = false;
+    bool     out_of_time   = false;
+    std::vector<std::pair<std::string, std::wstring>> found; // id -> right path
+};
+
 struct HistoryPruneStats {
     uint64_t total_bytes_before = 0;
     uint64_t total_bytes_after  = 0;
@@ -637,6 +648,46 @@ inline std::string doc_id_from_path(const std::wstring& path) {
     return out;
 }
 
+// Shown for a history whose file is not known.
+inline constexpr wchar_t kUnknownDrawingName[] = L"Unknown drawing";
+
+// A canvas that was never saved has no file. Its id comes from the name of Clip Studio's own backup of it, and its
+// path is only a label for the browser.
+inline std::string unsaved_canvas_doc_id(const std::wstring& stem) {
+    return doc_id_from_path(L"unsaved://" + stem);
+}
+
+inline std::wstring unsaved_canvas_path(const std::wstring& canvas_name) {
+    return L"Unsaved\\" + canvas_name + L".clip";
+}
+
+inline bool is_unsaved_canvas_path(const std::wstring& path) noexcept {
+    static constexpr wchar_t kLow[] = L"unsaved\\";
+    static constexpr wchar_t kUp[]  = L"UNSAVED\\";
+    static constexpr size_t  kLen   = 8u;
+    if (path.size() < kLen) return false;
+    for (size_t i = 0; i < kLen; ++i) {
+        const wchar_t c = (path[i] == L'/') ? L'\\' : path[i];
+        if (c != kLow[i] && c != kUp[i]) return false;
+    }
+    return true;
+}
+
+// The one rule that ties a history to a file: the id is the hash of the path. An unsaved canvas is the exception,
+// because its label does not hold the name its id was made from.
+inline bool path_matches_doc_id(const std::string& doc_id, const std::wstring& path) {
+    if (doc_id.empty() || path.empty()) return false;
+    return is_unsaved_canvas_path(path) || doc_id == doc_id_from_path(path);
+}
+
+// Name and path as read from the database. Older versions could store another drawing's here, and a wrong name is
+// worse than none.
+inline void drop_foreign_label(const std::string& doc_id, std::wstring& path, std::wstring& name) {
+    if (path_matches_doc_id(doc_id, path)) return;
+    path.clear();
+    name = kUnknownDrawingName;
+}
+
 inline bool is_pid_alive(uint32_t pid) noexcept {
     if (pid == 0) return false;
     if (pid == GetCurrentProcessId()) return true;
@@ -975,32 +1026,106 @@ public:
     void upsert_document(const std::string& doc_id, const std::wstring& file_path, bool is_save) {
         std::lock_guard<std::mutex> lk(mtx_);
         if (!db_) return;
-        const auto& sq = WinSqlite3Api::get();
-        const int64_t now = history_util::utc_now_epoch_sec();
-        const std::string now_iso = history_util::format_utc_iso(now);
-        const std::string path_u8 = wide_to_utf8(file_path);
-        const std::string name_u8 = wide_to_utf8(history_util::extract_filename(file_path));
+        write_document_row_locked(doc_id, file_path, is_save, history_util::utc_now_epoch_sec());
+    }
 
-        const char* sql = is_save
-            ? "INSERT INTO documents(doc_id,file_path,display_name,last_open_utc,last_save_utc,last_save_epoch) "
-              "VALUES(?1,?2,?3,?4,?4,?5) "
-              "ON CONFLICT(doc_id) DO UPDATE SET file_path=excluded.file_path, display_name=excluded.display_name, "
-              "last_save_utc=excluded.last_save_utc, last_save_epoch=excluded.last_save_epoch;"
-            : "INSERT INTO documents(doc_id,file_path,display_name,last_open_utc,last_save_utc,last_save_epoch) "
-              "VALUES(?1,?2,?3,?4,'',0) "
-              "ON CONFLICT(doc_id) DO UPDATE SET file_path=excluded.file_path, display_name=excluded.display_name, "
-              "last_open_utc=excluded.last_open_utc;";
+    // The file a history belongs to, or empty when it is not known.
+    std::wstring document_path(const std::string& doc_id) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return own_document_path_locked(doc_id);
+    }
 
-        void* st = nullptr;
-        if (sq.prepare_v2(db_, sql, -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
-            sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
-            sq.bind_text(st, 2, path_u8.c_str(), -1, WinSqlite3Api::transient_dtor());
-            sq.bind_text(st, 3, name_u8.c_str(), -1, WinSqlite3Api::transient_dtor());
-            sq.bind_text(st, 4, now_iso.c_str(), -1, WinSqlite3Api::transient_dtor());
-            if (is_save) sq.bind_int64(st, 5, now);
-            sq.step(st);
-            sq.finalize(st);
+    // For the UI thread: gives up instead of waiting while the background writer holds the store.
+    bool try_document_path(const std::string& doc_id, std::wstring& out_path) const {
+        out_path.clear();
+        std::unique_lock<std::mutex> lk(mtx_, std::try_to_lock);
+        if (!lk.owns_lock()) return false;
+        out_path = own_document_path_locked(doc_id);
+        return !out_path.empty();
+    }
+
+    // Older versions could store the name and path of one drawing in the history of another. This looks for the right
+    // path in the other rows and in the RecoveryInfo of the history's own backups. Only a path that hashes to the id
+    // counts, so nothing is guessed. What stays unresolved is shown as an unknown drawing until its file is opened again.
+    //   read_recovery_info(clip, out_file_path, out_canvas_name) -> false when the file has none
+    //   keep_going() -> false when the time is up; the lock is never held while a backup is read
+    template <typename ReadRecoveryInfo, typename KeepGoing>
+    HistoryIdentityRepair repair_document_identities(ReadRecoveryInfo&& read_recovery_info, KeepGoing&& keep_going) {
+        struct Row { std::string id; std::wstring path; std::wstring name; };
+        HistoryIdentityRepair res;
+        std::vector<Row> rows;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!db_) return res;
+            const auto& sq = WinSqlite3Api::get();
+            void* st = nullptr;
+            if (sq.prepare_v2(db_, "SELECT doc_id, file_path, display_name FROM documents;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                while (sq.step(st) == WinSqlite3Api::kRow) {
+                    Row r;
+                    if (const auto* p = sq.column_text(st, 0)) r.id   = reinterpret_cast<const char*>(p);
+                    if (const auto* p = sq.column_text(st, 1)) r.path = utf8_to_wide(reinterpret_cast<const char*>(p));
+                    if (const auto* p = sq.column_text(st, 2)) r.name = utf8_to_wide(reinterpret_cast<const char*>(p));
+                    if (!r.id.empty()) rows.push_back(std::move(r));
+                }
+                sq.finalize(st);
+            }
         }
+
+        std::unordered_map<std::string, std::wstring> path_of;
+        for (const auto& r : rows) {
+            if (!r.path.empty() && !history_util::is_unsaved_canvas_path(r.path)) {
+                path_of.emplace(history_util::doc_id_from_path(r.path), r.path);
+            }
+        }
+
+        // First pass: no file is read, so every wrong name is gone at once.
+        std::vector<Row*> wrong_now, unknown_before;
+        for (auto& r : rows) {
+            const bool unsaved = history_util::is_unsaved_canvas_path(r.path);
+            if (!unsaved && history_util::path_matches_doc_id(r.id, r.path)) continue;
+            const auto hit = path_of.find(r.id);
+            if (hit != path_of.end()) {
+                ++res.wrong;
+                ++res.from_rows;
+                if (relabel_document(r.id, r.path, hit->second)) res.changed = true;
+                res.found.emplace_back(r.id, hit->second);
+                continue;
+            }
+            // The label of an unsaved canvas cannot be checked any further.
+            if (unsaved) continue;
+            const bool was_unknown = r.path.empty();
+            if (!was_unknown) ++res.wrong;
+            if (!was_unknown || r.name != history_util::kUnknownDrawingName) {
+                if (relabel_document(r.id, r.path, std::wstring())) res.changed = true;
+                r.path.clear();
+            }
+            (was_unknown ? unknown_before : wrong_now).push_back(&r);
+        }
+
+        // Second pass: ask the history's own backups. New cases first, in case the time runs out.
+        wrong_now.insert(wrong_now.end(), unknown_before.begin(), unknown_before.end());
+        for (Row* r : wrong_now) {
+            std::wstring right;
+            for (const auto& clip : backup_files_for_identity(r->id)) {
+                if (!keep_going()) { res.out_of_time = true; break; }
+                std::wstring file, canvas;
+                if (!read_recovery_info(clip, file, canvas)) continue;
+                if (!file.empty() && !history_util::is_unsaved_canvas_path(file) && history_util::doc_id_from_path(file) == r->id) {
+                    right = file;
+                } else if (file.empty() && !canvas.empty() && history_util::unsaved_canvas_doc_id(canvas) == r->id) {
+                    right = history_util::unsaved_canvas_path(canvas);
+                }
+                if (!right.empty()) break;
+            }
+            if (!right.empty()) {
+                ++res.from_recovery;
+                if (relabel_document(r->id, std::wstring(), right)) res.changed = true;
+                res.found.emplace_back(r->id, right);
+            } else {
+                ++res.unknown;
+            }
+        }
+        return res;
     }
 
     int64_t register_checkpoint(
@@ -1026,26 +1151,7 @@ public:
         const int64_t fsz         = static_cast<int64_t>(history_util::file_size_bytes(checkpoint_clip_path));
 
         // Ensure parent document row exists
-        {
-            const std::string path_u8 = wide_to_utf8(original_file_path);
-            const std::string name_u8 = wide_to_utf8(history_util::extract_filename(original_file_path));
-            const bool is_save = (reason == "save");
-            const char* dsql = is_save
-                ? "INSERT INTO documents(doc_id,file_path,display_name,last_open_utc,last_save_utc,last_save_epoch) VALUES(?1,?2,?3,?4,?4,?5) "
-                  "ON CONFLICT(doc_id) DO UPDATE SET file_path=excluded.file_path, display_name=excluded.display_name, last_save_utc=excluded.last_save_utc, last_save_epoch=excluded.last_save_epoch;"
-                : "INSERT INTO documents(doc_id,file_path,display_name,last_open_utc,last_save_utc,last_save_epoch) VALUES(?1,?2,?3,?4,'',0) "
-                  "ON CONFLICT(doc_id) DO UPDATE SET file_path=excluded.file_path, display_name=excluded.display_name, last_open_utc=excluded.last_open_utc;";
-            void* dst = nullptr;
-            if (sq.prepare_v2(db_, dsql, -1, &dst, nullptr) == WinSqlite3Api::kOk && dst) {
-                sq.bind_text(dst, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
-                sq.bind_text(dst, 2, path_u8.c_str(), -1, WinSqlite3Api::transient_dtor());
-                sq.bind_text(dst, 3, name_u8.c_str(), -1, WinSqlite3Api::transient_dtor());
-                sq.bind_text(dst, 4, now_iso.c_str(), -1, WinSqlite3Api::transient_dtor());
-                if (is_save) sq.bind_int64(dst, 5, now);
-                sq.step(dst);
-                sq.finalize(dst);
-            }
-        }
+        write_document_row_locked(doc_id, original_file_path, reason == "save", now);
 
         if (has_prev) {
             if (!store_preview_blob_locked(prev_hash, *preview, now)) {
@@ -1618,7 +1724,7 @@ public:
                     if (sq.prepare_v2(db_, "INSERT OR IGNORE INTO documents(doc_id,file_path,display_name,last_open_utc,last_save_utc,last_save_epoch,last_commit_id) VALUES(?1,?2,?3,?4,'',0,0);", -1, &ist, nullptr) == WinSqlite3Api::kOk && ist) {
                         sq.bind_text(ist, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
                         sq.bind_text(ist, 2, "", 0, WinSqlite3Api::transient_dtor());
-                        sq.bind_text(ist, 3, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+                        sq.bind_text(ist, 3, wide_to_utf8(history_util::kUnknownDrawingName).c_str(), -1, WinSqlite3Api::transient_dtor());
                         sq.bind_text(ist, 4, iso.c_str(), -1, WinSqlite3Api::transient_dtor());
                         sq.step(ist);
                         sq.finalize(ist);
@@ -2220,6 +2326,8 @@ public:
                         ad.item.doc_id = did;
                         if (const auto* p = sq.column_text(st, 1)) ad.item.original_path = utf8_to_wide(reinterpret_cast<const char*>(p));
                         if (const auto* p = sq.column_text(st, 2)) ad.item.display_name = utf8_to_wide(reinterpret_cast<const char*>(p));
+                        // Another drawing's file must not decide whether this one needs a recovery.
+                        history_util::drop_foreign_label(did, ad.item.original_path, ad.item.display_name);
                         ad.item.latest_commit_id     = cid;
                         ad.item.latest_checkpoint_id = cpid;
                         ad.item.commits_after_save   = 1;
@@ -2239,6 +2347,7 @@ public:
             for (const auto& did : order) {
                 auto& ad = agg[did];
                 PendingRecoveryItem& item = ad.item;
+                // Without a known file there is nothing to compare with, so the recovery is offered.
                 const int64_t disk_mtime = item.original_path.empty() ? 0 : history_util::file_mtime_epoch_sec(item.original_path);
                 const bool newer_than_disk = (ad.max_epoch > disk_mtime) || (ad.max_op == 13 && ad.max_epoch >= disk_mtime);
                 if (!newer_than_disk) continue;
@@ -2287,7 +2396,6 @@ public:
                 if (!did.empty() && seen_docs.find(did) == seen_docs.end()) {
                     PendingRecoveryItem item{};
                     item.doc_id = did;
-                    item.display_name = fname;
                     void* dst = nullptr;
                     if (sq.prepare_v2(db_, "SELECT file_path, display_name FROM documents WHERE doc_id = ?1;", -1, &dst, nullptr) == WinSqlite3Api::kOk && dst) {
                         sq.bind_text(dst, 1, did.c_str(), -1, WinSqlite3Api::transient_dtor());
@@ -2297,6 +2405,7 @@ public:
                         }
                         sq.finalize(dst);
                     }
+                    history_util::drop_foreign_label(did, item.original_path, item.display_name);
                     item.atomic_backup_path = full;
                     item.latest_utc = history_util::format_utc_iso(history_util::file_mtime_epoch_sec(full));
                     out.push_back(std::move(item));
@@ -2374,6 +2483,7 @@ public:
                 if (const auto* p = sq.column_text(st, 0)) d.doc_id       = reinterpret_cast<const char*>(p);
                 if (const auto* p = sq.column_text(st, 1)) d.file_path    = utf8_to_wide(reinterpret_cast<const char*>(p));
                 if (const auto* p = sq.column_text(st, 2)) d.display_name = utf8_to_wide(reinterpret_cast<const char*>(p));
+                history_util::drop_foreign_label(d.doc_id, d.file_path, d.display_name);
                 if (const auto* p = sq.column_text(st, 3)) d.last_open_utc = reinterpret_cast<const char*>(p);
                 if (const auto* p = sq.column_text(st, 4)) d.last_save_utc = reinterpret_cast<const char*>(p);
                 d.commit_count     = sq.column_int64(st, 5);
@@ -2736,6 +2846,113 @@ public:
     }
 
 private:
+    bool read_document_path_locked(const std::string& doc_id, std::wstring& out_path) const {
+        out_path.clear();
+        if (!db_ || doc_id.empty()) return false;
+        const auto& sq = WinSqlite3Api::get();
+        void* st = nullptr;
+        bool found = false;
+        if (sq.prepare_v2(db_, "SELECT file_path FROM documents WHERE doc_id = ?1;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+            sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+            if (sq.step(st) == WinSqlite3Api::kRow) {
+                found = true;
+                if (const auto* p = sq.column_text(st, 0)) out_path = utf8_to_wide(reinterpret_cast<const char*>(p));
+            }
+            sq.finalize(st);
+        }
+        return found;
+    }
+
+    std::wstring own_document_path_locked(const std::string& doc_id) const {
+        std::wstring p;
+        if (!read_document_path_locked(doc_id, p) || !history_util::path_matches_doc_id(doc_id, p)) p.clear();
+        return p;
+    }
+
+    // The only place that writes a document's name and path. They change only when the path belongs to the id, so a
+    // caller that mixed up two drawings can never rename a history. The save date is left alone in that case too: it
+    // would come from the other drawing and could hide a recovery.
+    void write_document_row_locked(const std::string& doc_id, const std::wstring& file_path, bool is_save, int64_t now) {
+        if (!db_ || doc_id.empty()) return;
+        bool own = history_util::path_matches_doc_id(doc_id, file_path);
+        if (own && history_util::is_unsaved_canvas_path(file_path)) {
+            // An unsaved canvas's label fits any id, so it must not replace the path of a saved file.
+            std::wstring stored;
+            if (read_document_path_locked(doc_id, stored) && !history_util::is_unsaved_canvas_path(stored) &&
+                history_util::path_matches_doc_id(doc_id, stored)) {
+                own = false;
+            }
+        }
+        const auto& sq = WinSqlite3Api::get();
+        const std::string now_iso = history_util::format_utc_iso(now);
+        const std::string path_u8 = own ? wide_to_utf8(file_path) : std::string();
+        const std::string name_u8 = wide_to_utf8(own ? history_util::extract_filename(file_path)
+                                                     : std::wstring(history_util::kUnknownDrawingName));
+        const char* sql = !own
+            ? "INSERT INTO documents(doc_id,file_path,display_name,last_open_utc,last_save_utc,last_save_epoch) "
+              "VALUES(?1,?2,?3,?4,'',0) "
+              "ON CONFLICT(doc_id) DO UPDATE SET last_open_utc=excluded.last_open_utc;"
+            : is_save
+            ? "INSERT INTO documents(doc_id,file_path,display_name,last_open_utc,last_save_utc,last_save_epoch) "
+              "VALUES(?1,?2,?3,?4,?4,?5) "
+              "ON CONFLICT(doc_id) DO UPDATE SET file_path=excluded.file_path, display_name=excluded.display_name, "
+              "last_save_utc=excluded.last_save_utc, last_save_epoch=excluded.last_save_epoch;"
+            : "INSERT INTO documents(doc_id,file_path,display_name,last_open_utc,last_save_utc,last_save_epoch) "
+              "VALUES(?1,?2,?3,?4,'',0) "
+              "ON CONFLICT(doc_id) DO UPDATE SET file_path=excluded.file_path, display_name=excluded.display_name, "
+              "last_open_utc=excluded.last_open_utc;";
+        void* st = nullptr;
+        if (sq.prepare_v2(db_, sql, -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+            sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+            sq.bind_text(st, 2, path_u8.c_str(), -1, WinSqlite3Api::transient_dtor());
+            sq.bind_text(st, 3, name_u8.c_str(), -1, WinSqlite3Api::transient_dtor());
+            sq.bind_text(st, 4, now_iso.c_str(), -1, WinSqlite3Api::transient_dtor());
+            if (own && is_save) sq.bind_int64(st, 5, now);
+            sq.step(st);
+            sq.finalize(st);
+        }
+    }
+
+    // Used by the repair only. Does nothing when the row changed since it was read, for example because its file was
+    // opened in the meantime.
+    bool relabel_document(const std::string& doc_id, const std::wstring& old_path, const std::wstring& new_path) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        std::wstring stored;
+        if (!read_document_path_locked(doc_id, stored) || stored != old_path) return false;
+        const auto& sq = WinSqlite3Api::get();
+        const std::string path_u8 = wide_to_utf8(new_path);
+        const std::string name_u8 = wide_to_utf8(new_path.empty() ? std::wstring(history_util::kUnknownDrawingName)
+                                                                  : history_util::extract_filename(new_path));
+        void* st = nullptr;
+        bool ok = false;
+        if (sq.prepare_v2(db_, "UPDATE documents SET file_path = ?2, display_name = ?3 WHERE doc_id = ?1;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+            sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+            sq.bind_text(st, 2, path_u8.c_str(), -1, WinSqlite3Api::transient_dtor());
+            sq.bind_text(st, 3, name_u8.c_str(), -1, WinSqlite3Api::transient_dtor());
+            ok = (sq.step(st) == WinSqlite3Api::kDone);
+            sq.finalize(st);
+        }
+        return ok;
+    }
+
+    // Clip Studio's own backups first: only those say which drawing they were made for.
+    std::vector<std::wstring> backup_files_for_identity(const std::string& doc_id) const {
+        std::vector<std::wstring> out;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!db_) return out;
+        const auto& sq = WinSqlite3Api::get();
+        void* st = nullptr;
+        if (sq.prepare_v2(db_, "SELECT file_path FROM checkpoints WHERE doc_id = ?1 "
+                               "ORDER BY (reason = 'idle_structural') DESC, checkpoint_id DESC LIMIT 16;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+            sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+            while (sq.step(st) == WinSqlite3Api::kRow) {
+                if (const auto* p = sq.column_text(st, 0)) out.push_back(utf8_to_wide(reinterpret_cast<const char*>(p)));
+            }
+            sq.finalize(st);
+        }
+        return out;
+    }
+
     bool table_has_column_locked(const char* table, const char* col) const noexcept {
         if (!db_ || !table || !col) return false;
         const auto& sq = WinSqlite3Api::get();
