@@ -39731,6 +39731,7 @@ static int run_light_table_select_layer_tests() {
 #include "cel_flip_flicker_tests.hpp" // Cel-flip PlaybackLease / settle / preplan regression (F1-F6, --cel-flip-flicker)
 #include "actions_recording_tests.hpp"
 #include "crash_hardening_tests.hpp" // CrashShield, FatalCrashLatch, .ctem + child crash suite (T1-T8, C1-C6)
+#include "history_identity_tests.hpp" // A drawing's history keeps its own name, file and contents (--history-identity)
 #include "gpu_reliability_b_tests.hpp" // Timeline lease, keyframe-transform and video-memory reliability (B1-B10, --gpu-rel-b)
 
 int main(int argc, char** argv) {
@@ -39764,6 +39765,13 @@ int main(int argc, char** argv) {
             std::printf(fch == 0 ? "ALL CRASH HARDENING TESTS PASSED\n" : "CRASH HARDENING: %d failures\n", fch);
             pool.shutdown();
             return fch == 0 ? 0 : 1;
+        }
+        if (std::strcmp(argv[i], "--history-identity") == 0) {
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fhi = report_suite_fails("run_history_identity_tests", history_identity_tests::run_history_identity_tests());
+            std::printf(fhi == 0 ? "ALL HISTORY IDENTITY TESTS PASSED\n" : "HISTORY IDENTITY: %d failures\n", fhi);
+            pool.shutdown();
+            return fhi == 0 ? 0 : 1;
         }
         if (std::strcmp(argv[i], "--bench") == 0) {
             run_4k_benchmarks(pool);
@@ -40016,6 +40024,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_cel_flip_flicker_tests", cel_flip_flicker_tests::run_cel_flip_flicker_tests());
     fails += report_suite_fails("run_actions_recording_tests", actions_recording_tests::run_actions_recording_tests());
     fails += report_suite_fails("run_crash_hardening_tests", crash_hardening_tests::run_crash_hardening_tests(argv[0]));
+    fails += report_suite_fails("run_history_identity_tests", history_identity_tests::run_history_identity_tests());
     fails += report_suite_fails("run_fuzz_edge_tests", fuzz_edge::run_fuzz_edge_tests(1u)); // fast seeded fuzz pass (--fuzz-heavy = 10x)
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
