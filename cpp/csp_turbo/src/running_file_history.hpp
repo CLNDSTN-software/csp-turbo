@@ -96,6 +96,7 @@ public:
     static constexpr UINT_PTR kTimerCrashChk        = 102;
     static constexpr UINT_PTR kTimerIdleBackup      = 103;
     static constexpr UINT_PTR kTimerDeferredPreview = 104;
+    static constexpr UINT_PTR kTimerWorkerRestart   = 105;
 
     void init(uint8_t* exe_base, const TurboConfig& cfg, TurboStats* stats) {
         stats_ = stats;
@@ -456,6 +457,7 @@ public:
             KillTimer(mh, kTimerCrashChk);
             KillTimer(mh, kTimerIdleBackup);
             KillTimer(mh, kTimerDeferredPreview);
+            KillTimer(mh, kTimerWorkerRestart);
             DestroyWindow(mh);
         }
         if (auto ax = try_get_aux()) {
@@ -563,6 +565,11 @@ public:
 
     void flush_dirty_tiles_for_test() { flush_dirty_tiles_on_ui_thread(); }
     bool restart_worker_for_test(DWORD wait_ms) { return restart_worker(wait_ms); }
+    void ensure_msg_window_for_test() { ensure_msg_window_on_ui_thread(); }
+    bool worker_restart_due_for_test() {
+        const auto ax = try_get_aux();
+        return ax && ax->worker_restart_due.load(std::memory_order_acquire);
+    }
 
     // Runs the idle backup as if enough edits and enough quiet time had passed.
     void run_idle_backup_for_test() {
@@ -4985,6 +4992,11 @@ private:
                 if (!ax->worker_restart_due.exchange(true, std::memory_order_acq_rel)) {
                     bug_report::record_event(bug_report::EvtSrc::Diag, "History worker still busy: the new one starts when it is done");
                 }
+                // The next edit or task may not come for a while, and the queue can already hold handed over work.
+                const HWND mh = msg_hwnd_.load(std::memory_order_acquire);
+                if (mh && GetWindowThreadProcessId(mh, nullptr) == GetCurrentThreadId()) {
+                    SetTimer(mh, kTimerWorkerRestart, 250u, nullptr);
+                }
                 return false;
             }
             CloseHandle(worker_thread_);
@@ -5828,6 +5840,11 @@ private:
             if (wp == kTimerIdleBackup) {
                 KillTimer(hwnd, kTimerIdleBackup);
                 self->on_idle_backup_timer_on_ui_thread();
+                return 0;
+            }
+            if (wp == kTimerWorkerRestart) {
+                KillTimer(hwnd, kTimerWorkerRestart); // set again by restart_worker while the old one is busy
+                self->restart_worker_if_due(self->try_get_aux().get());
                 return 0;
             }
             if (wp == kTimerDeferredPreview) {

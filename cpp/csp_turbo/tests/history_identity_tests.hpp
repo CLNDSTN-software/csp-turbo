@@ -922,8 +922,25 @@ inline void test_worker_restart(Checker& chk, const std::wstring& root) {
     stroke(0x15u);
     rig.settle();
     chk(rig.commits(x) == 5, "the new worker starts once the old one is gone, and no edit is lost");
+
+    // The same, but nobody draws afterwards: a timer starts the new worker
+    {
+        rig.eng->ensure_msg_window_for_test();
+        auto held = rig.eng->store().lock_for_test();
+        stroke(0x17u);
+        Sleep(60);
+        chk(!rig.eng->restart_worker_for_test(50u), "stuck again");
+    }
+    for (const uint64_t end = GetTickCount64() + 3000ULL;
+         rig.eng->worker_restart_due_for_test() && GetTickCount64() < end; Sleep(20)) {
+        MSG m{};
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    }
+    chk(!rig.eng->worker_restart_due_for_test(), "the new worker starts without another edit");
+    rig.settle();
+    chk(rig.commits(x) == 6, "the edit before the stop is there");
     rig.edit(x, 0x16u);
-    chk(rig.commits(x) == 6 && rig.label_ok(x) && rig.label_ok(y), "the session goes on");
+    chk(rig.commits(x) == 7 && rig.label_ok(x) && rig.label_ok(y), "the session goes on");
 }
 
 inline int run_history_identity_tests() {
