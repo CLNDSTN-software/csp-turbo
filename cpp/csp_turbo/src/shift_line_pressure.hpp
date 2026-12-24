@@ -65,11 +65,14 @@
 #endif
 #include <windows.h>
 
+#include "brush_stroke_guard.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <new>
 #include <utility>
@@ -228,6 +231,13 @@ struct ShiftLinePressureStats {
     int32_t  last_rej_tool_flag    = 0;
     double   last_p_start          = 1.0;
     double   last_p_end            = 1.0;
+    uint64_t guard_drags           = 0; // drags / ups stopped because no stroke was begun
+    uint64_t guard_ups             = 0;
+    uint64_t swallowed_drags       = 0; // drags / ups of a held-back press that ended without a stroke
+    uint64_t swallowed_ups         = 0;
+    uint64_t lost_presses[static_cast<size_t>(LostPressCause::Count)]{};
+    LostPressCause last_lost_cause = LostPressCause::None;
+    bool     stroke_check_on       = false;
 };
 
 // ============================================================================
@@ -599,8 +609,7 @@ public:
         NotDeferred = 0,
         Swallow,
         CommitAndForward,
-        CancelledSwallow,
-        CancelledForward,
+        CancelledSwallow, // the press ended without a stroke: swallow until the pen is lifted
     };
 
     enum class DeferredUpAction : uint8_t {
@@ -1395,6 +1404,7 @@ public:
         }
         if (deferred_.active && deferred_.canvas_model == canvas_model) {
             deferred_ = DeferredShiftPress{};
+            lose_press(LostPressCause::CanvasClosed, /*swallow=*/true);
             deferred_active_.store(false, std::memory_order_release);
         }
         for (auto& slot : canvas_slots_) {
@@ -1456,7 +1466,9 @@ public:
         return true;
     }
 
-    bool cancel_deferred() noexcept {
+    // Drops the held-back press. The pen may still be down and captured, so its drags and its MouseUp are
+    // swallowed from here on. Nothing held back: nothing changes.
+    bool cancel_deferred(LostPressCause cause = LostPressCause::SettingsChanged) noexcept {
         if (!deferred_active_.load(std::memory_order_acquire)) {
             return false;
         }
@@ -1465,6 +1477,7 @@ public:
         if (deferred_.active) {
             deferred_  = DeferredShiftPress{};
             was_active = true;
+            lose_press(cause, /*swallow=*/true);
         }
         deferred_active_.store(false, std::memory_order_release);
         ReleaseSRWLockExclusive(&lock_);
@@ -1485,8 +1498,9 @@ public:
     ) noexcept {
         // Any stale deferred press from a lost MouseUp (e.g. Alt+Tab) is discarded first.
         if (deferred_active_.load(std::memory_order_acquire)) {
-            cancel_deferred();
+            cancel_deferred(LostPressCause::NoMouseUp);
         }
+        swallow_until_up_.store(0u, std::memory_order_release); // a new press starts clean
         auto note_rej = [&](uint32_t bit) noexcept -> bool {
             last_down_defer_rej_.store(bit, std::memory_order_relaxed);
             return false;
@@ -1549,6 +1563,7 @@ public:
         deferred_.point_a_y       = ay;
         deferred_active_.store(true, std::memory_order_release);
         ReleaseSRWLockExclusive(&lock_);
+        last_held_ms_.store(GetTickCount64(), std::memory_order_relaxed);
         return true;
     }
 
@@ -1590,6 +1605,8 @@ public:
         }
         if (deferred_.tool_self != brush_tool ||
             (full.canvas_model && deferred_.canvas_model != full.canvas_model)) {
+            lose_press(deferred_.tool_self != brush_tool ? LostPressCause::OtherTool : LostPressCause::OtherCanvas,
+                       /*swallow=*/true);
             deferred_ = DeferredShiftPress{};
             deferred_active_.store(false, std::memory_order_release);
             cancelled_mismatch = true;
@@ -1630,7 +1647,7 @@ public:
 
         if (cancelled_mismatch) {
             deferred_cancels_.fetch_add(1, std::memory_order_relaxed);
-            return DeferredDragAction::CancelledForward;
+            return DeferredDragAction::CancelledSwallow;
         }
         if (committed) {
             deferred_drag_commits_.fetch_add(1, std::memory_order_relaxed);
@@ -1653,6 +1670,7 @@ public:
         }
         if (!cfg.enabled) {
             cancel_deferred();
+            swallow_until_up_.store(0u, std::memory_order_release); // this is the MouseUp
             return DeferredUpAction::CancelledSwallow;
         }
 
@@ -1670,6 +1688,8 @@ public:
         }
         if (deferred_.tool_self != brush_tool ||
             (have_ev && full.canvas_model && deferred_.canvas_model != full.canvas_model)) {
+            lose_press(deferred_.tool_self != brush_tool ? LostPressCause::OtherTool : LostPressCause::OtherCanvas,
+                       /*swallow=*/false); // this is the MouseUp
             deferred_ = DeferredShiftPress{};
             deferred_active_.store(false, std::memory_order_release);
             mismatched = true;
@@ -1694,7 +1714,7 @@ public:
 
         if (mismatched) {
             deferred_cancels_.fetch_add(1, std::memory_order_relaxed);
-            return DeferredUpAction::NotDeferred;
+            return DeferredUpAction::CancelledSwallow;
         }
         if (committed) {
             deferred_commits_.fetch_add(1, std::memory_order_relaxed);
@@ -1703,6 +1723,191 @@ public:
             return DeferredUpAction::CommitAndFinish;
         }
         return DeferredUpAction::NotDeferred;
+    }
+
+    // ------------------------------------------------------------------------
+    // Brush packets without a stroke. A held-back Shift press makes Clip Studio capture the pen before any
+    // stroke has begun. When such a press ends without a stroke, its drags and its MouseUp must not reach
+    // Clip Studio (they would work on a null stroke), and MouseUp has to give the capture back.
+    // ------------------------------------------------------------------------
+    using GuardLogFn = void (*)(const char* line) noexcept;
+
+    // Both 0 turns the stroke check off (another Clip Studio version). `attach_ms`: when this DLL took over.
+    void set_stroke_pool(uintptr_t pool_ptr, uintptr_t predicted_ptr, uint64_t attach_ms) noexcept {
+        attach_ms_.store(attach_ms, std::memory_order_relaxed);
+        predicted_pool_ptr_.store(predicted_ptr, std::memory_order_relaxed);
+        stroke_pool_ptr_.store(pool_ptr, std::memory_order_release);
+    }
+    void set_guard_log_fn(GuardLogFn fn) noexcept { guard_log_fn_.store(fn, std::memory_order_release); }
+
+    bool swallowing_until_up() const noexcept { return swallow_until_up_.load(std::memory_order_acquire) != 0u; }
+
+    // What Clip Studio's MouseDown answered (its out_handled), for the log.
+    void note_mouse_down_result(const void* out_handled) noexcept {
+        int32_t handled = -1;
+        (void)detail::read_int32_seh(static_cast<const int32_t*>(out_handled), &handled);
+        last_down_handled_.store(handled, std::memory_order_relaxed);
+        last_down_ms_.store(GetTickCount64(), std::memory_order_relaxed);
+    }
+
+    // Decides about one MouseDrag. True: the caller returns 0 and does not call Clip Studio. The packet has no
+    // output argument, so nothing is written to it.
+    //   replay(commit) -> int32_t   runs the held-back MouseDown and returns its out_handled
+    //   cleanup()                   puts the caller's own "a stroke is running" state back
+    template <class Replay, class Cleanup>
+    bool route_brush_drag(
+        void*                          brush_tool,
+        void*                          mouse_event,
+        double                         screen_x,
+        double                         screen_y,
+        double                         drag_threshold_px,
+        const ShiftLinePressureConfig& cfg,
+        Replay&&                       replay,
+        Cleanup&&                      cleanup
+    ) noexcept {
+        if (has_deferred()) {
+            ShiftLineDeferredCommit commit{};
+            const auto act = on_csp_deferred_drag(
+                brush_tool, mouse_event, screen_x, screen_y, drag_threshold_px, cfg, &commit);
+            if (act == DeferredDragAction::Swallow) return true;
+            if (act == DeferredDragAction::CommitAndForward) {
+                int32_t handled = 0;
+                {
+                    ScopedMouseEventPatch ev_patch(mouse_event, commit.anchor_patch, /*patch_timestamp=*/true);
+                    handled = replay(commit);
+                }
+                if (handled == 0) {
+                    // Clip Studio refused the press, but it still holds the capture from the held-back one.
+                    lose_press(LostPressCause::ReplayFailed, /*swallow=*/true);
+                    abort_active_stroke();
+                    cleanup();
+                }
+                // Otherwise the original event is back in place and this drag goes on to Clip Studio.
+            }
+        }
+        if (swallowing_until_up()) {
+            swallowed_drags_.fetch_add(1, std::memory_order_relaxed);
+            log_guard("swallow_drag");
+            return true;
+        }
+        const BrushStrokeCheck chk = check_stroke(BrushPacket::Drag, brush_tool, mouse_event);
+        if (!chk.missing) return false;
+        guard_drags_.fetch_add(1, std::memory_order_relaxed);
+        log_guard("guard_drag");
+        if (!chk.predicted) { // a predicted packet says nothing about the real stroke, so that one stays as it is
+            abort_active_stroke();
+            cleanup();
+        }
+        return true;
+    }
+
+    enum class UpRoute : uint8_t {
+        Forward = 0, // call Clip Studio's MouseUp
+        Swallowed,   // no stroke: nothing to finish, the capture has been given back
+        Finished,    // the held-back press was replayed and finish() has run MouseUp
+    };
+
+    //   finish(commit)   runs Clip Studio's MouseUp for the replayed press
+    template <class Replay, class Finish, class Cleanup>
+    UpRoute route_brush_up(
+        void*                          brush_tool,
+        void*                          mouse_event,
+        void*                          out_end_capture,
+        const ShiftLinePressureConfig& cfg,
+        Replay&&                       replay,
+        Finish&&                       finish,
+        Cleanup&&                      cleanup
+    ) {
+        auto swallow = [&]() noexcept {
+            swallow_until_up_.store(0u, std::memory_order_release);
+            abort_active_stroke();
+            cleanup();
+            // r8 is the tool dispatcher's out_end_capture (0x2B19576): 1 releases the pen capture.
+            detail::write_out_handled_seh(out_end_capture, 1);
+            return UpRoute::Swallowed;
+        };
+        if (has_deferred()) {
+            ShiftLineDeferredCommit commit{};
+            const auto act = on_csp_deferred_up(brush_tool, mouse_event, cfg, &commit);
+            if (act == DeferredUpAction::CancelledSwallow) {
+                swallowed_ups_.fetch_add(1, std::memory_order_relaxed);
+                log_guard("swallow_up");
+                return swallow();
+            }
+            if (act == DeferredUpAction::CommitAndFinish) {
+                ScopedMouseEventPatch ev_patch(mouse_event, commit.anchor_patch, /*patch_timestamp=*/true);
+                const int32_t handled = replay(commit);
+                if (handled == 0 || check_stroke(BrushPacket::Up, brush_tool, mouse_event).missing) {
+                    lose_press(LostPressCause::ReplayFailed, /*swallow=*/false);
+                    swallowed_ups_.fetch_add(1, std::memory_order_relaxed);
+                    log_guard("swallow_up");
+                    ev_patch.restore_now();
+                    return swallow();
+                }
+                // Keep Point B coordinates/clamped pressure pinned while restoring real monotonic up timestamp
+                // so MouseUp finishes cleanly at the anchor point without a nib-slip tail.
+                ShiftLineMouseEventPatch up_patch = commit.anchor_patch;
+                up_patch.timestamp_ms = ev_patch.saved.timestamp_ms;
+                (void)detail::patch_csp_mouse_event_seh(mouse_event, up_patch, /*patch_timestamp=*/true);
+
+                ShiftLineMouseSample up_sample{};
+                up_sample.canvas_model = commit.canvas_model;
+                up_sample.x            = commit.anchor_patch.x;
+                up_sample.y            = commit.anchor_patch.y;
+                up_sample.pressure     = 0.0;
+                up_sample.device_type  = commit.anchor_patch.device_type;
+                up_sample.is_preview   = 0;
+                up_sample.timestamp_ms = ev_patch.saved.timestamp_ms;
+                on_mouse_up(up_sample);
+                finish(commit);
+                return UpRoute::Finished;
+            }
+        }
+        if (swallowing_until_up()) {
+            swallowed_ups_.fetch_add(1, std::memory_order_relaxed);
+            log_guard("swallow_up");
+            return swallow();
+        }
+        if (check_stroke(BrushPacket::Up, brush_tool, mouse_event).missing) {
+            guard_ups_.fetch_add(1, std::memory_order_relaxed);
+            log_guard("guard_up");
+            return swallow();
+        }
+        return UpRoute::Forward;
+    }
+
+    // One line about the last brush packet. Only atomics and snprintf: also called while Clip Studio crashes.
+    void format_guard_line(char* buf, size_t cap, const char* acted) const noexcept {
+        if (!buf || cap == 0u) return;
+        const uint64_t now = GetTickCount64();
+        auto age = [now](uint64_t t) noexcept -> long long { // -1 = never
+            return t == 0ull ? -1ll : static_cast<long long>(now >= t ? now - t : 0ull);
+        };
+        const uint64_t c = last_check_.load(std::memory_order_relaxed);
+        const uint32_t packet = static_cast<uint32_t>(c & 0xFu);
+        std::snprintf(
+            buf, cap,
+            "brush_guard: %s cause=%s last(%s age=%lldms mode=%u filter=%u predicted=%u pool=%s begun=%u/%u) "
+            "down(handled=%d age=%lldms) held_age=%lldms attached=%lldms n(drag=%llu up=%llu sw=%llu/%llu) check=%s",
+            acted ? acted : "-",
+            lost_press_cause_name(static_cast<LostPressCause>(last_lost_cause_.load(std::memory_order_relaxed))),
+            packet == 1u ? "drag" : (packet == 2u ? "up" : "-"),
+            age(last_check_ms_.load(std::memory_order_relaxed)),
+            static_cast<unsigned>((c >> 8) & 0xFFu),
+            static_cast<unsigned>((c >> 4) & 1u),
+            static_cast<unsigned>((c >> 5) & 1u),
+            ((c >> 6) & 1u) != 0u ? "read" : "unknown",
+            static_cast<unsigned>((c >> 16) & 0xFFFFu),
+            static_cast<unsigned>((c >> 32) & 0xFFFFu),
+            last_down_handled_.load(std::memory_order_relaxed),
+            age(last_down_ms_.load(std::memory_order_relaxed)),
+            age(last_held_ms_.load(std::memory_order_relaxed)),
+            age(attach_ms_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(guard_drags_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(guard_ups_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(swallowed_drags_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(swallowed_ups_.load(std::memory_order_relaxed)),
+            stroke_pool_ptr_.load(std::memory_order_relaxed) != 0u ? "on" : "off");
     }
 
     // TID-scoped Shift modifier replay gate for ToolCtx::IsModifierActive (0x2B0CCF0)
@@ -2000,6 +2205,7 @@ public:
         if (armed_.load(std::memory_order_acquire)) {
             (void)try_modulate_csp_stroke(stroke);
         }
+        if (!stroke) return; // Clip Studio reads the stroke without a check: an ended one would crash here
         if (orig) {
             orig(stroke, out_bbox);
         }
@@ -2031,6 +2237,15 @@ public:
         s.last_rej_tool_flag    = last_rej_tool_flag_.load(std::memory_order_relaxed);
         s.last_p_start          = static_cast<double>(last_p_start_milli_.load(std::memory_order_relaxed)) * 0.001;
         s.last_p_end            = static_cast<double>(last_p_end_milli_.load(std::memory_order_relaxed)) * 0.001;
+        s.guard_drags           = guard_drags_.load(std::memory_order_relaxed);
+        s.guard_ups             = guard_ups_.load(std::memory_order_relaxed);
+        s.swallowed_drags       = swallowed_drags_.load(std::memory_order_relaxed);
+        s.swallowed_ups         = swallowed_ups_.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < static_cast<size_t>(LostPressCause::Count); ++i) {
+            s.lost_presses[i] = lost_presses_[i].load(std::memory_order_relaxed);
+        }
+        s.last_lost_cause       = static_cast<LostPressCause>(last_lost_cause_.load(std::memory_order_relaxed));
+        s.stroke_check_on       = stroke_pool_ptr_.load(std::memory_order_relaxed) != 0u;
         return s;
     }
 
@@ -2084,9 +2299,56 @@ public:
         last_rej_tool_flag_.store(0, std::memory_order_relaxed);
         last_p_start_milli_.store(1000u, std::memory_order_relaxed);
         last_p_end_milli_.store(1000u, std::memory_order_relaxed);
+
+        swallow_until_up_.store(0u, std::memory_order_release);
+        last_lost_cause_.store(0u, std::memory_order_relaxed);
+        for (auto& n : lost_presses_) n.store(0u, std::memory_order_relaxed);
+        guard_drags_.store(0u, std::memory_order_relaxed);
+        guard_ups_.store(0u, std::memory_order_relaxed);
+        swallowed_drags_.store(0u, std::memory_order_relaxed);
+        swallowed_ups_.store(0u, std::memory_order_relaxed);
+        last_guard_log_ms_.store(0u, std::memory_order_relaxed);
     }
 
 private:
+    // A held-back press is over and no stroke was begun for it.
+    void lose_press(LostPressCause cause, bool swallow) noexcept {
+        last_lost_cause_.store(static_cast<uint32_t>(cause), std::memory_order_relaxed);
+        const size_t i = static_cast<size_t>(cause);
+        if (i < static_cast<size_t>(LostPressCause::Count)) lost_presses_[i].fetch_add(1, std::memory_order_relaxed);
+        if (swallow) swallow_until_up_.store(1u, std::memory_order_release);
+    }
+
+    BrushStrokeCheck check_stroke(BrushPacket packet, const void* tool, const void* ev) noexcept {
+        const BrushStrokeCheck r = detail::check_brush_stroke_seh(
+            packet, tool, ev,
+            stroke_pool_ptr_.load(std::memory_order_acquire),
+            predicted_pool_ptr_.load(std::memory_order_relaxed));
+        // Remembered for every packet: if this one crashes, the crash trace shows what the check saw.
+        last_check_.store(
+            static_cast<uint64_t>(packet) |
+            (static_cast<uint64_t>(r.has_filter) << 4) | (static_cast<uint64_t>(r.predicted) << 5) |
+            (static_cast<uint64_t>(r.known) << 6) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(r.shape_mode) & 0xFFu) << 8) |
+            (static_cast<uint64_t>(r.begun & 0xFFFFu) << 16) | (static_cast<uint64_t>(r.entries & 0xFFFFu) << 32),
+            std::memory_order_relaxed);
+        last_check_ms_.store(GetTickCount64(), std::memory_order_relaxed);
+        return r;
+    }
+
+    // At most one line per second: a drag sends hundreds of packets.
+    void log_guard(const char* acted) noexcept {
+        const GuardLogFn fn = guard_log_fn_.load(std::memory_order_acquire);
+        if (!fn) return;
+        const uint64_t now = GetTickCount64();
+        const uint64_t prev = last_guard_log_ms_.load(std::memory_order_relaxed);
+        if (prev != 0ull && now - prev < 1000ull) return;
+        last_guard_log_ms_.store(now, std::memory_order_relaxed);
+        char line[512]{};
+        format_guard_line(line, sizeof(line), acted);
+        fn(line);
+    }
+
     struct SamplePoint {
         double  pressure     = 0.0;
         int64_t timestamp_ms = 0;
@@ -2553,6 +2815,25 @@ private:
     std::atomic<bool>     replay_shift_armed_{false};
     std::atomic<uint32_t> replay_shift_tid_{0u};
     std::atomic<void*>    replay_shift_tool_ctx_{nullptr};
+
+    // Brush packets without a stroke (route_brush_drag / route_brush_up)
+    std::atomic<uint32_t>   swallow_until_up_{0u};
+    std::atomic<uintptr_t>  stroke_pool_ptr_{0u};      // 0 = stroke check off
+    std::atomic<uintptr_t>  predicted_pool_ptr_{0u};
+    std::atomic<GuardLogFn> guard_log_fn_{nullptr};
+    std::atomic<uint64_t>   last_guard_log_ms_{0u};
+    std::atomic<uint32_t>   last_lost_cause_{0u};      // LostPressCause
+    std::atomic<uint64_t>   lost_presses_[static_cast<size_t>(LostPressCause::Count)]{};
+    std::atomic<uint64_t>   guard_drags_{0u};
+    std::atomic<uint64_t>   guard_ups_{0u};
+    std::atomic<uint64_t>   swallowed_drags_{0u};
+    std::atomic<uint64_t>   swallowed_ups_{0u};
+    std::atomic<uint64_t>   last_check_{0u};           // packed BrushStrokeCheck, see check_stroke
+    std::atomic<uint64_t>   last_check_ms_{0u};
+    std::atomic<int32_t>    last_down_handled_{-1};
+    std::atomic<uint64_t>   last_down_ms_{0u};
+    std::atomic<uint64_t>   last_held_ms_{0u};
+    std::atomic<uint64_t>   attach_ms_{0u};
 
     // Atomic TID-scoped arming gate (zero static PE TLS)
     std::atomic<bool>     armed_{false};

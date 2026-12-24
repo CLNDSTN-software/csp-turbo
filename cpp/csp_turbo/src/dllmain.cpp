@@ -3101,6 +3101,16 @@ static void __cdecl on_crash_shield_fault(
 
 static void __cdecl on_emergency_crash_callback(uint32_t exc_code, HANDLE crash_file) noexcept {
     (void)exc_code;
+    if (crash_file && crash_file != INVALID_HANDLE_VALUE) {
+        // The stats file is overwritten at the next start, so the brush state goes into the crash trace too.
+        static char s_line[640];
+        shift_line_pressure_engine().format_guard_line(s_line, sizeof(s_line) - 2u, "crash");
+        const size_t n = strnlen(s_line, sizeof(s_line) - 2u);
+        s_line[n] = '\r';
+        s_line[n + 1u] = '\n';
+        DWORD written = 0u;
+        WriteFile(crash_file, s_line, static_cast<DWORD>(n + 2u), &written, nullptr);
+    }
     bug_report::dump_recent_events_emergency_noexcept(crash_file);
     if (g_p_file_history) {
         g_p_file_history->emergency_crash_flush_noexcept(crash_file);
@@ -8436,6 +8446,7 @@ static int32_t replay_deferred_shift_mouse_down(
     ensure_active_layer_ancestors_cached();
     (void)g_orig_brush_mouse_down(self, ctx, &down_handled, &down_end_cap);
     shift_line_pressure_engine().on_csp_mouse_down_end();
+    shift_line_pressure_engine().note_mouse_down_result(&down_handled);
     return down_handled;
 }
 
@@ -8545,7 +8556,15 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
         g_d3d11_presenter.mark_warm_playback_swapchain_stale();
     }
     ensure_active_layer_ancestors_cached();
-    return g_orig_brush_mouse_down(self, ctx, ev, a4);
+    const uint64_t ret = g_orig_brush_mouse_down(self, ctx, ev, a4);
+    shift_line_pressure_engine().note_mouse_down_result(ev);
+    return ret;
+}
+
+// Our own "a stroke is running" state after a press that ended without one.
+static inline void end_brush_press_without_stroke() noexcept {
+    g_fast_canvas_pool.set_brush_warm(false);
+    timeline_3d_state().on_brush_mouse_up();
 }
 
 static uint64_t __fastcall detour_brush_mouse_drag(void* self, void* ctx, void* ev, void* a4) {
@@ -8553,30 +8572,16 @@ static uint64_t __fastcall detour_brush_mouse_drag(void* self, void* ctx, void* 
     ScopedHookBreadcrumb bc("PWBrushTool::MouseDrag");
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
     const auto slp_cfg = current_shift_line_pressure_cfg(live_on);
+    double sx = 0.0, sy = 0.0, thresh = ShiftLinePressureEngine::kDeferredDragCommitScreenPx;
     if (shift_line_pressure_engine().has_deferred()) {
-        double sx = 0.0, sy = 0.0, thresh = ShiftLinePressureEngine::kDeferredDragCommitScreenPx;
         get_shift_line_cursor_screen_pt(sx, sy, &thresh);
-        ShiftLineDeferredCommit commit{};
-        const auto act = shift_line_pressure_engine().on_csp_deferred_drag(
-            self, ctx, sx, sy, thresh, slp_cfg, &commit);
-        if (act == ShiftLinePressureEngine::DeferredDragAction::Swallow ||
-            act == ShiftLinePressureEngine::DeferredDragAction::CancelledSwallow) {
-            return 0;
-        }
-        if (act == ShiftLinePressureEngine::DeferredDragAction::CommitAndForward) {
-            int32_t down_handled = 0;
-            {
-                ShiftLinePressureEngine::ScopedMouseEventPatch ev_patch(ctx, commit.anchor_patch, /*patch_timestamp=*/true);
-                down_handled = replay_deferred_shift_mouse_down(self, ctx, commit);
-            }
-            if (down_handled == 0) {
-                shift_line_pressure_engine().abort_active_stroke();
-                g_fast_canvas_pool.set_brush_warm(false);
-                timeline_3d_state().on_brush_mouse_up();
-                return 0;
-            }
-            // Fall through with original ctx restored to forward this MouseDrag seamlessly.
-        }
+    }
+    // A drag without a begun stroke crashes Clip Studio: held-back presses and the stroke check are handled here.
+    if (shift_line_pressure_engine().route_brush_drag(
+            self, ctx, sx, sy, thresh, slp_cfg,
+            [&](const ShiftLineDeferredCommit& commit) noexcept { return replay_deferred_shift_mouse_down(self, ctx, commit); },
+            []() noexcept { end_brush_press_without_stroke(); })) {
+        return 0;
     }
     if (slp_cfg.enabled) {
         shift_line_pressure_engine().on_csp_mouse_drag(ctx);
@@ -8589,42 +8594,11 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
     ScopedHookBreadcrumb bc("PWBrushTool::MouseUp");
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
     const auto slp_cfg = current_shift_line_pressure_cfg(live_on);
-    if (shift_line_pressure_engine().has_deferred()) {
-        ShiftLineDeferredCommit commit{};
-        const auto act = shift_line_pressure_engine().on_csp_deferred_up(self, ctx, slp_cfg, &commit);
-        if (act == ShiftLinePressureEngine::DeferredUpAction::CancelledSwallow) {
-            // r8 (ev) is ToolDispatcher's out_end_capture (0x2B19576): write 1 to release capture cleanly.
-            csp_turbo::detail::write_out_handled_seh(ev, 1);
-            return 0;
-        }
-        if (act == ShiftLinePressureEngine::DeferredUpAction::CommitAndFinish) {
-            ShiftLinePressureEngine::ScopedMouseEventPatch ev_patch(ctx, commit.anchor_patch, /*patch_timestamp=*/true);
-            const int32_t down_handled = replay_deferred_shift_mouse_down(self, ctx, commit);
-            if (down_handled == 0) {
-                shift_line_pressure_engine().abort_active_stroke();
-                g_fast_canvas_pool.set_brush_warm(false);
-                timeline_3d_state().on_brush_mouse_up();
-                ev_patch.restore_now();
-                csp_turbo::detail::write_out_handled_seh(ev, 1);
-                return 0;
-            }
-            // Keep Point B coordinates/clamped pressure pinned while restoring real monotonic up timestamp
-            // so MouseUp finishes cleanly at the anchor point without a nib-slip tail.
-            ShiftLineMouseEventPatch up_patch = commit.anchor_patch;
-            up_patch.timestamp_ms = ev_patch.saved.timestamp_ms;
-            (void)csp_turbo::detail::patch_csp_mouse_event_seh(ctx, up_patch, /*patch_timestamp=*/true);
-
-            ShiftLineMouseSample up_sample{};
-            up_sample.canvas_model = commit.canvas_model;
-            up_sample.x            = commit.anchor_patch.x;
-            up_sample.y            = commit.anchor_patch.y;
-            up_sample.pressure     = 0.0;
-            up_sample.device_type  = commit.anchor_patch.device_type;
-            up_sample.is_preview   = 0;
-            up_sample.timestamp_ms = ev_patch.saved.timestamp_ms;
-            shift_line_pressure_engine().on_mouse_up(up_sample);
-
-            uint64_t ret = 0ULL;
+    uint64_t ret = 0ULL;
+    const auto route = shift_line_pressure_engine().route_brush_up(
+        self, ctx, ev, slp_cfg,
+        [&](const ShiftLineDeferredCommit& commit) noexcept { return replay_deferred_shift_mouse_down(self, ctx, commit); },
+        [&](const ShiftLineDeferredCommit& commit) {
             {
                 ScopedTlsDepth raster_depth(t_in_raster_commit_depth);
                 ret = g_orig_brush_mouse_up(self, ctx, ev, a4);
@@ -8641,9 +8615,9 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
             }
             g_empty_eye_stroke_notified.store(false, std::memory_order_release);
             empty_eye_on_content_changed();
-            return ret;
-        }
-    }
+        },
+        []() noexcept { end_brush_press_without_stroke(); });
+    if (route != ShiftLinePressureEngine::UpRoute::Forward) return ret;
 
     const void* up_canvas_model = nullptr;
     if (slp_cfg.enabled) {
@@ -8651,7 +8625,7 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
     }
     ensure_active_layer_ancestors_cached();
     ++t_in_raster_commit_depth;
-    const uint64_t ret = g_orig_brush_mouse_up(self, ctx, ev, a4);
+    ret = g_orig_brush_mouse_up(self, ctx, ev, a4);
     --t_in_raster_commit_depth;
     if (slp_cfg.enabled) {
         shift_line_pressure_engine().on_csp_mouse_up_post(up_canvas_model);
@@ -16147,7 +16121,7 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
         }
         {
             const auto slp = shift_line_pressure_engine().stats();
-            tsink_printf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f snap(on=%d mod=%u step=%u.%u n=%llu prev=%llu/%llu mask_rw=%llu cls_miss=%llu last_kind=%d qu_rw=%llu/%llu) undo_rest=%llu(coord=%llu)\n",
+            tsink_printf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f snap(on=%d mod=%u step=%u.%u n=%llu prev=%llu/%llu mask_rw=%llu cls_miss=%llu last_kind=%d qu_rw=%llu/%llu) undo_rest=%llu(coord=%llu) guard(chk=%d drag=%llu up=%llu sw=%llu/%llu lost_t/c/s/x/r/n=%llu/%llu/%llu/%llu/%llu/%llu last=%s)\n",
                 static_cast<unsigned long long>(slp.shift_lines_enhanced),
                 static_cast<unsigned long long>(slp.points_modulated),
                 static_cast<unsigned long long>(slp.bounds_clamped),
@@ -16179,7 +16153,19 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
                 static_cast<unsigned long long>(g_modkey_fill_qu_rewrites.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_modkey_fill_sess_rewrites.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(slp.undo_restores),
-                static_cast<unsigned long long>(slp.coord_fallbacks));
+                static_cast<unsigned long long>(slp.coord_fallbacks),
+                slp.stroke_check_on ? 1 : 0,
+                static_cast<unsigned long long>(slp.guard_drags),
+                static_cast<unsigned long long>(slp.guard_ups),
+                static_cast<unsigned long long>(slp.swallowed_drags),
+                static_cast<unsigned long long>(slp.swallowed_ups),
+                static_cast<unsigned long long>(slp.lost_presses[static_cast<size_t>(LostPressCause::OtherTool)]),
+                static_cast<unsigned long long>(slp.lost_presses[static_cast<size_t>(LostPressCause::OtherCanvas)]),
+                static_cast<unsigned long long>(slp.lost_presses[static_cast<size_t>(LostPressCause::SettingsChanged)]),
+                static_cast<unsigned long long>(slp.lost_presses[static_cast<size_t>(LostPressCause::CanvasClosed)]),
+                static_cast<unsigned long long>(slp.lost_presses[static_cast<size_t>(LostPressCause::ReplayFailed)]),
+                static_cast<unsigned long long>(slp.lost_presses[static_cast<size_t>(LostPressCause::NoMouseUp)]),
+                lost_press_cause_name(slp.last_lost_cause));
         }
         {
             const EmptyLayerEyeStats ele = g_empty_eye.stats();
@@ -19218,6 +19204,18 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
                              reinterpret_cast<void*>(&detour_brush_mouse_drag),
                              kRvaBrushMouseDrag, kPrologueBrushMouseDrag, sizeof(kPrologueBrushMouseDrag))) {
             g_orig_brush_mouse_drag = reinterpret_cast<BrushToolMouseFn>(g_brush_mouse_drag_hook.trampoline());
+        }
+        {
+            // The stroke check reads Clip Studio's stroke pool by address, so it only runs on the exact code it was made for.
+            const bool sites_ok = csp_turbo::detail::brush_stroke_sites_match_seh(base);
+            const uintptr_t exe = reinterpret_cast<uintptr_t>(base);
+            shift_line_pressure_engine().set_guard_log_fn(
+                +[](const char* line) noexcept { bug_report::diag_printf("%s\n", line); });
+            shift_line_pressure_engine().set_stroke_pool(
+                sites_ok ? exe + BrushStrokeOffsets::kRvaPoolPtr : 0u,
+                sites_ok ? exe + BrushStrokeOffsets::kRvaPredictedPoolPtr : 0u,
+                GetTickCount64());
+            if (!sites_ok) log_init("[CSP-Turbo] Brush stroke check OFF: this Clip Studio build differs from the verified one.");
         }
         if (install_sym_hook(g_brush_update_sl_preview_hook, base, "PWBrushTool::UpdateStraightLinePreview",
                              reinterpret_cast<void*>(&detour_brush_update_straight_line_preview),

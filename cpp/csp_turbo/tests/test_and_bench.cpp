@@ -17344,35 +17344,26 @@ static int run_shift_line_pressure_tests() {
             if (cfg.enabled) deng.on_csp_mouse_down_end();
         };
 
+        auto sim_replay = [&](FakeMouseEvent& e, const ShiftLineDeferredCommit& commit, const ShiftLinePressureConfig& cfg) {
+            int32_t dh = 0;
+            ShiftLinePressureEngine::ScopedReplayShiftGate gate(&deng, commit.tool_ctx);
+            ShiftLineMouseSample ds{};
+            ds.canvas_model = commit.canvas_model;
+            ds.x            = commit.anchor_patch.x;
+            ds.y            = commit.anchor_patch.y;
+            ds.pressure     = commit.raw_peak_pressure;
+            ds.device_type  = commit.anchor_patch.device_type;
+            ds.timestamp_ms = commit.anchor_patch.timestamp_ms;
+            deng.on_mouse_down(ds);
+            run_orig_mouse_down(e, &dh, cfg);
+            deng.on_csp_mouse_down_end();
+            return dh;
+        };
+
         auto sim_drag = [&](FakeMouseEvent& e, double sx, double sy, const ShiftLinePressureConfig& cfg) {
-            if (deng.has_deferred()) {
-                ShiftLineDeferredCommit commit{};
-                const auto act = deng.on_csp_deferred_drag(&tool, &e, sx, sy, 24.0, cfg, &commit);
-                if (act == ShiftLinePressureEngine::DeferredDragAction::Swallow ||
-                    act == ShiftLinePressureEngine::DeferredDragAction::CancelledSwallow) {
-                    return;
-                }
-                if (act == ShiftLinePressureEngine::DeferredDragAction::CommitAndForward) {
-                    int32_t dh = 0;
-                    {
-                        ShiftLinePressureEngine::ScopedMouseEventPatch ev_patch(&e, commit.anchor_patch, true);
-                        ShiftLinePressureEngine::ScopedReplayShiftGate gate(&deng, commit.tool_ctx);
-                        ShiftLineMouseSample ds{};
-                        ds.canvas_model = commit.canvas_model;
-                        ds.x            = commit.anchor_patch.x;
-                        ds.y            = commit.anchor_patch.y;
-                        ds.pressure     = commit.raw_peak_pressure;
-                        ds.device_type  = commit.anchor_patch.device_type;
-                        ds.timestamp_ms = commit.anchor_patch.timestamp_ms;
-                        deng.on_mouse_down(ds);
-                        run_orig_mouse_down(e, &dh, cfg);
-                        deng.on_csp_mouse_down_end();
-                    }
-                    if (dh == 0) {
-                        deng.abort_active_stroke();
-                        return;
-                    }
-                }
+            if (deng.route_brush_drag(&tool, &e, sx, sy, 24.0, cfg,
+                                      [&](const ShiftLineDeferredCommit& c) { return sim_replay(e, c, cfg); }, []() {})) {
+                return;
             }
             if (cfg.enabled) deng.on_csp_mouse_drag(&e);
             ++sim.drag_calls;
@@ -17381,60 +17372,20 @@ static int run_shift_line_pressure_tests() {
 
         auto sim_up = [&](FakeMouseEvent& e, const ShiftLinePressureConfig& cfg, int32_t& out_h) {
             out_h = 0;
-            if (deng.has_deferred()) {
-                ShiftLineDeferredCommit commit{};
-                const auto act = deng.on_csp_deferred_up(&tool, &e, cfg, &commit);
-                if (act == ShiftLinePressureEngine::DeferredUpAction::CancelledSwallow) {
-                    csp_turbo::detail::write_out_handled_seh(&out_h, 1);
-                    return;
-                }
-                if (act == ShiftLinePressureEngine::DeferredUpAction::CommitAndFinish) {
-                    ShiftLinePressureEngine::ScopedMouseEventPatch ev_patch(&e, commit.anchor_patch, true);
-                    int32_t dh = 0;
-                    {
-                        ShiftLinePressureEngine::ScopedReplayShiftGate gate(&deng, commit.tool_ctx);
-                        ShiftLineMouseSample ds{};
-                        ds.canvas_model = commit.canvas_model;
-                        ds.x            = commit.anchor_patch.x;
-                        ds.y            = commit.anchor_patch.y;
-                        ds.pressure     = commit.raw_peak_pressure;
-                        ds.device_type  = commit.anchor_patch.device_type;
-                        ds.timestamp_ms = commit.anchor_patch.timestamp_ms;
-                        deng.on_mouse_down(ds);
-                        run_orig_mouse_down(e, &dh, cfg);
-                        deng.on_csp_mouse_down_end();
-                    }
-                    if (dh == 0) {
-                        deng.abort_active_stroke();
-                        ev_patch.restore_now();
-                        csp_turbo::detail::write_out_handled_seh(&out_h, 1);
-                        return;
-                    }
-                    ShiftLineMouseEventPatch up_patch = commit.anchor_patch;
-                    up_patch.timestamp_ms = ev_patch.saved.timestamp_ms;
-                    (void)csp_turbo::detail::patch_csp_mouse_event_seh(&e, up_patch, true);
-                    ShiftLineMouseSample us{};
-                    us.canvas_model = commit.canvas_model;
-                    us.x            = commit.anchor_patch.x;
-                    us.y            = commit.anchor_patch.y;
-                    us.pressure     = 0.0;
-                    us.device_type  = commit.anchor_patch.device_type;
-                    us.timestamp_ms = ev_patch.saved.timestamp_ms;
-                    deng.on_mouse_up(us);
-                    ++sim.up_calls;
-                    sim.last_up_x  = e.canvas_x;
-                    sim.last_up_p  = e.pressure;
-                    sim.last_up_ts = e.timestamp_ms;
-                    out_h = 1;
-                    return;
-                }
-            }
+            auto run_orig_mouse_up = [&]() {
+                ++sim.up_calls;
+                sim.last_up_x  = e.canvas_x;
+                sim.last_up_p  = e.pressure;
+                sim.last_up_ts = e.timestamp_ms;
+                out_h = 1;
+            };
+            const auto route = deng.route_brush_up(
+                &tool, &e, &out_h, cfg,
+                [&](const ShiftLineDeferredCommit& c) { return sim_replay(e, c, cfg); },
+                [&](const ShiftLineDeferredCommit&) { run_orig_mouse_up(); }, []() {});
+            if (route != ShiftLinePressureEngine::UpRoute::Forward) return;
             if (cfg.enabled) deng.on_csp_mouse_up(&e);
-            ++sim.up_calls;
-            sim.last_up_x  = e.canvas_x;
-            sim.last_up_p  = e.pressure;
-            sim.last_up_ts = e.timestamp_ms;
-            out_h = 1;
+            run_orig_mouse_up();
         };
 
         const ShiftLinePressureConfig cfg_full{ true, 1u, 100u };
